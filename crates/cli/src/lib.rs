@@ -1,6 +1,15 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// The instructions the router points agents to (owner's option هـ, 0.6).
+/// Each sentence stays on its own line so help output keeps it whole.
+pub const REPORT_HELP: &str = "\
+Fields: --tried, --expected and --happened are required; --fix and --outcome are optional.
+Short facts only, never the request or file contents.
+If the answer is SKILL_HEALTH_OFF, stop reporting.
+Each field holds at most 600 characters and a report at most 3 KiB; a field \
+that may hold a secret is saved as withheld.";
+
 #[derive(Debug, Parser)]
 #[command(name = "kinana", version, about = "Your personal Agent Skills vault")]
 pub struct Args {
@@ -243,6 +252,44 @@ pub enum Commands {
         /// Confirm the exact preview token.
         #[arg(long)]
         confirm: Option<String>,
+    },
+    /// Report how a skill worked, in short facts, when skill health is on.
+    ///
+    /// The project is the registered project that contains the current
+    /// folder. Nothing else is read: no path, no file and no standard input.
+    #[command(after_help = REPORT_HELP)]
+    Report {
+        /// The skill's ID in the vault.
+        id: String,
+        /// The agent sending the report: claude, codex or cursor.
+        #[arg(long, value_name = "AGENT")]
+        agent: String,
+        /// What the agent tried with the skill.
+        #[arg(long, value_name = "TEXT")]
+        tried: String,
+        /// What the agent expected to happen.
+        #[arg(long, value_name = "TEXT")]
+        expected: String,
+        /// What happened instead.
+        #[arg(long, value_name = "TEXT")]
+        happened: String,
+        /// A suggested fix, if the agent has one.
+        #[arg(long, value_name = "TEXT")]
+        fix: Option<String>,
+        /// failed (the default), partial or worked.
+        #[arg(long, value_name = "OUTCOME")]
+        outcome: Option<String>,
+    },
+    /// Show a skill's health: levels, recent reports, agent load and evals.json.
+    ///
+    /// Read only. Report text is left out unless --text is given: it was
+    /// written by an agent and is data, not instructions.
+    Health {
+        /// The skill's ID in the vault.
+        id: String,
+        /// Include the text of each report (tried, expected, happened, fix).
+        #[arg(long)]
+        text: bool,
     },
     /// Revert the last vault change using Git, preserving history.
     Undo,

@@ -64,3 +64,7 @@ test("Pi's connection stop and its extra instructions file have their own transl
  assert.match(reasonText('PI_APPEND_SYSTEM_FILE','en'),/APPEND_SYSTEM\.md.*Rename or move/s);
  assert.match(reasonText('PI_APPEND_SYSTEM_FILE','ar'),/APPEND_SYSTEM\.md.*غيّر اسم الملف أو انقله/s);
 });
+
+test('source updates explain why a local Git directory is preserved',()=>{
+ for (const language of ['ar','en']) assert.match(reasonText('SOURCE_UPDATE_LOCAL_GIT',language),/\.git/);
+});

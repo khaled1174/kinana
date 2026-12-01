@@ -1,3 +1,4 @@
+import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, readdirSync, lstatSync, mkdirSync, existsSync, cpSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -5,12 +6,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import http from 'node:http';
+import {selectClosed} from './support/select-settled.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));const evidence=process.env.KINANA_UI_EVIDENCE||path.join(root,'docs/evidence/phase-6/batch-4-5');
 const home=process.env.KINANA_UI_HOME;const base=process.env.KINANA_UI_BASE;const vault=path.join(home,'SkillsBox');
 function cli(args){const r=spawnSync(process.env.KINANA_TEST_CLI,['--vault',vault,'--json',...args],{env:{...process.env,HOME:home},encoding:'utf8'});assert.equal(r.status,0,r.stdout+r.stderr);return JSON.parse(r.stdout);}
 function tree(dir){return readdirSync(dir).sort().flatMap(name=>{const p=path.join(dir,name);return lstatSync(p).isDirectory()?[[name,tree(p)]]:[[name,createHash('sha256').update(readFileSync(p)).digest('hex')]];});}
 async function invoke(cmd,args={}) {return browser.tauri.execute(async ({core},command,params)=>core.invoke(command,params),cmd,args);}
-async function chooseOption(testId,label){await $(`[data-testid="${testId}"]`).click();const choices=await $$('[role="option"]');for(const choice of choices){if((await choice.getText())===label){await choice.click();return;}}throw new Error(`Missing option: ${label}`);}
+async function chooseOption(testId,label){await $(`[data-testid="${testId}"]`).click();const choices=await $$('[role="option"]');for(const choice of choices){if((await choice.getText())===label){await choice.click();await selectClosed(testId);return;}}throw new Error(`Missing option: ${label}`);}
 async function waitCount(expected){await browser.waitUntil(async()=>{const report=await invoke('catalog',{filter:{}});return report.total===expected;});}
 async function undoUI(){await $('[data-testid="undo"]').waitForEnabled();await $('[data-testid="undo"]').click();await $('[data-testid="confirm-undo"]').waitForDisplayed();await $('[data-testid="confirm-undo"]').click();}
 async function openImport(){await $('[data-testid="add-skill"]').waitForEnabled();await $('[data-testid="add-skill"]').click();await $('[data-testid="import-source"]').waitForDisplayed();}
@@ -40,18 +42,18 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   await $('[data-testid="search"]').setValue('Typography');
   await browser.waitUntil(async()=>await $$('.skill-list [data-testid^="skill-"]').length===cli(['list','--query','Typography']).length);
   assert.equal(await $('[data-testid="skill-emil-typography"]').isDisplayed(),true);
-  await $('[data-testid="search"]').setValue('zzzzmissingresult');
+  await checkpoint('03-search');await $('[data-testid="search"]').setValue('zzzzmissingresult');
   await browser.waitUntil(async()=>(await $('[data-testid="result-count"]').getAttribute('data-count'))==='0');
-  await $('[data-testid="search"]').setValue('');
+  await checkpoint('03-no-results');await $('[data-testid="search"]').setValue('');
   await $('[data-testid="toggle-filters"]').click();await chooseOption('filter-state','وصف ينتظر المراجعة');
   await browser.waitUntil(async()=>(await $('[data-testid="result-count"]').getAttribute('data-count'))==='1');
-  const actual=await invoke('catalog',{filter:{state:'proposal'}});assert.deepEqual(actual.items.map(i=>i.skill),cli(['list','--state','proposal']));
+  await checkpoint('03-active-filter');const actual=await invoke('catalog',{filter:{state:'proposal'}});assert.deepEqual(actual.items.map(i=>i.skill),cli(['list','--state','proposal']));
   await $('[data-testid="toggle-filters"]').click();assert.equal(await $('[data-filter="state"]').isDisplayed(),true);await $('[data-filter="state"]').click();
  });
  it('explains audit levels and estimates classification before any model call or write',async()=>{
   const levels=path.join(base,'audit-levels');const clean=path.join(levels,'clean');mkdirSync(clean,{recursive:true});writeFileSync(path.join(clean,'SKILL.md'),'---\nname: audit-clean\ndescription: Read a local reference\n---\nA local reference.\n');cpSync(path.join(root,'tests/fixtures/audit/script-file'),path.join(levels,'script'),{recursive:true});cpSync(path.join(root,'tests/fixtures/audit/destructive-command'),path.join(levels,'destructive'),{recursive:true});cli(['add',levels,'--all','--allow-risky']);
   await browser.refresh();await $('[data-testid="skill-audit-clean"]').waitForDisplayed();
-  const audit=await browser.execute(()=>Array.from(document.querySelectorAll('.skill-row [data-audit]')).map(e=>({level:e.dataset.audit,label:e.getAttribute('aria-label'),title:e.title,dot:!!e.querySelector('.audit-dot'),color:e.querySelector('.audit-dot')?getComputedStyle(e.querySelector('.audit-dot')).backgroundColor:null})));
+  await checkpoint('05-levels');const audit=await browser.execute(()=>Array.from(document.querySelectorAll('.skill-row [data-audit]')).map(e=>({level:e.dataset.audit,label:e.getAttribute('aria-label'),title:e.title,dot:!!e.querySelector('.audit-dot'),color:e.querySelector('.audit-dot')?getComputedStyle(e.querySelector('.audit-dot')).backgroundColor:null})));
   assert.ok(audit.some(a=>a.level==='clean'));assert.ok(audit.some(a=>a.level==='review'));assert.ok(audit.some(a=>a.level==='risky'));
   for(const a of audit){assert.equal(a.label,a.title);assert.ok(a.title.length>10);if(a.level==='clean')assert.equal(a.dot,false);if(a.level==='review')assert.notEqual(a.color,audit.find(i=>i.level==='risky').color);}writeFileSync(path.join(evidence,'audit-indicators.json'),JSON.stringify(audit,null,2)+'\n');cli(['undo']);await browser.refresh();await browser.waitUntil(async()=>await $('[data-testid="result-count"]').getAttribute('data-count')==='7');await $('[data-testid="classify-emil-color"]').waitForEnabled();
   const before=tree(vault);await $('[data-testid="skill-emil-color"] .skill-select').click();await $('[data-testid="detail-classify"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();
@@ -67,7 +69,7 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   await browser.waitUntil(async()=>cli(['list'])[0].id==='emil-typography'&&cli(['list'])[0].pinned);
   await $('[data-testid="filter-pinned"]').click();
   await browser.waitUntil(async()=>(await $('[data-testid="result-count"]').getAttribute('data-count'))==='1');
-  await $('[data-testid="filter-pinned"]').click();
+  await checkpoint('03-favorites');await $('[data-testid="filter-pinned"]').click();
   await browser.waitUntil(async()=>await $('[data-testid="result-count"]').getAttribute('data-count')==='7');await $('[data-testid="pin-emil-typography"]').waitForEnabled();
   await $('[data-testid="pin-emil-typography"]').click();
   await browser.waitUntil(async()=>!cli(['show','emil-typography']).skill.pinned);
@@ -109,7 +111,7 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   const imports=path.join(home,'.kinana/imports');const owned=()=>existsSync(imports)?readdirSync(imports).filter(n=>n.startsWith('source-')):[];const previous=owned();
   await openImport();await $('[data-testid="import-source"]').setValue(archive);await $('[data-testid="import-inspect"]').click();
   await browser.waitUntil(async()=>await $('[data-testid="import-inspect"]').getText()==='تحضير المصدر ومعاينته');assert.deepEqual(owned(),previous);assert.deepEqual(tree(vault),before);
-  await $('[data-testid="import-inspect"]').click();await $('[data-testid="import-confirm"]').waitForDisplayed();assert.ok(owned().length>previous.length);
+  await $('[data-testid="import-inspect"]').click();await $('[data-testid="import-confirm"]').waitForDisplayed();await checkpoint('06-zip-prepared');assert.ok(owned().length>previous.length);
   await $('.import-dialog [data-slot=dialog-footer] button:first-child').click();await browser.waitUntil(async()=>!await $('.import-dialog').isExisting());assert.deepEqual(owned(),previous);assert.deepEqual(tree(vault),before);assert.equal(createHash('sha256').update(readFileSync(archive)).digest('hex'),archiveHash);
  });
  it('renders raw text exactly, and exposes source/audit/locations through the detail tab',async()=>{
@@ -123,9 +125,9 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   await $('[data-testid="vault-tab-bundles"]').click();await $('[data-testid="new-bundle"]').click();
   await $('[data-testid="bundle-id"]').setValue('ui-reading');await $('[data-testid="bundle-title"]').setValue('واجهة · UI reading');
   await $('[role="checkbox"][aria-label="emil-design-foundations"]').click();
-  await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');assert.equal(cli(['bundle','list']).length,0);
+  await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await checkpoint('09-bundle-confirm');assert.equal(cli(['bundle','list']).length,0);
   await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list']).length===1);
-  await $('.bundle-card button').click();await $('[data-testid="bundle-title"]').setValue('واجهة · Updated reading');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list'])[0].title==='واجهة · Updated reading');await browser.waitUntil(async()=>!await $('.bundle-dialog').isExisting());
+  await checkpoint('09-bundle-saved');await $('.bundle-card button').click();await $('[data-testid="bundle-title"]').setValue('واجهة · Updated reading');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list'])[0].title==='واجهة · Updated reading');await browser.waitUntil(async()=>!await $('.bundle-dialog').isExisting());
   await $('[data-testid="vault-tab-groups"]').click();assert.ok(await $('.groups-tab').isDisplayed());
   await $('[data-testid="vault-tab-skills"]').click();
  });

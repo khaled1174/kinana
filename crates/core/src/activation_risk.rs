@@ -162,7 +162,7 @@ pub(crate) fn levels(
     levels
 }
 
-const AGENT_ROOTS: &[&str] = &[
+pub(crate) const AGENT_ROOTS: &[&str] = &[
     ".agents/skills",
     ".claude/skills",
     ".codex/skills",

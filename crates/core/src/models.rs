@@ -911,7 +911,7 @@ pub struct ClaudeEventSummary {
 /// The explicit confirmation before `auto` sends a skill to Pi (owner,
 /// 2026-11-18). The token binds the Pi settings and the skills, so a changed
 /// setting or selection needs a new confirmation.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PiConfirmation {
     pub provider: String,
     /// The model Pi is given: the chosen one, or Pi's built-in default for
@@ -978,6 +978,10 @@ pub struct TokenEstimate {
     pub calibration: Option<TokenCalibration>,
     #[serde(default, skip_serializing_if = "ClaudeSettings::is_default")]
     pub claude: ClaudeSettings,
+    /// Returned and echoed by the desktop preview only. The CLI Estimate
+    /// contract omits this field; its direct Pi runs have no desktop preview.
+    #[serde(default, skip_serializing)]
+    pub direct_pi: Option<PiConfirmation>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildItem {

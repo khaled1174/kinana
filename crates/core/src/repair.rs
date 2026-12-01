@@ -6,20 +6,63 @@
 //! Before anything in the vault changes, every tracked file about to be
 //! replaced, Git's index and every private stage are copied to
 //! `~/.kinana/repair-backups/<timestamp>/` and each copy is verified. Stages
-//! are moved there, never deleted outright. Kinana never deletes that folder.
+//! and displaced files retain their original inodes. For a vault on another
+//! volume, ORIGINALS.txt records where those inodes are kept on that volume.
 use crate::{
     DoctorRepairReport, Error, Result, doctor,
     gitlog::{self, Uncommitted},
     index, state,
     vault::Vault,
 };
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod publication;
+use publication::apply;
+
 const BACKUPS: &str = "repair-backups";
 
+type Tree = Vec<(PathBuf, EntryState)>;
+
+#[derive(PartialEq)]
+enum EntryState {
+    File(u32, blake3::Hash),
+    Directory(u32),
+    Link(PathBuf),
+    Other,
+    Missing,
+    Blocked,
+}
+
+impl EntryState {
+    // The backup copy has private permissions. Match all names, kinds and bytes.
+    fn matches_copy(&self, copy: &Self) -> bool {
+        match (self, copy) {
+            (Self::File(_, a), Self::File(_, b)) => a == b,
+            (Self::Directory(_), Self::Directory(_)) => true,
+            _ => self == copy,
+        }
+    }
+}
+
+impl std::fmt::Display for EntryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(mode, hash) => write!(f, "file:{mode:o}:{hash}"),
+            Self::Directory(mode) => write!(f, "dir:{mode:o}"),
+            Self::Link(target) => write!(f, "link:{target:?}"),
+            Self::Other => f.write_str("other"),
+            Self::Missing => f.write_str("missing"),
+            Self::Blocked => f.write_str("blocked"),
+        }
+    }
+}
+
 struct Plan {
+    head: String,
+    originals: BTreeMap<String, Tree>,
     restore: Vec<String>,
     unstage: Vec<String>,
     recreate_directories: Vec<String>,
@@ -32,6 +75,10 @@ struct Plan {
 }
 
 impl Plan {
+    fn was_present(&self, relative: &str) -> bool {
+        self.originals[relative][0].1 != EntryState::Missing
+    }
+
     fn is_empty(&self) -> bool {
         self.restore.is_empty()
             && self.unstage.is_empty()
@@ -82,43 +129,15 @@ pub fn repair(
     report.backed_up = backup.files.clone();
     report.backup_directory = Some(backup.directory.clone());
     // From here on the vault changes: any failure names the backup.
-    let failed = |error: Error| {
-        Error::new(
-            error.code.as_str(),
-            format!(
-                "The repair stopped part way: {}. Everything it replaces was copied to {} first. Run kinana doctor to see what is left",
-                error.message,
-                backup.directory.display()
-            ),
-        )
+    let failed = |mut error: Error| {
+        error.message = format!(
+            "The repair stopped: {}. The verified backup is at {}. Run kinana doctor to see what is left",
+            error.message,
+            backup.directory.display()
+        );
+        error
     };
-    let changed = (|| -> Result<()> {
-        gitlog::restore_paths(&root, &plan.restore, true)?;
-        gitlog::restore_paths(&root, &plan.unstage, false)?;
-        for directory in &plan.recreate_directories {
-            // A link or file put in the way since the plan is left alone.
-            if gitlog::blocked_on_disk(&root, directory) {
-                report.warnings.push(format!(
-                    "Not recreated, something else is in the way: {}",
-                    crate::names::visible(directory)
-                ));
-                continue;
-            }
-            fs::create_dir_all(index::validate_path(&root.join(directory))?)?;
-        }
-        for stage in &plan.stages {
-            // Checked again here: `dist` may have become a link since the
-            // plan (review of 4687cc5). A link on the way is refused.
-            let path = stage_path(&root, stage)?;
-            if fs::symlink_metadata(&path)?.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
-            }
-        }
-        Ok(())
-    })();
-    changed.map_err(failed)?;
+    apply(&root, &plan, &backup, &mut report).map_err(failed)?;
     if (!plan.restore.is_empty() || !plan.unstage.is_empty())
         && let Err(error) = index::rebuild(&vault, false)
     {
@@ -131,12 +150,51 @@ pub fn repair(
     Ok(report)
 }
 
-/// A stage's path with no link on the way to it (the stage itself may be a
-/// link, which is moved as one).
-fn stage_path(root: &Path, stage: &str) -> Result<PathBuf> {
-    let path = root.join(stage);
+fn stale(relative: &str) -> Error {
+    Error::decision(
+        "DOCTOR_REPAIR_STALE",
+        format!("{} changed during repair", crate::names::visible(relative)),
+    )
+}
+
+impl Plan {
+    fn verify(&self, relative: &str, path: &Path, private_copy: bool) -> Result<()> {
+        let expected = &self.originals[relative];
+        let actual = match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.is_dir() && matches!(expected[0].1, EntryState::Directory(_)) =>
+            {
+                tree(path)?
+            }
+            Ok(metadata) => vec![(PathBuf::new(), state_of(path, &metadata)?)],
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                vec![(PathBuf::new(), EntryState::Missing)]
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let matches = if private_copy {
+            expected.len() == actual.len()
+                && expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|((name, state), (copy_name, copy))| {
+                        name == copy_name && state.matches_copy(copy)
+                    })
+        } else {
+            expected == &actual
+        };
+        if !matches {
+            return Err(stale(relative));
+        }
+        Ok(())
+    }
+}
+
+/// Check all parents. A stage that is itself a link moves as one.
+fn entry_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let path = root.join(relative);
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(Error::new("INVALID_PATH", "A stage has no parent"));
+        return Err(Error::new("INVALID_PATH", "A repair entry has no parent"));
     };
     Ok(index::validate_path(parent)?.join(name))
 }
@@ -172,7 +230,8 @@ fn plan(vault: &Vault) -> Result<Plan> {
     } else {
         doctor::missing_empty_directories(vault, &found)
     };
-    let stages = doctor::stages(vault);
+    let mut stages = doctor::stages(vault);
+    stages.sort();
     // Files inside a stage move with it; they are not "left where they are".
     let mut found = found;
     found.untracked.retain(|path| {
@@ -180,15 +239,15 @@ fn plan(vault: &Vault) -> Result<Plan> {
             .iter()
             .any(|stage| path == stage || path.starts_with(&format!("{stage}/")))
     });
+    let mut originals = BTreeMap::new();
     let mut digest = blake3::Hasher::new();
-    digest.update(b"kinana doctor --repair v1\0");
-    digest.update(gitlog::head_commit(root)?.as_bytes());
+    let head = gitlog::head_commit(root)?;
+    digest.update(b"kinana doctor --repair v2\0");
+    digest.update(head.as_bytes());
     digest.update(b"\0index\0");
-    match fs::read(root.join(".git/index")) {
-        Ok(bytes) => digest.update(blake3::hash(&bytes).as_bytes()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => digest.update(b"none"),
-        Err(error) => return Err(error.into()),
-    };
+    let index_state = describe(root, ".git/index")?;
+    digest.update(index_state.to_string().as_bytes());
+    originals.insert(".git/index".into(), vec![(PathBuf::new(), index_state)]);
     for (label, paths) in [
         ("restore", &found.restore),
         ("unstage", &found.unstage),
@@ -200,7 +259,14 @@ fn plan(vault: &Vault) -> Result<Plan> {
         for path in paths {
             digest.update(path.as_bytes());
             digest.update(b"\0");
-            digest.update(describe(root, path)?.as_bytes());
+            let state = describe(root, path)?;
+            digest.update(state.to_string().as_bytes());
+            if label == "restore" {
+                if !matches!(state, EntryState::File(_, _) | EntryState::Missing) {
+                    return Err(stale(path));
+                }
+                originals.insert(path.clone(), vec![(PathBuf::new(), state)]);
+            }
             digest.update(b"\0");
         }
     }
@@ -208,14 +274,18 @@ fn plan(vault: &Vault) -> Result<Plan> {
     for stage in &stages {
         digest.update(stage.as_bytes());
         digest.update(b"\0");
-        for (relative, state) in tree(&root.join(stage), true)? {
-            digest.update(relative.as_bytes());
+        let entries = tree(&entry_path(root, stage)?)?;
+        for (relative, state) in &entries {
+            digest.update(relative.as_os_str().as_encoded_bytes());
             digest.update(b"\0");
-            digest.update(state.as_bytes());
+            digest.update(state.to_string().as_bytes());
             digest.update(b"\0");
         }
+        originals.insert(stage.clone(), entries);
     }
     Ok(Plan {
+        originals,
+        head,
         restore: found.restore,
         unstage: found.unstage,
         recreate_directories,
@@ -227,7 +297,7 @@ fn plan(vault: &Vault) -> Result<Plan> {
 }
 
 /// What is at `relative` now, without following a link anywhere on the way.
-fn describe(root: &Path, relative: &str) -> Result<String> {
+fn describe(root: &Path, relative: &str) -> Result<EntryState> {
     let mut path = root.to_path_buf();
     let parts = relative.split('/').collect::<Vec<_>>();
     for (n, part) in parts.iter().enumerate() {
@@ -240,42 +310,31 @@ fn describe(root: &Path, relative: &str) -> Result<String> {
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                return Ok("missing".into());
+                return Ok(EntryState::Missing);
             }
             Err(error) => return Err(error.into()),
         };
         if n + 1 < parts.len() {
             if !metadata.is_dir() {
-                return Ok("blocked".into());
+                return Ok(EntryState::Blocked);
             }
             continue;
         }
         return state_of(&path, &metadata);
     }
-    Ok("missing".into())
+    Ok(EntryState::Missing)
 }
 
-fn state_of(path: &Path, metadata: &fs::Metadata) -> Result<String> {
-    state_with(path, metadata, true)
-}
-
-/// Without `modes`, only kinds, link targets and bytes count: the backup
-/// copies are private whatever the original's mode was.
-fn state_with(path: &Path, metadata: &fs::Metadata, modes: bool) -> Result<String> {
+fn state_of(path: &Path, metadata: &fs::Metadata) -> Result<EntryState> {
     let kind = metadata.file_type();
-    let mode = if modes {
-        format!("{:o}", mode(metadata))
-    } else {
-        String::new()
-    };
     Ok(if kind.is_symlink() {
-        format!("link:{}", fs::read_link(path)?.to_string_lossy())
+        EntryState::Link(fs::read_link(path)?)
     } else if kind.is_dir() {
-        format!("dir:{mode}")
+        EntryState::Directory(mode(metadata))
     } else if kind.is_file() {
-        format!("file:{mode}:{}", blake3::hash(&fs::read(path)?))
+        EntryState::File(mode(metadata), blake3::hash(&fs::read(path)?))
     } else {
-        "other".into()
+        EntryState::Other
     })
 }
 
@@ -293,7 +352,7 @@ fn mode(metadata: &fs::Metadata) -> u32 {
 
 /// Every entry under a stage (or the stage itself when it is a file), in a
 /// stable order, never following a link.
-fn tree(top: &Path, modes: bool) -> Result<Vec<(String, String)>> {
+fn tree(top: &Path) -> Result<Tree> {
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(top)
         .follow_links(false)
@@ -305,10 +364,9 @@ fn tree(top: &Path, modes: bool) -> Result<Vec<(String, String)>> {
             .path()
             .strip_prefix(top)
             .unwrap_or(entry.path())
-            .to_string_lossy()
-            .into_owned();
+            .to_path_buf();
         let metadata = fs::symlink_metadata(entry.path())?;
-        entries.push((relative, state_with(entry.path(), &metadata, modes)?));
+        entries.push((relative, state_of(entry.path(), &metadata)?));
     }
     Ok(entries)
 }
@@ -387,29 +445,30 @@ fn backup(vault: &Vault, home: &Path, stamp: &str, plan: &Plan) -> Result<Backup
     let mut files = Vec::new();
     let mut manifest = String::from("# Kinana doctor --repair backup\n");
     for path in &plan.restore {
-        let source = root.join(path);
-        let state = describe(root, path)?;
-        if !state.starts_with("file:") {
+        let state = &plan.originals[path][0].1;
+        if *state == EntryState::Missing {
             continue;
         }
+        let source = entry_path(root, path)?;
+        plan.verify(path, &source, false)?;
         let target = directory.join("vault").join(path);
         copy_file(&source, &target, &directory)?;
-        if describe(root, path)? != state {
-            return Err(Error::new(
-                "IO_ERROR",
-                format!(
-                    "{} changed while it was copied",
-                    crate::names::visible(path)
-                ),
-            ));
-        }
+        plan.verify(path, &target, true)?;
         manifest.push_str(&format!("vault/{path}\t{state}\n"));
         files.push(path.clone());
+    }
+    let git_index = entry_path(root, ".git/index")?;
+    let saved_index = directory.join("git-index");
+    plan.verify(".git/index", &git_index, false)?;
+    if plan.was_present(".git/index") {
+        copy_file(&git_index, &saved_index, &directory)?;
+        plan.verify(".git/index", &saved_index, true)?;
+        manifest.push_str("git-index\n");
     }
     // Content only Git's index holds (staged, then changed or removed on
     // disk) is lost from the index by the restore: copy it too.
     for path in plan.restore.iter().chain(&plan.unstage) {
-        let Some(bytes) = gitlog::index_file(root, path)? else {
+        let Some(bytes) = gitlog::index_file(root, path, &saved_index)? else {
             continue;
         };
         if gitlog::head_file(root, path)?.as_deref() == Some(bytes.as_slice()) {
@@ -422,26 +481,13 @@ fn backup(vault: &Vault, home: &Path, stamp: &str, plan: &Plan) -> Result<Backup
         file.sync_all()?;
         manifest.push_str(&format!("index/{path}\t{}\n", blake3::hash(&bytes)));
     }
-    let git_index = root.join(".git/index");
-    if fs::symlink_metadata(&git_index).is_ok_and(|metadata| metadata.is_file()) {
-        copy_file(&git_index, &directory.join("git-index"), &directory)?;
-        manifest.push_str("git-index\n");
-    }
     for stage in &plan.stages {
-        let source = stage_path(root, stage)?;
+        let source = entry_path(root, stage)?;
         let target = directory.join("stages").join(stage);
         copy_tree(&source, &target, &directory)?;
-        if tree(&source, false)? != tree(&target, false)? {
-            return Err(Error::new(
-                "IO_ERROR",
-                format!(
-                    "The copy of {} does not match it",
-                    crate::names::visible(stage)
-                ),
-            ));
-        }
-        for (relative, state) in tree(&source, true)? {
-            manifest.push_str(&format!("stages/{stage}/{relative}\t{state}\n"));
+        plan.verify(stage, &target, true)?;
+        for (relative, state) in &plan.originals[stage] {
+            manifest.push_str(&format!("stages/{stage}/{}\t{state}\n", relative.display()));
         }
     }
     let mut file = new_private_file(&directory.join("MANIFEST.txt"))?;
@@ -484,6 +530,7 @@ fn private_parents(target: &Path, inside: &Path) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| Error::new("INVALID_PATH", "Backup path has no parent"))?;
+    index::validate_path(parent)?;
     if parent == inside || parent.is_dir() {
         return Ok(());
     }
@@ -552,3 +599,6 @@ fn copy_tree(source: &Path, target: &Path, inside: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,3 +1,4 @@
+import { UiMark } from "./UiMark";
 import {visibleName} from "../lib/paths";
 import { loadBundleSkills } from "../lib/bundle-skills";
 import { skillCount } from "../lib/presentation";
@@ -30,6 +31,6 @@ export function BundleEditor({t,initial,vault,onClose,onSaved}:{t:Text;initial:B
  <div className="button-row">{["claude","codex","cursor"].map(agent=><label className="checkbox-label" key={agent}><Checkbox checked={bundle.agents.includes(agent)} onCheckedChange={v=>update({agents:v?[...bundle.agents,agent]:bundle.agents.filter(a=>a!==agent)})}/><bdi>{agent}</bdi></label>)}</div>
  {loadError?<><ErrorNotice error={loadError} t={t}/><Button variant="outline" onClick={()=>setAttempt(n=>n+1)}>{t.retry}</Button></>:!skills&&<p role="status">{t.loading}</p>}
  <div className="bundle-members">{skills?.map(skill=>{const selected=bundle.skills.find(s=>s.id===skill.id);return <div key={skill.id} className="bundle-member"><label className="checkbox-label"><Checkbox checked={!!selected} disabled={busy} aria-label={skill.id} onCheckedChange={v=>update({skills:v?[...bundle.skills,{id:skill.id,role:"primary"}]:bundle.skills.filter(s=>s.id!==skill.id)})}/><bdi>{visibleName(skill.name)}</bdi>{(selected?.audit_level??skill.audit_level)==="risky"&&<span className="notice">{t.risky}</span>}</label>{selected&&<div className="member-options"><Choice label={t.role} value={selected.role} options={[{value:"primary",label:t.primary},{value:"secondary",label:t.secondary}]} onChange={role=>member(skill.id,{role})}/><Input aria-label={t.groupName} placeholder={t.groupName} value={selected.group||""} onChange={e=>member(skill.id,{group:e.target.value||undefined})}/></div>}</div>;})}</div>
- {preview&&<p className="notice">{t.bundlePreview}: <bdi>{bundle.name}</bdi> · {skillCount(bundle.skills.length,t.locale)}</p>}
+ {preview&&<p className="notice">{t.bundlePreview}: <bdi>{bundle.name}</bdi>{" "}<UiMark/>{" "}{skillCount(bundle.skills.length,t.locale)}</p>}
  <DialogFooter><Button variant="outline" onClick={onClose} disabled={busy}>{t.cancel}</Button><Button data-testid="bundle-save" onClick={()=>void save()} disabled={busy||!skills}>{preview?t.confirmSave:t.bundlePreview}</Button></DialogFooter></DialogContent></Dialog>;
 }

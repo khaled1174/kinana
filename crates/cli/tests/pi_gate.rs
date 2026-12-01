@@ -79,10 +79,14 @@ import json, os, sys, time
 mode = @MODE@
 record = {'argv': sys.argv[1:], 'offline': os.environ.get('PI_OFFLINE'), 'package_dir': os.environ.get('PI_PACKAGE_DIR'), 'cwd_entries': os.listdir('.')}
 if sys.argv[1:] == ['--version']:
+    if mode == 'switch_settings_at_probe':
+        os.replace(@FIXTURE@ + '/box.next', @FIXTURE@ + '/vault/box.toml')
     with open(@TRACE@, 'a') as f: f.write(json.dumps(record) + '\n')
     print('1.6.0' if mode == 'version' else @VERSION@)
     sys.exit(0)
 record['stdin'] = sys.stdin.read()
+if mode == 'switch_settings_at_probe':
+    os.replace(@FIXTURE@ + '/box.original', @FIXTURE@ + '/vault/box.toml')
 with open(@TRACE@, 'a') as f: f.write(json.dumps(record) + '\n')
 def out(event):
     print(json.dumps(event), flush=True)
@@ -219,6 +223,7 @@ out({'type': 'agent_end', 'messages': [], 'willRetry': False})
 out({'type': 'agent_settled', 'aborted': False})
 "#
         .replace("@MODE@", &serde_json::to_string(mode).unwrap())
+        .replace("@FIXTURE@", &serde_json::to_string(&self.s.root).unwrap())
         .replace("@EXTRA@", &serde_json::to_string(&extra.to_string()).unwrap())
         .replace("@VERSION@", &serde_json::to_string(version).unwrap())
         .replace("@TRACE@", &serde_json::to_string(&trace.to_string_lossy()).unwrap())
@@ -363,6 +368,214 @@ fn pi_is_off_by_default_and_never_started() {
     );
     assert!(f.calls().is_empty(), "Pi was started while disabled");
     assert_eq!(snapshot(&f.s.vault), before);
+}
+
+#[test]
+fn direct_pi_desktop_confirmation_binds_the_outbound_destination() {
+    use kinana_core::{ClassifyOptions, classify, gitlog, vault::Vault};
+
+    // Give the desktop core entry point the fixture's private HOME and PATH
+    // in its own process, without changing other tests' environment.
+    let Some(root) = std::env::var_os("KINANA_DIRECT_PI_TEST_ROOT") else {
+        let f = Fixture::new(true);
+        f.s.seed("peer", "Peer review", "other");
+        gitlog::commit(&f.s.vault, "Add an overlap candidate").unwrap();
+        f.pi("switch_settings_at_probe");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "direct_pi_desktop_confirmation_binds_the_outbound_destination",
+                "--nocapture",
+            ])
+            .env("KINANA_DIRECT_PI_TEST_ROOT", &f.s.root)
+            .env("HOME", &f.s.home)
+            .env(
+                "PATH",
+                std::env::join_paths([f.bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .env("KINANA_TEST_PI_PACKAGE_MANIFEST", f.manifest())
+            .env_remove("PI_CODING_AGENT_DIR")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert_eq!(f.prompts(), 1, "only the unchanged run sends a prompt");
+        let calls = f.calls();
+        let args = calls.last().unwrap()["argv"].as_array().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--provider", "test-provider"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--model", "test-model"]));
+        assert!(
+            calls.last().unwrap()["stdin"]
+                .as_str()
+                .unwrap()
+                .contains("Review API contracts")
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let vault = Vault::new(
+        root.join("vault"),
+        kinana_core::state::index_path(&root.join("home")).unwrap(),
+    );
+    let options = ClassifyOptions {
+        ids: vec!["ui".into()],
+        agent: "pi".into(),
+        confirmed: true,
+        ..Default::default()
+    };
+    let preview = classify::classify(
+        &vault,
+        &ClassifyOptions {
+            dry_run: true,
+            ..options.clone()
+        },
+    )
+    .unwrap();
+    let shown = kinana_core::diagnostics::classification_preview(&preview, "pi").unwrap();
+    let destination = &shown["estimated_tokens"]["direct_pi"];
+    assert_eq!(destination["provider"], "test-provider");
+    assert_eq!(destination["model"], "test-model");
+    assert_eq!(destination["model_default"], false);
+    assert!(shown.get("pi_confirmation").is_none());
+    let estimate = serde_json::from_value(shown["estimated_tokens"].clone()).unwrap();
+    let start = || classify::classify_confirmed(&vault, &options, &estimate, &Default::default());
+    let config = vault.root.join("box.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let changed = original
+        .replace("test-provider", "other-provider")
+        .replace("test-model", "other-model");
+    // If an old build sends a request, the fake still has a complete local fixture.
+    fs::write(root.join("box.next"), &changed).unwrap();
+    fs::write(root.join("box.original"), &original).unwrap();
+    check_equal_cost_prompt_edits(&vault, &options, &estimate, &root);
+    for (before, after) in [
+        ("test-provider", "other-provider"),
+        ("test-model", "other-model"),
+        ("enabled = true", "enabled = true\nthinking = \"low\""),
+    ] {
+        fs::write(&config, original.replace(before, after)).unwrap();
+        gitlog::commit(&vault.root, "Change the synthetic Pi setting").unwrap();
+        let result = start();
+        assert!(
+            !root.join("pi-trace.jsonl").exists(),
+            "stale desktop preview reached fake Pi"
+        );
+        assert_eq!(result.unwrap_err().code, "CLASSIFY_ESTIMATE_CHANGED");
+    }
+    fs::write(&config, &original).unwrap();
+    gitlog::commit(&vault.root, "Restore the previewed destination").unwrap();
+    let skill = vault.root.join("skills/ui/SKILL.md");
+    let input = fs::read_to_string(&skill).unwrap();
+    fs::write(&skill, input.replace("# Body", "# Edit")).unwrap();
+    gitlog::commit(&vault.root, "Change equal-length fixture text").unwrap();
+    assert_eq!(start().unwrap_err().code, "CLASSIFY_ESTIMATE_CHANGED");
+    assert!(!root.join("pi-trace.jsonl").exists());
+    fs::write(&skill, input).unwrap();
+    gitlog::commit(&vault.root, "Restore fixture text").unwrap();
+    // The version probe now switches box.toml after estimate validation but
+    // before any prompt is sent. The parent counts calls in the fake runner.
+    assert_eq!(start().unwrap_err().code, "CLASSIFY_ESTIMATE_CHANGED");
+    let trace = fs::read_to_string(root.join("pi-trace.jsonl")).unwrap();
+    assert_eq!(trace.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&trace).unwrap()["argv"],
+        json!(["--version"])
+    );
+    fs::write(&config, &original).unwrap();
+    fs::write(root.join("box.next"), original).unwrap();
+    assert_eq!(start().unwrap().agent_calls, 1);
+}
+
+fn check_equal_cost_prompt_edits(
+    vault: &kinana_core::vault::Vault,
+    options: &kinana_core::ClassifyOptions,
+    estimate: &kinana_core::TokenEstimate,
+    root: &Path,
+) {
+    use kinana_core::{ClassifyOptions, classify, gitlog};
+    let config = vault.root.join("box.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let preview_options = ClassifyOptions {
+        dry_run: true,
+        ..options.clone()
+    };
+    let check_stale_prompt = |field: &str| {
+        let fresh = classify::classify(vault, &preview_options)
+            .unwrap()
+            .estimated_tokens;
+        assert_eq!(
+            serde_json::to_value(&fresh).unwrap(),
+            serde_json::to_value(estimate).unwrap(),
+            "{field} changed the cost"
+        );
+        let result = classify::classify_confirmed(vault, options, estimate, &Default::default());
+        assert!(
+            !root.join("pi-trace.jsonl").exists(),
+            "stale {field} reached the Pi probe"
+        );
+        assert_eq!(
+            result.unwrap_err().code,
+            "CLASSIFY_ESTIMATE_CHANGED",
+            "{field}"
+        );
+    };
+    let peer = vault.root.join("skills/peer/SKILL.md");
+    let peer_text = fs::read_to_string(&peer).unwrap();
+    for (field, before, after) in [
+        (
+            "peer description",
+            "Review API contracts",
+            "Review CLI contracts",
+        ),
+        ("peer name", "Peer review", "Peer design"),
+    ] {
+        fs::write(&peer, peer_text.replace(before, after)).unwrap();
+        gitlog::commit(&vault.root, "Edit an overlap candidate").unwrap();
+        check_stale_prompt(field);
+    }
+    fs::write(&peer, peer_text).unwrap();
+    gitlog::commit(&vault.root, "Restore the overlap candidate").unwrap();
+    let saved = vault.config().unwrap();
+    for (field, before, after) in [
+        ("allowed categories", "\"mobile\"", "\"custom\""),
+        ("allowed stacks", "\"react\"", "\"solid\""),
+        ("allowed stages", "\"plan\"", "\"prep\""),
+    ] {
+        let modified = original.replace(before, after);
+        assert_ne!(modified, original);
+        fs::write(&config, modified).unwrap();
+        gitlog::commit(&vault.root, "Rename an allowed value").unwrap();
+        check_stale_prompt(field);
+    }
+    // The definitions template also sends the guide as part of the prompt.
+    let guide_estimate = |rule: &str| {
+        let mut modified = saved.clone();
+        modified.definitions.rules = Some(vec![rule.into()]);
+        fs::write(&config, toml::to_string(&modified).unwrap()).unwrap();
+        gitlog::commit(&vault.root, "Edit a taxonomy rule").unwrap();
+        classify::classify_with_template(
+            vault,
+            &preview_options,
+            classify::PromptTemplate::Definitions,
+        )
+        .unwrap()
+        .estimated_tokens
+    };
+    let guide_a = guide_estimate("First rule");
+    let guide_b = guide_estimate("Other rule");
+    assert_eq!(
+        serde_json::to_value(&guide_a).unwrap(),
+        serde_json::to_value(&guide_b).unwrap()
+    );
+    assert_ne!(
+        guide_a.direct_pi.unwrap().token,
+        guide_b.direct_pi.unwrap().token
+    );
+    fs::write(&config, original).unwrap();
+    gitlog::commit(&vault.root, "Restore the previewed taxonomy").unwrap();
 }
 
 #[test]
@@ -877,7 +1090,7 @@ fn an_unreviewed_version_gets_no_prompt() {
         report["stopped"]["message"]
             .as_str()
             .unwrap()
-            .contains("is pending review; accepted versions: 1.5.2, 1.6.1.")
+            .contains("is pending review; accepted versions: 1.5.2, 1.6.1, 1.7.0.")
     );
     assert_eq!(snapshot(&f.s.vault), before);
 }
@@ -1615,16 +1828,44 @@ fn pi_default_passes_the_provider_default_and_the_confirmation_binds_it() {
 
 #[test]
 fn reviewed_versions_bind_their_own_defaults_before_any_provider_starts() {
-    let versions = ["1.5.2", "1.6.1"];
-    for (provider, models) in [
-        ("azure", ["gpt-6.1-sol", "gpt-6.2-sol"]),
-        ("openai", ["gpt-6.1-sol", "gpt-6.2-sol"]),
-        ("openai-codex", ["gpt-6.1-sol", "gpt-6.2-sol"]),
-        (
-            "mistral",
-            ["devstral-medium-latest", "mistral-medium-latest"],
-        ),
-    ] {
+    bind_each_versions_own_default(
+        ["1.5.2", "1.6.1"],
+        &[
+            ("azure", ["gpt-6.1-sol", "gpt-6.2-sol"]),
+            ("openai", ["gpt-6.1-sol", "gpt-6.2-sol"]),
+            ("openai-codex", ["gpt-6.1-sol", "gpt-6.2-sol"]),
+            (
+                "mistral",
+                ["devstral-medium-latest", "mistral-medium-latest"],
+            ),
+        ],
+    );
+}
+
+/// Pi 1.7.0 (owner, 2026-11-29, rc2) moved three defaults from 1.6.1.
+#[test]
+fn pi_1_7_0_binds_its_own_defaults_before_any_provider_starts() {
+    bind_each_versions_own_default(
+        ["1.6.1", "1.7.0"],
+        &[
+            (
+                "cloudflare-workers-ai",
+                ["@cf/moonshotai/kimi-k2.7-code", "@cf/zai-org/glm-5.3"],
+            ),
+            (
+                "cloudflare-ai-gateway",
+                [
+                    "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+                    "workers-ai/@cf/zai-org/glm-5.3",
+                ],
+            ),
+            ("ant-ling", ["Ring-2.6-1T", "Ling-3.1-flash"]),
+        ],
+    );
+}
+
+fn bind_each_versions_own_default(versions: [&str; 2], cases: &[(&str, [&str; 2])]) {
+    for &(provider, models) in cases {
         let f = Fixture::new(true);
         let config = f.s.vault.join("box.toml");
         let original = fs::read_to_string(&config).unwrap();
@@ -1676,7 +1917,7 @@ fn reviewed_versions_bind_their_own_defaults_before_any_provider_starts() {
             assert!(f.calls().is_empty());
             save(&implicit);
         }
-        f.pi_with_version("1.6.1", "ok", &json!([]));
+        f.pi_with_version(versions[1], "ok", &json!([]));
         let (code, report) = f.run(&["classify", "ui", "--confirm", &tokens[1]]);
         assert_eq!(code, Some(0), "{report}");
         let trace = f.calls();

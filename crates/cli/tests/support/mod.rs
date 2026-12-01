@@ -1,6 +1,4 @@
-use kinana_core::{
-    Classification, Description, SkillMetadata, SourceInfo, hash::hash_directory,
-};
+use kinana_core::{Classification, Description, SkillMetadata, SourceInfo, hash::hash_directory};
 use std::{
     fs,
     path::{Path, PathBuf},

@@ -1,3 +1,4 @@
+import { UiMark } from "./UiMark";
 import {visibleName} from "../lib/paths";
 import {useEffect,useMemo,useRef,useState} from "react";
 import {settingsApi,asError,type CoreError,type ImportReport,type Audit} from "../bridge";
@@ -24,7 +25,7 @@ function AuditFold({audit,name,t}:{audit:Audit;name:string;t:Text}) {
  const p=settingsMessages[t.locale as "ar"|"en"];const [open,setOpen]=useState(false);
  const level=audit.level in t?t[audit.level as keyof Text] as string:audit.level;
  if(audit.rules_version&&!audit.details.length)return <p className="scan-audit-clean">{level}</p>;
- return <details className="scan-audit" data-testid={`scan-audit-${name}`} onToggle={e=>setOpen((e.target as HTMLDetailsElement).open)}><summary>{p.scanAuditNotes}: {new Intl.NumberFormat(t.locale).format(audit.details.length)} · {level}</summary>{open&&<AuditDetails audit={audit} t={t}/>}</details>;
+ return <details className="scan-audit" data-testid={`scan-audit-${name}`} onToggle={e=>setOpen((e.target as HTMLDetailsElement).open)}><summary>{p.scanAuditNotes}: {new Intl.NumberFormat(t.locale).format(audit.details.length)}{" "}<UiMark/>{" "}{level}</summary>{open&&<AuditDetails audit={audit} t={t}/>}</details>;
 }
 
 export function ScanDialog({t,roots,onClose,onImported,onScanned}:{t:Text;roots:string[];onClose:()=>void;onImported:(committed:boolean,ids:string[])=>Promise<void>;onScanned:()=>void}) {
@@ -104,7 +105,7 @@ export function ScanDialog({t,roots,onClose,onImported,onScanned}:{t:Text;roots:
  </label>;
  const row=(item:ScanItem,control:React.ReactNode,canEdit=false)=><article key={item.path}><label className="checkbox-label">{control}<strong dir="auto">{visibleName(item.name||item.id||t.broken)}</strong>{item.id&&item.id!==item.name&&<code>{visibleName(item.id)}</code>}<Badge variant="outline">{item.status in p?p[item.status as "new"]:item.status}</Badge></label><PathView path={item.path} tail/><AuditFold audit={item.audit} name={item.name??item.path} t={t}/>{canEdit&&descriptionInput(item)}</article>;
 
- return <Dialog open onOpenChange={value=>{if(!value)void close();}}><DialogContent className="scan-dialog" closeLabel={t.close} showCloseButton={!importing&&!starting}>
+ return <Dialog open onOpenChange={value=>{if(!value)void close();}}><DialogContent className="scan-dialog" closeLabel={t.close} showCloseButton={!importing&&!starting} aria-busy={!!report&&!!approvalKey&&approval?.key!==approvalKey&&!descriptionError}>
   <DialogHeader><DialogTitle>{p.scanTitle}</DialogTitle><DialogDescription>{p.scanHint}</DialogDescription></DialogHeader>
   <div className="scan-roots">{roots.map(root=><PathView key={root} path={root}/>)}</div>
   {report&&plan&&<>
@@ -132,8 +133,8 @@ export function ScanDialog({t,roots,onClose,onImported,onScanned}:{t:Text;roots:
    {error&&<div data-testid="scan-error"><ErrorNotice error={error} t={t}/>{error.code==="NAME_CONFLICT"&&plan&&plan.conflicts.length>0&&<p className="settings-help" dir="auto">{p.scanConflictNames}: {plan.conflicts.map(c=>visibleName(c.name)).join("، ")}</p>}<details className="scan-error-details"><summary>{p.scanErrorDetails}</summary><p dir="auto">{visibleName(error.message)}</p></details></div>}
    {descriptionError&&<ErrorNotice error={descriptionError} t={t}/>}
    {cancelled&&<p className="scan-cancelled" role="status" data-testid="scan-cancelled">{p.scanCancelled}</p>}
-   {busy&&<div role="status" className="operation-progress" data-testid="scan-progress"><p>{stageText}{counted&&<> · <bdi data-testid="scan-progress-count">{number.format(counts.completed)} {p.scanOf} {number.format(counts.total)}</bdi></>}</p><Progress value={counted?Math.round(counts.completed*100/counts.total):null} aria-label={t.progress}/></div>}
-   {report&&selection&&!busy&&<p className="scan-summary" data-testid="scan-summary">{p.scanToAdd}: {number.format(selection.added)} · {p.scanToRecord}: {number.format(selection.locations)}</p>}
+   {busy&&<div role="status" className="operation-progress" data-testid="scan-progress"><p>{stageText}{counted&&<>{" "}<UiMark/>{" "}<bdi data-testid="scan-progress-count">{number.format(counts.completed)} {p.scanOf} {number.format(counts.total)}</bdi></>}</p><Progress value={counted?Math.round(counts.completed*100/counts.total):null} aria-label={t.progress}/></div>}
+   {report&&selection&&!busy&&<p className="scan-summary" data-testid="scan-summary">{p.scanToAdd}: {number.format(selection.added)}{" "}<UiMark/>{" "}{p.scanToRecord}: {number.format(selection.locations)}</p>}
    {report&&selection&&selection.risky>0&&!allowRisky&&<p className="scan-risky-hint" data-testid="scan-risky-hint">{p.scanRiskyHint} ({number.format(selection.risky)}). {p.scanRiskyAction}</p>}
    {report&&<label className="checkbox-label"><Checkbox data-testid="scan-allow-risky" checked={allowRisky} onCheckedChange={v=>setAllowRisky(!!v)} disabled={busy}/>{p.approveRisk}</label>}
    <DialogFooter>

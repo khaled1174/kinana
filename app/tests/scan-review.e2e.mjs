@@ -1,3 +1,4 @@
+import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,renameSync,existsSync,readdirSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
@@ -34,7 +35,7 @@ describe('Scan review — first run with duplicates and drifted versions (round 
   // Notes are folded: a count in the summary, the notes only after opening.
   const folds=await $$('[data-testid="scan-new"] details.scan-audit');assert.ok(folds.length>0,'fixture has audit notes');
   const fold=folds[0];assert.equal(await fold.getAttribute('open'),null);assert.equal((await fold.$$('.audit-details')).length,0);assert.match(await fold.$('summary').getText(),/ملاحظات الفحص: /);
-  await fold.$('summary').click();await fold.$('.audit-details').waitForDisplayed();await fold.$('summary').click();
+  await fold.$('summary').click();await checkpoint('06-audit-fold');await fold.$('.audit-details').waitForDisplayed();await fold.$('summary').click();
   await browser.saveScreenshot(path.join(evidence,'scan-review-ar.png'));
   assert.equal(head(),initialHead);
  });
@@ -66,7 +67,7 @@ describe('Scan review — first run with duplicates and drifted versions (round 
  });
  it('adds each new skill once and records duplicates and the other version as locations',async()=>{
   await $('[data-testid="confirm-scan-import"]').waitForEnabled();await $('[data-testid="confirm-scan-import"]').click();await browser.waitUntil(async()=>!await $('.scan-dialog').isExisting(),{timeout:90000});
-  const ids=cli(['list']).map(s=>s.id).sort();
+  await checkpoint('06-import-success');const ids=cli(['list']).map(s=>s.id).sort();
   const expected=[...state.fresh.filter(id=>id!=='emil-animations'),'emil-color',conflict].sort();assert.deepEqual(ids,expected);
   assert.deepEqual(readdirSync(path.join(vault,'skills')).sort(),expected);
   const color=cli(['show','emil-color']);for(const folder of ['color','color-copy'])assert.ok(color.locations.includes(path.join(skills,folder)),folder);

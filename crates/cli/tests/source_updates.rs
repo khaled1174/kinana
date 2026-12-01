@@ -816,3 +816,95 @@ fn confirmation_binds_ignored_manifest_bytes_even_when_size_inode_and_mtime_are_
     assert_eq!(result["error"]["code"], "SOURCE_PREVIEW_STALE");
     assert_eq!(snapshot(&f.s.vault), before);
 }
+
+#[test]
+fn local_git_directory_blocks_content_replacement_at_any_depth() {
+    let f = Fixture::new();
+    f.advance("Revised upstream instructions.");
+    let preview = f.run(&["update", "alpha"], 2);
+    let token = preview["preview_token"].as_str().unwrap();
+    let skill = f.s.vault.join("skills/alpha");
+    for relative in [".git", "assets/.git"] {
+        let private = skill.join(relative);
+        fs::create_dir_all(private.join("refs")).unwrap();
+        fs::write(private.join("refs/local"), b"local-only fixture bytes").unwrap();
+        let before = snapshot(&f.s.vault);
+        let state = snapshot(&f.s.home);
+        for args in [
+            vec!["update", "alpha"],
+            vec!["update", "alpha", "--confirm", token],
+        ] {
+            let result = f.run(&args, 2);
+            assert_eq!(result["error"]["reason_code"], "SOURCE_UPDATE_LOCAL_GIT");
+            assert_eq!(result["error"]["code"], "SKILL_HAS_UNRECOVERABLE_CONTENT");
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("skills/alpha/{relative}")),
+                "{message}"
+            );
+            assert!(message.contains("undo"), "{message}");
+            assert_eq!(snapshot(&f.s.vault), before);
+            assert_eq!(snapshot(&f.s.home), state);
+        }
+        fs::rename(private, f.s.root.join(format!("saved-{}", relative.len()))).unwrap();
+    }
+}
+
+#[test]
+fn provenance_only_update_preserves_local_git_directory() {
+    let f = Fixture::new();
+    f.advance("Changes alpha only.");
+    let skill = f.s.vault.join("skills/beta");
+    for relative in [".git", "assets/.git"] {
+        let private = skill.join(relative);
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("local"), b"local-only fixture bytes").unwrap();
+    }
+    let link = skill.join("assets/.git/metadata-link");
+    std::os::unix::fs::symlink("local", &link).unwrap();
+    let before = snapshot(&skill);
+    let preview = f.run(&["update", "beta"], 2);
+    assert_eq!(preview["status"], "source_advanced", "{preview}");
+    let token = preview["preview_token"].as_str().unwrap();
+    assert_eq!(
+        f.run(&["update", "beta", "--confirm", token], 0)["committed"],
+        true
+    );
+    assert_eq!(snapshot(&skill), before);
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("local"));
+    assert!(
+        preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["reason_code"] == "SOURCE_UPDATE_LOCAL_GIT_PRESERVED")
+    );
+}
+
+#[test]
+fn mode_change_explains_a_nested_local_git_directory_with_links() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    fs::set_permissions(
+        f.repo.join("skills/alpha/SKILL.md"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    git(&f.repo, &["add", "--", "skills/alpha/SKILL.md"]);
+    git(&f.repo, &["commit", "-qm", "mode only"]);
+    let private = f.s.vault.join("skills/alpha/assets/.git");
+    fs::create_dir(&private).unwrap();
+    symlink("local-fixture", private.join("link")).unwrap();
+    let result = f.run(&["update", "alpha"], 2);
+    assert_eq!(result["error"]["code"], "SKILL_HAS_UNRECOVERABLE_CONTENT");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skills/alpha/assets/.git")
+    );
+    assert_eq!(
+        fs::read_link(private.join("link")).unwrap(),
+        Path::new("local-fixture")
+    );
+}

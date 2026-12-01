@@ -183,6 +183,124 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
         })
         .collect()
 }
+/// 0.6 V3: how widely each vault skill is enabled across the projects that
+/// [`list`] could inspect. App only; not part of the CLI JSON contract.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Spread {
+    /// M: the projects that could be inspected (`ok` or `no_lock`).
+    pub scanned: usize,
+    /// Projects that could not be inspected. They are not part of M.
+    pub unscanned: Vec<UnscannedProject>,
+    /// Every vault skill with the inspected projects where Kinana enabled it.
+    /// N is `projects.len()`. In ID order; the app ranks them.
+    pub skills: Vec<SkillSpread>,
+    /// Unmanaged local skills, kept apart and never counted in N.
+    pub local: Vec<LocalSpread>,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct UnscannedProject {
+    pub path: PathBuf,
+    pub name: String,
+    pub state: String,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SkillSpread {
+    pub id: String,
+    pub name: String,
+    pub projects: Vec<SpreadProject>,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct LocalSpread {
+    pub name: String,
+    pub projects: Vec<SpreadProject>,
+}
+/// One project, once per skill identity, with every agent that uses it there.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SpreadProject {
+    pub path: PathBuf,
+    pub name: String,
+    pub agents: Vec<String>,
+}
+
+/// Count from what [`list`] observed, without reading anything again.
+/// A project counts once per skill identity, however many agents use the
+/// skill there: Codex and Cursor sharing `.agents/skills` are one project.
+pub fn spread(projects: &[Project], records: &[crate::SkillRecord]) -> Spread {
+    use std::collections::BTreeMap;
+    type Seen = BTreeMap<String, BTreeMap<PathBuf, (String, BTreeSet<String>)>>;
+    fn add(seen: &mut Seen, key: &str, project: &Project, agent: &str) {
+        seen.entry(key.to_string())
+            .or_default()
+            .entry(project.path.clone())
+            .or_insert_with(|| (project.name.clone(), BTreeSet::new()))
+            .1
+            .insert(agent.to_string());
+    }
+    fn projects_of(seen: &mut Seen, key: &str) -> Vec<SpreadProject> {
+        seen.remove(key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, (name, agents))| SpreadProject {
+                path,
+                name,
+                agents: agents.into_iter().collect(),
+            })
+            .collect()
+    }
+    let mut scanned = 0;
+    let mut unscanned = vec![];
+    let mut enabled = Seen::new();
+    let mut local = Seen::new();
+    for project in projects {
+        if !matches!(project.state.as_str(), "ok" | "no_lock") {
+            unscanned.push(UnscannedProject {
+                path: project.path.clone(),
+                name: project.name.clone(),
+                state: project.state.clone(),
+            });
+            continue;
+        }
+        scanned += 1;
+        for activation in &project.activations {
+            add(&mut enabled, &activation.id, project, &activation.agent);
+        }
+        for item in &project.local {
+            let name = item.entry.name.clone().unwrap_or_else(|| {
+                item.entry
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            add(&mut local, &name, project, &item.agent);
+        }
+    }
+    let mut records = records.iter().collect::<Vec<_>>();
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    let skills = records
+        .into_iter()
+        .map(|record| SkillSpread {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            projects: projects_of(&mut enabled, &record.id),
+        })
+        .collect();
+    let names = local.keys().cloned().collect::<Vec<_>>();
+    let local = names
+        .into_iter()
+        .map(|name| LocalSpread {
+            projects: projects_of(&mut local, &name),
+            name,
+        })
+        .collect();
+    Spread {
+        scanned,
+        unscanned,
+        skills,
+        local,
+    }
+}
 #[derive(Debug, Serialize)]
 pub struct Change {
     pub target: PathBuf,

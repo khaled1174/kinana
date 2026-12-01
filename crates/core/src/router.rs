@@ -47,6 +47,9 @@ const SUPERSEDED_TEMPLATES: &[&str] = &[
     // Beta 0.2.0 (release built from 5bfc205): before each command had to be
     // its own call starting with the full path (owner, round 12).
     include_str!("../../../router-skill/superseded/templates/SKILL-0.2.0.md"),
+    // Releases 0.3.0 and the 0.4.0 betas (93cd873): before the 0.6 skill
+    // health line pointing to `kinana report --help` (owner's option هـ).
+    include_str!("../../../router-skill/superseded/templates/SKILL-0.3.0.md"),
 ];
 /// Far above any shipped router text; bounds what an ownership check reads.
 const MAX_SKILL_BYTES: usize = 64 * 1024;
@@ -1168,7 +1171,7 @@ mod tests {
     }
 
     const CURRENT_SKILL_HASH_PIN: &str =
-        "d07ffee0f73369bbffcfca6cc45abf6679f9cc26a40433d04a765750ca652433";
+        "184835e588780a4a36a75114b63873d4e715b4ebae4d140b0be1f511a181a1fe";
 
     /// A template as an earlier release with the CLI path could have shipped.
     pub(super) const OLD_TEMPLATE: &str = concat!(
@@ -1884,6 +1887,38 @@ mod tests {
             installed_text().len()
         );
         assert_eq!(hex(SKILL), CURRENT_SKILL_HASH_PIN);
+    }
+
+    /// 0.6 (owner's option هـ, 2026-11-28): one line under 80 bytes points
+    /// the agent to `kinana report --help`, which carries the instructions
+    /// (the CLI test `report_help_carries_the_router_instructions_verbatim`
+    /// checks its three sentences). The limit stays 3,584 bytes.
+    #[test]
+    fn the_skill_health_line_is_one_short_pointer_to_report_help() {
+        let lines = SKILL
+            .lines()
+            .filter(|line| line.contains("kinana report"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            ["If a skill fails, run `kinana report --help` and follow it."]
+        );
+        assert!(lines[0].len() < 80, "{} bytes", lines[0].len());
+        assert_eq!(MAX_INSTALLED_BYTES, 3584);
+        // H14 (2026-11-28): the agent never loaded the router when a skill
+        // failed, so it never read that line. The description, which is
+        // always in the agent's context, now names that moment (owner's
+        // decision, 32 bytes).
+        let description = SKILL
+            .split_once("\ndescription: ")
+            .and_then(|(_, rest)| rest.split_once('\n'))
+            .map(|(line, _)| line)
+            .unwrap();
+        assert!(
+            description.ends_with(" Also use it when a skill fails."),
+            "{description}"
+        );
+        assert!(description.chars().count() <= 1024);
     }
 
     #[test]

@@ -33,7 +33,11 @@ mod manifest;
 
 /// Pi versions whose source was reviewed for the gate above. Any other
 /// version is "not reviewed" and is never given a prompt.
-pub const REVIEWED_VERSIONS: &[&str] = &[manifest::VERSION_1_5_2, manifest::VERSION_1_6_1];
+pub const REVIEWED_VERSIONS: &[&str] = &[
+    manifest::VERSION_1_5_2,
+    manifest::VERSION_1_6_1,
+    manifest::VERSION_1_7_0,
+];
 
 /// Fixed system prompt: the real instructions travel on stdin with the data.
 pub const SYSTEM_PROMPT: &str = "You classify one coding-agent skill and answer with one JSON object only. You have no tools. Follow the instructions in the user message.";
@@ -66,6 +70,7 @@ fn default_model(version: &str, provider: &str) -> Option<&'static str> {
     match version {
         manifest::VERSION_1_5_2 => manifest::DEFAULT_MODELS_1_5_2,
         manifest::VERSION_1_6_1 => manifest::DEFAULT_MODELS_1_6_1,
+        manifest::VERSION_1_7_0 => manifest::DEFAULT_MODELS_1_7_0,
         _ => return None,
     }
     .iter()
@@ -77,21 +82,24 @@ fn default_model(version: &str, provider: &str) -> Option<&'static str> {
 /// default for the provider when none is chosen (owner, 2026-11-24).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModel {
+    pub provider: String,
     pub model: String,
     /// The settings leave the model to Pi's default for the provider.
-    pub pi_default: bool,
+    pub model_default: bool,
 }
 
 fn resolved_model(version: &str, settings: &PiSettings) -> Option<ResolvedModel> {
     if !settings.model.is_empty() {
         return Some(ResolvedModel {
+            provider: settings.provider.clone(),
             model: settings.model.clone(),
-            pi_default: false,
+            model_default: false,
         });
     }
     default_model(version, &settings.provider).map(|model| ResolvedModel {
+        provider: settings.provider.clone(),
         model: model.to_owned(),
-        pi_default: true,
+        model_default: true,
     })
 }
 
@@ -144,7 +152,7 @@ pub fn validate_settings(settings: &PiSettings) -> Result<()> {
 /// Every flag the owner required, always, plus `--no-mcp` and the remaining
 /// resource switches. Provider and thinking only when chosen; the model is
 /// the chosen one or Pi's default for the provider ([`resolved_model`]).
-fn arguments(settings: &PiSettings, model: &str) -> Vec<String> {
+fn arguments(provider: &str, model: &str, thinking: &str) -> Vec<String> {
     let mut args = [
         "-p",
         "--mode",
@@ -166,9 +174,9 @@ fn arguments(settings: &PiSettings, model: &str) -> Vec<String> {
     .map(str::to_owned)
     .collect::<Vec<_>>();
     for (flag, value) in [
-        ("--provider", settings.provider.as_str()),
+        ("--provider", provider),
         ("--model", model),
-        ("--thinking", settings.thinking.as_str()),
+        ("--thinking", thinking),
     ] {
         if !value.is_empty() {
             args.push(flag.into());
@@ -244,6 +252,7 @@ fn pinned(version: &str) -> Option<Pinned> {
     let files = match version {
         manifest::VERSION_1_5_2 => manifest::FILES_1_5_2,
         manifest::VERSION_1_6_1 => manifest::FILES_1_6_1,
+        manifest::VERSION_1_7_0 => manifest::FILES_1_7_0,
         _ => return None,
     };
     Some(Pinned {
@@ -1742,7 +1751,11 @@ pub(super) fn classify_pi(
         );
         return Ok(outcome);
     };
-    let args = arguments(settings, &planned.model.model);
+    let args = arguments(
+        &planned.model.provider,
+        &planned.model.model,
+        &settings.thinking,
+    );
     for attempt in 1..=2 {
         if !cwd.is_empty() {
             refused(
@@ -1763,6 +1776,14 @@ pub(super) fn classify_pi(
         if let Err(closed) = require_same_package(executable, &planned.version) {
             refused(&mut outcome, &closed.code, closed.message);
             return Ok(outcome);
+        }
+        // The version probe and the first attempt can take time. A later
+        // settings edit must stop even a retry before the prompt leaves.
+        if vault.config()?.classification_pi != *settings {
+            return Err(Error::decision(
+                "CLASSIFY_ESTIMATE_CHANGED",
+                "Pi settings changed; preview and confirm the destination again",
+            ));
         }
         outcome.attempts = attempt;
         let output = match run_program(
@@ -1905,7 +1926,10 @@ mod tests {
             model: "fake-model".into(),
             ..PiSettings::default()
         };
-        assert_eq!(recorded, arguments(&settings, &settings.model));
+        assert_eq!(
+            recorded,
+            arguments(&settings.provider, &settings.model, &settings.thinking)
+        );
     }
 
     /// One record checked by a fresh gate, after the header unless `first`.
@@ -2535,7 +2559,7 @@ mod tests {
     /// 2a9ab86, L1).
     #[test]
     fn every_required_flag_is_always_passed() {
-        let args = arguments(&PiSettings::default(), "");
+        let args = arguments("", "", "");
         for flag in [
             "--no-tools",
             "--no-extensions",
@@ -2550,16 +2574,7 @@ mod tests {
         let mode = args.iter().position(|a| a == "--mode").unwrap();
         assert_eq!(args[mode + 1], "json");
         assert!(!args.iter().any(|a| a == "--provider" || a == "--model"));
-        let chosen = arguments(
-            &PiSettings {
-                enabled: true,
-                provider: "openai-codex".into(),
-                model: "gpt-5.5".into(),
-                thinking: "low".into(),
-                account: "subscription".into(),
-            },
-            "gpt-5.5",
-        );
+        let chosen = arguments("openai-codex", "gpt-5.5", "low");
         assert!(chosen.windows(2).any(|w| w == ["--model", "gpt-5.5"]));
         assert!(chosen.windows(2).any(|w| w == ["--thinking", "low"]));
     }
@@ -2659,11 +2674,12 @@ mod tests {
         assert_eq!(
             resolved_model("1.5.2", &default),
             Some(ResolvedModel {
+                provider: "openai-codex".into(),
                 model: "gpt-6.1-sol".into(),
-                pi_default: true
+                model_default: true
             })
         );
-        let args = arguments(&default, "gpt-6.1-sol");
+        let args = arguments(&default.provider, "gpt-6.1-sol", &default.thinking);
         assert!(args.windows(2).any(|w| w == ["--provider", "openai-codex"]));
         assert!(args.windows(2).any(|w| w == ["--model", "gpt-6.1-sol"]));
         let chosen = PiSettings {
@@ -2671,7 +2687,7 @@ mod tests {
             ..default
         };
         assert_eq!(
-            resolved_model("1.5.2", &chosen).map(|r| (r.model, r.pi_default)),
+            resolved_model("1.5.2", &chosen).map(|r| (r.model, r.model_default)),
             Some(("gpt-5.5".into(), false))
         );
     }
@@ -2680,14 +2696,7 @@ mod tests {
     /// isolating switch of a classification.
     #[test]
     fn the_list_command_is_the_gate_without_a_prompt() {
-        let run = arguments(
-            &PiSettings {
-                enabled: true,
-                provider: "openai-codex".into(),
-                ..PiSettings::default()
-            },
-            "gpt-6.1-sol",
-        );
+        let run = arguments("openai-codex", "gpt-6.1-sol", "");
         for flag in LIST_ARGUMENTS.iter().filter(|f| **f != "--list-models") {
             assert!(run.iter().any(|a| a == flag), "{flag}");
         }
@@ -2814,6 +2823,40 @@ local\u{7}       ok-model                      8K       8K       no        no   
         }
         assert!(REVIEWED_VERSIONS.iter().all(|v| pinned(v).is_some()));
         assert!(pinned("1.5.3").is_none());
+    }
+
+    /// Pi 1.7.0 (owner, 2026-11-29, rc2): its 90 pinned files, and the
+    /// three defaults its changelog moved; every other default is 1.6.1's.
+    #[test]
+    fn pi_1_7_0_is_pinned_and_its_defaults_moved_only_where_published() {
+        let files = manifest::FILES_1_7_0;
+        assert_eq!(files.len(), 90);
+        assert!(files.iter().any(|(p, _)| *p == manifest::BIN));
+        assert!(files.iter().any(|(p, _)| *p == "package.json"));
+        let old = manifest::DEFAULT_MODELS_1_6_1;
+        let new = manifest::DEFAULT_MODELS_1_7_0;
+        assert_eq!(new.len(), 42);
+        assert!(new.windows(2).all(|w| w[0].0 < w[1].0), "sorted, unique");
+        let moved = new
+            .iter()
+            .filter(|pair| !old.contains(pair))
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moved,
+            [
+                ("ant-ling", "Ling-3.1-flash"),
+                ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+                ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+            ]
+        );
+        assert_eq!(
+            default_model("1.7.0", "cloudflare-workers-ai"),
+            Some("@cf/zai-org/glm-5.3")
+        );
+        assert_eq!(default_model("1.7.0", "openai-codex"), Some("gpt-6.2-sol"));
+        assert_eq!(reviewed_version("1.7.0\n").as_deref(), Ok("1.7.0"));
+        assert!(reviewed_version("1.7.1").is_err());
     }
 
     #[test]

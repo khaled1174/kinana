@@ -1018,24 +1018,33 @@ pub(crate) fn head_commit(root: &Path) -> Result<String> {
     Repository::open(root)?.head()
 }
 
-/// `git restore` for exactly `paths`, read by Git from stdin, NUL-separated
-/// and literal: no shell, no pattern, no conversion of any name. With
-/// `worktree` the files return to the last commit on disk too; without it
-/// only the index entry does (the file on disk stays).
-pub(crate) fn restore_paths(root: &Path, paths: &[String], worktree: bool) -> Result<()> {
+/// Materialize literal, NUL-delimited paths into a private worktree and index.
+pub(crate) fn prepare_repair(
+    root: &Path,
+    worktree: &Path,
+    index: &Path,
+    commit: &str,
+    paths: &[String],
+    restore_files: bool,
+) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
     let repository = Repository::open(root)?;
-    // As for every other Git write: no attribute from the vault may convert
-    // the bytes Git writes back (review of 4de5068).
     repository.install_attribute_guard()?;
-    let mut command = repository.command();
-    command.arg("--literal-pathspecs").arg("restore");
-    if worktree {
-        command.args(["--source=HEAD", "--staged", "--worktree"]);
-    } else {
-        command.arg("--staged");
+    let mut command = command_with(&repository.git, worktree);
+    command
+        .arg("--git-dir")
+        .arg(repository.root.join(".git"))
+        .arg("--work-tree")
+        .arg(worktree)
+        .env("GIT_INDEX_FILE", index)
+        .arg("--literal-pathspecs")
+        .arg("restore")
+        .arg(format!("--source={commit}"))
+        .arg("--staged");
+    if restore_files {
+        command.arg("--worktree");
     }
     command
         .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
@@ -1058,10 +1067,11 @@ pub(crate) fn restore_paths(root: &Path, paths: &[String], worktree: bool) -> Re
 
 /// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
 /// entry. Raw object bytes: no filter or conversion runs.
-pub(crate) fn index_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn index_file(root: &Path, path: &str, saved_index: &Path) -> Result<Option<Vec<u8>>> {
     let repository = Repository::open(root)?;
     let output = repository
         .command()
+        .env("GIT_INDEX_FILE", saved_index)
         .args(["cat-file", "blob", &format!(":0:{path}")])
         .output()?;
     Ok(output.status.success().then_some(output.stdout))
@@ -1271,17 +1281,29 @@ pub(crate) fn remote_hint_excluding(path: &Path, excluded_roots: &[PathBuf]) -> 
 
 /// Local configuration only: never fetch, push or start a remote helper.
 pub fn configured_remote(root: &Path) -> Result<Option<String>> {
+    Ok(remote_for_settings(root)?.0)
+}
+
+pub(crate) fn remote_for_settings(root: &Path) -> Result<(Option<String>, bool)> {
     // The Git that opened and checked the repository runs the command.
     let repository = Repository::open(root)?;
     let output = repository
         .command()
-        .args(["config", "--local", "--get", "remote.origin.url"])
+        .args(["config", "--local", "--null", "--get-all", "remote.origin.url"])
         .output()?;
     if output.status.code() == Some(1) {
-        return Ok(None);
+        return Ok((None, false));
     }
     let output = checked(output)?;
-    Ok(Some(String::from_utf8_lossy(&output.stdout).trim().into()))
+    let value = String::from_utf8_lossy(&output.stdout);
+    let mut visible = None;
+    for address in value.split_terminator('\0') {
+        if crate::settings::remote_contains_credentials(address) {
+            return Ok((None, true));
+        }
+        visible = Some(address.trim().to_owned());
+    }
+    Ok((visible, false))
 }
 pub(crate) fn configure_remote(root: &Path, url: &str) -> Result<()> {
     let repository = Repository::open(root)?;

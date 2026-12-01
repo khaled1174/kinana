@@ -6,6 +6,7 @@
 use crate::{Audit, AuditFinding, Error, Result, hash};
 mod environment;
 mod evidence;
+pub(crate) use evidence::may_reveal_secret;
 mod forms;
 mod packages;
 mod precision;

@@ -1,3 +1,4 @@
+import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,existsSync,readdirSync,lstatSync,unlinkSync,mkdirSync} from 'node:fs';
 import {syntheticSkill} from './support/synthetic-skill.mjs';
@@ -97,7 +98,7 @@ describe('Classify every vault skill through native core',()=>{
   await $('[data-testid="cancel-classify"]').click();
   await $('[data-testid="classification-stopped"]').waitForDisplayed({timeout:20000});
   assert.equal(await $('[data-testid="classification-stopped"]').getAttribute('data-reason'),'CANCELLED');
-  assert.match(await $('[data-testid="classification-stopped-counts"]').getText(),/صُنّفت: [1١] · بقيت دون تصنيف: [1١]/);
+  assert.match(await $('[data-testid="classification-stopped-counts"]').getText(),/صُنّفت: [1١]\s+بقيت دون تصنيف: [1١]/);
   await browser.saveScreenshot(path.join(evidence,'all-cancelled-ar.png'));
   await browser.waitUntil(()=>{try{process.kill(pid,0);return false;}catch(e){if(e.code==='ESRCH')return true;throw e;}});unlinkSync(process.env.KINANA_CLASSIFY_HOLD);
   // Both calls happened; exactly one commit, holding only the completed skill.
@@ -245,7 +246,7 @@ describe('Classify every vault skill through native core',()=>{
    await $('[data-testid="classification-stopped"]').waitForDisplayed({timeout:20000});latency=Date.now()-started;
    assert.equal(await $('[data-testid="classification-stopped"]').getAttribute('data-reason'),'CANCELLED');
    assert.ok(latency<5000,`cancel took ${latency} ms`);
-   assert.match(await $('[data-testid="classification-stopped-counts"]').getText(),/صُنّفت: [0٠] · بقيت دون تصنيف: [2٢]/);
+   assert.match(await $('[data-testid="classification-stopped-counts"]').getText(),/صُنّفت: [0٠]\s+بقيت دون تصنيف: [2٢]/);
    await browser.waitUntil(()=>!alive(pid),{timeout:5000});
    assert.equal(trace().length-count,1);
    await browser.saveScreenshot(path.join(evidence,'r4-cancel-silent-ar.png'));
@@ -333,7 +334,7 @@ describe('Classify every vault skill through native core',()=>{
    const firstReview=groups.findIndex(g=>g.level!=='risky');assert.ok(firstReview>0&&groups.slice(firstReview).every(g=>g.level!=='risky'),JSON.stringify(groups));
    const shell=groups.find(g=>g.rule==='secrets'&&g.summary.includes('scripts/env.sh'));assert.ok(shell,JSON.stringify(groups));
    assert.equal(shell.count,4);assert.equal(shell.level,'risky');assert.equal(shell.open,false);
-   assert.match(shell.summary,locale==='ar'?/أسرار أو وصول لمتغيرات بيئة · [4٤] مواضع/:/Secrets or environment variable access · 4 places/);
+   assert.match(shell.summary,locale==='ar'?/أسرار أو وصول لمتغيرات بيئة\s+[4٤] مواضع/:/Secrets or environment variable access\s+4 places/);
    assert.match(shell.summary,/\$GITHUB_TOKEN/);
    assert.equal(shell.single,false);assert.equal(shell.heading,true);
    // r6 (owner): one place is one line, without a group heading repeating it.
@@ -360,13 +361,13 @@ describe('Classify every vault skill through native core',()=>{
   await $('[data-testid="classification-result"]').waitForDisplayed({timeout:60000});await closeDialog();
   const pending=cli(['list']).map(s=>s.id).filter(id=>cli(['show',id]).metadata.classification.classified_by==='pending');assert.deepEqual(pending,[]);
   const all=$('[data-testid="settings-all-classified"]');await all.waitForDisplayed();
-  assert.equal(await all.getText(),'كل المهارات مصنّفة ✓');assert.equal(await $('[data-testid="settings-classify-pending"]').isExisting(),false);
+  assert.equal((await all.getText()).trim(),'كل المهارات مصنّفة');assert.equal(await all.$('svg.lucide-check[aria-hidden=true]').isDisplayed(),true);assert.equal(await $('[data-testid="settings-classify-pending"]').isExisting(),false);
   await all.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'r5-all-classified-settings-ar.png'));
   await $('[data-testid="nav-vault"]').click();const vaultAll=$('[data-testid="vault-all-classified"]');await vaultAll.waitForDisplayed();
-  assert.equal(await vaultAll.getText(),'كل المهارات مصنّفة ✓');assert.equal(await $('[data-testid="vault-classify-pending"]').isExisting(),false);
+  assert.equal((await vaultAll.getText()).trim(),'كل المهارات مصنّفة');assert.equal(await vaultAll.$('svg.lucide-check[aria-hidden=true]').isDisplayed(),true);assert.equal(await $('[data-testid="vault-classify-pending"]').isExisting(),false);
   await browser.saveScreenshot(path.join(evidence,'r5-all-classified-vault-ar.png'));
-  await $('[data-testid="language"]').click();assert.equal(await $('[data-testid="vault-all-classified"]').getText(),'All skills are classified ✓');await browser.saveScreenshot(path.join(evidence,'r5-all-classified-vault-en.png'));await $('[data-testid="language"]').click();
-  writeFileSync(path.join(evidence,'r5-all-classified.json'),JSON.stringify({pending:0,settings:'كل المهارات مصنّفة ✓',vault:'كل المهارات مصنّفة ✓',classify_pending_button:false},null,2)+'\n');
+  await $('[data-testid="language"]').click();assert.equal((await $('[data-testid="vault-all-classified"]').getText()).trim(),'All skills are classified');await browser.saveScreenshot(path.join(evidence,'r5-all-classified-vault-en.png'));await $('[data-testid="language"]').click();
+  writeFileSync(path.join(evidence,'r5-all-classified.json'),JSON.stringify({pending:0,settings:'كل المهارات مصنّفة',vault:'كل المهارات مصنّفة',icon:'check',classify_pending_button:false},null,2)+'\n');
  }).timeout(120000);
  it('r6 item 1 (r5 item 2): approves the skills that are not risky automatically in one commit, shows it, and undoes it',async()=>{
   await sourcesTab();await $('[data-testid="settings-claude-status"]').waitForDisplayed();
@@ -379,6 +380,9 @@ describe('Classify every vault skill through native core',()=>{
   await $('[data-testid="settings-auto-approve-save"]').click();
   await $('[data-testid="settings-preview"]').waitForDisplayed();await $('[data-testid="confirm-settings"]').scrollIntoView();await $('[data-testid="confirm-settings"]').click();
   await browser.waitUntil(async()=>!await $('[data-testid="settings-auto-approve-status"]').isExisting(),{timeout:20000});
+  // The file is written before the save job ends. Leaving Settings while the
+  // confirm dialog still polls the job leaves that job registered: wait for it.
+  await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting(),{timeout:20000});
   assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);
   const source=path.join(process.env.KINANA_UI_BASE,'r5-approval');
   syntheticSkill(path.join(source,'r5-clean'),'r5-clean');
@@ -389,11 +393,11 @@ describe('Classify every vault skill through native core',()=>{
   assert.deepEqual(['r5-clean','r6-review','r5-risky'].map(id=>cli(['show',id]).metadata.audit.level),['clean','review','risky']);
   const before=git(['rev-parse','HEAD']);
   await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
-  const note=$('[data-testid="classify-auto-approve-note"]');await note.waitForDisplayed();assert.match(await note.getText(),/غير مرتفعة المخاطر/);
+  await checkpoint('07-pending-estimate');const note=$('[data-testid="classify-auto-approve-note"]');await note.waitForDisplayed();assert.match(await note.getText(),/غير مرتفعة المخاطر/);
   await $('[data-testid="confirm-classify"]').waitForEnabled();await $('[data-testid="confirm-classify"]').click();
   const notice=$('[data-testid="auto-approval"]');await notice.waitForDisplayed({timeout:60000});
   assert.equal(await $('[data-testid="auto-approval-count"]').getAttribute('data-count'),'2');
-  assert.match(await notice.getText(),/اعتُمد وصفان تلقائيًا · عرض · تراجع/);
+  assert.match(await notice.getText(),/اعتُمد وصفان تلقائيًا\s+عرض\s+تراجع/);
   // The run's list says which descriptions were approved and which waits.
   const rows=await browser.execute(()=>Object.fromEntries([...document.querySelectorAll('[data-testid="classification-items"] li')].map(li=>[li.dataset.id,{state:li.dataset.state,text:li.querySelector('.item-reason').innerText}])));
   for(const id of ['r5-clean','r6-review'])assert.deepEqual(rows[id],{state:'approved',text:'وصف معتمد تلقائيًا (غير مرتفعة المخاطر)'},id);
@@ -479,11 +483,15 @@ describe('Classify every vault skill through native core',()=>{
   const calls=piTrace().slice(traced);assert.deepEqual(calls.map(c=>c.kind),['version','list']);
   const list=calls[1];assert.deepEqual(list.args,LIST_ARGUMENTS);assert.equal(list.stdin,'');assert.equal(list.offline,'1');assert.deepEqual(list.cwd_entries,[]);
   assert.match(await status.getText(),/1\.5\.2/);
-  assert.match(await $('[data-testid="pi-settings"] .settings-help').getText(),/1\.5\.2 أو 1\.6\.1/);
+  assert.match(await $('[data-testid="pi-settings"] p.settings-help').getText(),/1\.5\.2 أو 1\.6\.1 أو 1\.7\.0/);
   await pick('pi-provider-choice','openai-codex');
   assert.match(await $('[data-testid="pi-model-choice"]').getText(),/افتراضي Pi \(gpt-6\.1-sol\)/);
   await $('[data-testid="pi-model-choice"]').click();await $('[data-testid="pi-model-choice-gpt-5.5"]').waitForDisplayed();
-  const options=await browser.execute(()=>[...document.querySelectorAll('[role=option]')].map(o=>o.innerText));
+  const options=await browser.execute(()=>{
+   const trigger=document.querySelector('[data-testid="pi-model-choice"]');
+   const list=document.getElementById(trigger.getAttribute('aria-controls'));
+   return [...list.querySelectorAll('[role=option]')].map(option=>option.innerText);
+  });
   await browser.keys('Escape');await browser.waitUntil(async()=>!await $('[role=listbox]').isExisting());
   assert.deepEqual(options,['افتراضي Pi (gpt-6.1-sol)','gpt-5.5','gpt-6.1-sol']);
   await pick('pi-provider-choice','local-lab');await $('[data-testid="pi-no-default"]').waitForDisplayed();
@@ -492,13 +500,16 @@ describe('Classify every vault skill through native core',()=>{
   await status.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'r5-pi-list-ar.png'));
   // The language changes in place: the unsaved Pi choice stays on screen.
   await $('[data-testid="language"]').click();await $('[data-testid="pi-models-status"]').scrollIntoView({block:'center'});
-  assert.match(await $('[data-testid="pi-settings"] .settings-help').getText(),/1\.5\.2 or 1\.6\.1/);
+  assert.match(await $('[data-testid="pi-settings"] p.settings-help').getText(),/1\.5\.2, 1\.6\.1 or 1\.7\.0/);
   await browser.waitUntil(async()=>/Pi default \(gpt-6\.1-sol\)/.test(await $('[data-testid="pi-model-choice"]').getText()),{timeout:5000});await browser.saveScreenshot(path.join(evidence,'r5-pi-list-en.png'));
   await $('[data-testid="language"]').click();
   await pick('settings-agent','auto');
   await $('[data-testid="settings-save"]').scrollIntoView({block:'center'});await $('[data-testid="settings-save"]').click();
   await $('[data-testid="settings-preview"]').waitForDisplayed();await $('[data-testid="confirm-settings"]').scrollIntoView();await $('[data-testid="confirm-settings"]').click();
   await browser.waitUntil(()=>/\[classification_pi\]/.test(readFileSync(path.join(vault,'box.toml'),'utf8')),{timeout:20000});
+  // The file is written before the save job ends. Leaving Settings while the
+  // confirm dialog still polls the job leaves that job registered: wait for it.
+  await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting(),{timeout:20000});
   const toml=readFileSync(path.join(vault,'box.toml'),'utf8');const section=toml.split('[classification_pi]')[1].split('\n[')[0];
   assert.match(section,/^enabled = true$/m);assert.match(section,/^provider = "openai-codex"$/m);assert.match(section,/^model = ""$/m);assert.match(toml,/^classification_agent = "auto"$/m);
   // Failures: a clear reason and the text fields; Pi's own text never appears.
@@ -516,17 +527,162 @@ describe('Classify every vault skill through native core',()=>{
   unlinkSync(process.env.KINANA_PI_LIST_MODE);
   writeFileSync(path.join(evidence,'r5-pi-list.json'),JSON.stringify({list_call:list,options,saved:'[classification_pi]'+section,failures,text_sent:false,paid_calls:0},null,2)+'\n');
  }).timeout(180000);
+
+ // rc3 (owner, 2026-11-29): Pi never receives the Claude model, so with Pi
+ // as the agent the Claude list gives way to a line that links to the Pi
+ // section; with Claude the fields stay as they were. Nothing is saved.
+ it('rc3: with Pi as the agent the Claude model list is replaced by a line linking to the Pi section; Claude keeps it',async()=>{
+  const toml=path.join(vault,'box.toml'),before=readFileSync(toml,'utf8'),traced={claude:trace().length,pi:piTrace().length};
+  const screen=()=>browser.execute(()=>{const box=document.querySelector('.settings-screen'),section=document.getElementById('pi-settings').getBoundingClientRect(),frame=box.getBoundingClientRect();return {scroll:box.scrollTop,max:box.scrollHeight-box.clientHeight,top:section.top-frame.top,height:frame.height,focused:document.activeElement?.tagName==='H2'&&!!document.activeElement.closest('#pi-settings')};});
+  await sourcesTab();await $('[data-testid="settings-claude-model"]').waitForDisplayed();
+  await pick('settings-agent','pi');
+  const note=$('[data-testid="settings-claude-pi-note"]');await note.waitForDisplayed();
+  for(const id of ['settings-claude-model','settings-claude-custom-model','settings-claude-effort','settings-claude-status','settings-claude-save','settings-classify-needs-save'])assert.equal(await $(`[data-testid="${id}"]`).isExisting(),false,id);
+  assert.equal(await note.getText(),'موديل Pi يُضبط في قسم «Pi — تجريبي». انتقل إلى القسم');
+  await note.scrollIntoView({block:'end'});const start=await screen();
+  await browser.saveScreenshot(path.join(evidence,'rc3-pi-note-ar.png'));
+  // Night of 2026-11-30, runs 1-3: safaridriver's click reaches the link and
+  // the page's handler runs, then safaridriver puts focus back on the link,
+  // which stops the smooth scroll. Owner, 2026-11-30 morning: press the link
+  // in a way that does not return focus to it. The element's own click() is
+  // what a mouse click delivers; success is the Pi section in view and focus
+  // on its heading. Enter is recorded only: safaridriver's Enter sends a
+  // keydown and no click, so this tool cannot test it (the owner tests it).
+  await browser.execute(()=>{
+   const log=window.__rc3=[];const t0=performance.now();const name=e=>e?.closest?.('[data-testid]')?.dataset.testid||e?.tagName||String(e);
+   const box=document.querySelector('.settings-screen');
+   for(const type of ['pointerdown','mousedown','click','keydown','focusin'])document.addEventListener(type,e=>log.push({at:Math.round(performance.now()-t0),type,target:name(e.target)}),true);
+   document.addEventListener('click',e=>log.push({at:Math.round(performance.now()-t0),type:'click-after-react',defaultPrevented:e.defaultPrevented}),false);
+   let last=-1;box.addEventListener('scroll',()=>{const top=Math.round(box.scrollTop);if(top!==last){last=top;log.push({at:Math.round(performance.now()-t0),type:'scroll',top});}});
+  });
+  const arrived=async()=>{const now=await screen();return now.focused&&now.top>=0&&now.top<now.height/2&&now.scroll>0;};
+  const reset=async()=>{await browser.execute(()=>{document.querySelector('.settings-screen').scrollTop=0;document.activeElement?.blur();});await browser.pause(300);};
+  const attempt=async(name,activate)=>{await reset();const from=await browser.execute(()=>window.__rc3.length);await activate();const ok=await browser.waitUntil(arrived,{timeout:4000}).then(()=>true,()=>false);return {name,ok,state:await screen(),active:await browser.execute(()=>document.activeElement?.dataset?.testid||document.activeElement?.tagName),hash:await browser.execute(()=>location.hash),events:await browser.execute(from=>window.__rc3.slice(from),from)};};
+  const click=await attempt('element.click()',()=>browser.execute(()=>document.querySelector('[data-testid="settings-claude-pi-link"]').click()));
+  const landed=click.state;
+  await browser.saveScreenshot(path.join(evidence,'rc3-pi-section-ar.png'));
+  const enter=await attempt('Enter on the focused link (recorded only)',async()=>{await browser.execute(()=>document.querySelector('[data-testid="settings-claude-pi-link"]').focus());await browser.keys('Enter');});
+  const diagnostics={element_click:click,enter,enter_tested_by_tool:enter.events.some(e=>e.type==='click'&&e.target==='settings-claude-pi-link')};
+  writeFileSync(path.join(evidence,'rc3-link-diagnostics.json'),JSON.stringify(diagnostics,null,2)+'\n');
+  assert.ok(click.ok,'the link did not bring the Pi section into view with focus on its heading: '+JSON.stringify(click));
+  assert.ok(landed.focused&&landed.top>=0&&landed.top<landed.height/2&&landed.scroll>0,JSON.stringify(landed));
+  assert.equal(click.active,'H2');
+  assert.ok(click.events.some(e=>e.type==='click-after-react'&&e.defaultPrevented),'the link handler did not run: '+JSON.stringify(click));
+  assert.notEqual(click.hash,'#pi-settings');
+  await $('[data-testid="language"]').click();
+  await browser.waitUntil(async()=>(await $('[data-testid="settings-claude-pi-note"]').getText())==='The Pi model is set in the “Pi — experimental” section. Go to the section',{timeout:5000});
+  assert.equal(await $('[data-testid="settings-claude-model"]').isExisting(),false);
+  await $('[data-testid="settings-claude-pi-note"]').scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'rc3-pi-note-en.png'));
+  await $('[data-testid="language"]').click();
+  await pick('settings-agent','claude');
+  await $('[data-testid="settings-claude-model"]').waitForDisplayed();
+  assert.equal(await $('[data-testid="settings-claude-pi-note"]').isExisting(),false);
+  await $('[data-testid="settings-claude-effort"]').waitForDisplayed();await $('[data-testid="settings-claude-status"]').waitForDisplayed();
+  await $('[data-testid="settings-claude-model"]').click();await $('[data-testid="settings-claude-model-custom"]').waitForDisplayed();
+  const claudeOptions=await browser.execute(()=>{const trigger=document.querySelector('[data-testid="settings-claude-model"]');return [...document.getElementById(trigger.getAttribute('aria-controls')).querySelectorAll('[role=option]')].map(o=>o.innerText);});
+  await browser.keys('Escape');await browser.waitUntil(async()=>!await $('[role=listbox]').isExisting());
+  assert.deepEqual(claudeOptions,['افتراضي Claude Code','sonnet','haiku','opus','اسم الموديل الكامل']);
+  await $('[data-testid="settings-claude-model"]').scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'rc3-claude-fields-ar.png'));
+  await pick('settings-agent','auto');await $('[data-testid="settings-claude-model"]').waitForDisplayed();
+  // Owner, 2026-11-30: reading the model list from Pi is allowed (the Pi
+  // section rereads it when the tab mounts). What must hold: no
+  // classification, no text sent to Pi, no model call, box.toml unchanged.
+  const piCalls=piTrace().slice(traced.pi);
+  assert.equal(readFileSync(toml,'utf8'),before,'box.toml changed');
+  assert.equal(trace().length,traced.claude,'Claude was called');
+  assert.deepEqual(piCalls.filter(c=>c.kind!=='version'&&c.kind!=='list'),[],'Pi ran a classification or a model call');
+  for(const c of piCalls){
+   if(c.kind==='version')assert.deepEqual(c.args,['--version']);
+   else{assert.deepEqual(c.args,LIST_ARGUMENTS);assert.equal(c.stdin,'','text was sent to Pi');}
+  }
+  writeFileSync(path.join(evidence,'rc3-pi-claude-fields.json'),JSON.stringify({pi:{claude_fields:false,note:'settings-claude-pi-note',link_landed:landed},claude:{claude_fields:true,options:claudeOptions},box_toml_unchanged:true,agent_calls:0,pi_calls:piCalls.map(c=>({kind:c.kind,args:c.args,stdin_bytes:c.stdin===undefined?undefined:Buffer.byteLength(c.stdin)})),text_sent_to_pi:false,link:diagnostics},null,2)+'\n');
+ }).timeout(120000);
+ // rc4 (owner, 2026-11-30, KIN-19): in rc3 the page showed Pi chosen and
+ // enabled, unsaved, while «تصنيف جميع المهارات» ran the saved agent (Claude)
+ // and the window spoke of "Claude Code limits". Now an unsaved agent or Pi
+ // choice holds the classify buttons, the Pi section says enabling Pi makes it
+ // available only and offers to make it the agent, and the window names the
+ // agent that will run. Starts from the saved `auto` with Pi on (r5 test).
+ it('rc4 KIN-19: no silent switch — unsaved Pi waits for a save, the Pi button saves Pi, the window names the agent',async()=>{
+  const toml=path.join(vault,'box.toml'),traced={claude:trace().length,pi:piTrace().length};
+  assert.match(readFileSync(toml,'utf8'),/^classification_agent = "auto"$/m);
+  // The button is drawn before the skills and the saved settings load; wait for them.
+  await sourcesTab();await $('[data-testid="settings-classify-all"]').waitForEnabled({timeout:10000});
+  // The saved agent is not Pi while Pi is on: the section says so and offers the button.
+  const available=$('[data-testid="pi-available-note"]');await available.scrollIntoView({block:'center'});
+  assert.equal(await available.$('p').getText(),'تفعيل Pi يجعله متاحًا فقط. الوكيل الذي يصنّف يُحدَّد من «وكيل التصنيف»، والمحفوظ الآن: تلقائي.');
+  assert.match(await $('[data-testid="pi-settings"]').getText(),/اجعل Pi متاحًا للتصنيف/);
+  await browser.saveScreenshot(path.join(evidence,'rc4-pi-available-ar.png'));
+  // Pi chosen on screen, not saved: the classify buttons wait and name the saved agent.
+  await pick('settings-agent','pi');
+  // A fresh lookup each time: the block is removed and drawn again as a new node.
+  const waits=()=>$('[data-testid="settings-classify-agent-unsaved"]');await waits().waitForDisplayed();
+  assert.equal(await $('[data-testid="settings-classify-all"]').isEnabled(),false,'classify-all ran with an unsaved agent on screen');
+  if(await $('[data-testid="settings-classify-pending"]').isExisting())assert.equal(await $('[data-testid="settings-classify-pending"]').isEnabled(),false);
+  assert.equal(await waits().getAttribute('data-parts'),'agent');
+  assert.match(await waits().getText(),/والتصنيف يستخدم المحفوظ: تلقائي\. احفظ أولًا/);
+  await waits().scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'rc4-unsaved-agent-ar.png'));
+  // A Pi setting changed on screen also holds them.
+  await pick('settings-agent','auto');await browser.waitUntil(async()=>!await waits().isExisting());
+  await $('[data-testid="pi-thinking"]').scrollIntoView({block:'center'});await pick('pi-thinking','low');
+  await waits().waitForDisplayed();assert.equal(await waits().getAttribute('data-parts'),'pi');
+  assert.equal(await $('[data-testid="settings-classify-all"]').isEnabled(),false);
+  await pick('pi-thinking','default');await browser.waitUntil(async()=>!await waits().isExisting());
+  assert.equal(readFileSync(toml,'utf8').match(/^classification_agent = "(.*)"$/m)[1],'auto','an unsaved choice reached box.toml');
+  // «اجعل Pi وكيل التصنيف» opens the save preview; confirming saves Pi.
+  await $('[data-testid="pi-make-agent"]').scrollIntoView({block:'center'});await $('[data-testid="pi-make-agent"]').click();
+  await $('[data-testid="settings-preview"]').waitForDisplayed();await $('[data-testid="confirm-settings"]').scrollIntoView();await $('[data-testid="confirm-settings"]').click();
+  await browser.waitUntil(()=>/^classification_agent = "pi"$/m.test(readFileSync(toml,'utf8')),{timeout:20000});
+  // The file is written before the save job ends. Leaving Settings while the
+  // confirm dialog still polls the job leaves that job registered: wait for it.
+  await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting(),{timeout:20000});
+  await browser.waitUntil(async()=>!await $('[data-testid="pi-available-note"]').isExisting(),{timeout:10000});
+  assert.equal(await $('[data-testid="settings-classify-agent-unsaved"]').isExisting(),false);
+  // The window names Pi from the setting and never says Claude.
+  await $('[data-testid="settings-classify-all"]').scrollIntoView({block:'center'});await $('[data-testid="settings-classify-all"]').waitForEnabled();await $('[data-testid="settings-classify-all"]').click();
+  const line=()=>$('[data-testid="classify-agent"]');await line().waitForDisplayed({timeout:30000});
+  assert.equal(await line().getAttribute('data-agent'),'pi');assert.equal(await line().getAttribute('data-source'),'settings');
+  assert.equal(await line().$('strong').getText(),'الوكيل: Pi — تجريبي (من إعداد وكيل التصنيف)');
+  const destination=await $('[data-testid="pi-preview-model"]').getText();
+  assert.match(destination,/openai-codex/);
+  assert.match(destination,/gpt-6\.1-sol/);
+  assert.doesNotMatch(destination,/إن لزم/);
+  const piWindow=await $('.classify-dialog').getText();
+  assert.doesNotMatch(piWindow,/Claude/,'the window named Claude with Pi as the agent');
+  assert.equal(await $('[data-testid="classify-claude-model"]').isExisting(),false);
+  await browser.saveScreenshot(path.join(evidence,'rc4-window-pi-ar.png'));
+  await closeDialog();
+  // Back to `auto` for the next tests: the window names auto, Claude first, then Pi.
+  await pick('settings-agent','auto');await $('[data-testid="settings-agent-save"]').waitForDisplayed();await $('[data-testid="settings-agent-save"]').click();
+  await $('[data-testid="settings-preview"]').waitForDisplayed();await $('[data-testid="confirm-settings"]').scrollIntoView();await $('[data-testid="confirm-settings"]').click();
+  await browser.waitUntil(()=>/^classification_agent = "auto"$/m.test(readFileSync(toml,'utf8')),{timeout:20000});
+  // The file is written before the save job ends. Leaving Settings while the
+  // confirm dialog still polls the job leaves that job registered: wait for it.
+  await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting(),{timeout:20000});
+  await $('[data-testid="settings-classify-all"]').scrollIntoView({block:'center'});await $('[data-testid="settings-classify-all"]').waitForEnabled();await $('[data-testid="settings-classify-all"]').click();
+  await line().waitForDisplayed({timeout:30000});
+  assert.equal(await line().getAttribute('data-agent'),'auto');
+  assert.equal(await line().$('strong').getText(),'الوكيل: تلقائي — Claude أولًا، ثم Pi بموافقتك إن لزم (من إعداد وكيل التصنيف)');
+  assert.match(await line().getText(),/حدود Claude Code عندك، وحدود مزوّد Pi إن وافقت على Pi/);
+  await browser.saveScreenshot(path.join(evidence,'rc4-window-auto-ar.png'));
+  await closeDialog();
+  // Nothing was classified: no Claude call, no Pi run.
+  assert.equal(trace().length,traced.claude,'Claude was called');
+  const piCalls=piTrace().slice(traced.pi);
+  assert.deepEqual(piCalls.filter(c=>c.kind==='run'),[],'Pi ran a classification');
+  writeFileSync(path.join(evidence,'rc4-kin19.json'),JSON.stringify({unsaved_agent_holds_classify:true,unsaved_pi_holds_classify:true,pi_button_saved:'pi',window_pi:'الوكيل: Pi — تجريبي (من إعداد وكيل التصنيف)',window_pi_mentions_claude:false,window_auto:'auto',claude_calls:0,pi_runs:0,pi_calls:piCalls.map(c=>c.kind)},null,2)+'\n');
+ }).timeout(180000);
  it('r5 item 1: the Pi confirmation names "Pi default" and its model, and Pi receives exactly that provider and model',async()=>{
   const source=path.join(process.env.KINANA_UI_BASE,'r5-pi');syntheticSkill(path.join(source,'r5-pi'),'r5-pi');cli(['add',source,'--all']);
   writeFileSync(process.env.KINANA_CLASSIFY_BROKEN,'broken');const traced=piTrace().length;let runs;
   try{
    await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
    const preview=$('[data-testid="pi-preview-model"]');await preview.waitForDisplayed();
-   assert.match(await preview.getText(),/openai-codex · gpt-6\.1-sol \(افتراضي Pi لهذا المزوّد\)/);
+   assert.match(await preview.getText(),/openai-codex(?:\s+·)?\s+gpt-6\.1-sol \(افتراضي Pi لهذا المزوّد\)/);
    await $('[data-testid="confirm-classify"]').waitForEnabled();await $('[data-testid="confirm-classify"]').click();
    const ask=$('[data-testid="pi-confirmation"]');await ask.waitForDisplayed({timeout:60000});
    const model=$('[data-testid="pi-confirmation-model"]');assert.equal(await model.getAttribute('data-default'),'true');
-   assert.match(await model.getText(),/gpt-6\.1-sol · افتراضي Pi لهذا المزوّد/);assert.match(await ask.getText(),/openai-codex/);
+   assert.match(await model.getText(),/gpt-6\.1-sol(?:\s+·)?\s+افتراضي Pi لهذا المزوّد/);assert.match(await ask.getText(),/openai-codex/);
    assert.equal(piTrace().slice(traced).filter(c=>c.kind==='run').length,0,'Pi was started before the approval');
    await ask.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'r5-pi-confirmation-ar.png'));
    // Approving Pi returns to the preview of the remaining skills; the run starts on its confirmation.
@@ -555,7 +711,7 @@ describe('Classify every vault skill through native core',()=>{
   const source=path.join(process.env.KINANA_UI_BASE,'c16-pending');
   syntheticSkill(path.join(source,'c16-pending'),'c16-pending');
   cli(['add',source,'--all']);
-  writeFileSync(pkg,original.replace('1.5.2','1.7.0'));
+  writeFileSync(pkg,original.replace('1.5.2','1.8.0'));
   try {
    const before = {claude:trace().length,pi:piTrace().length};
    await sourcesTab();
@@ -564,7 +720,7 @@ describe('Classify every vault skill through native core',()=>{
    await $('[data-testid="confirm-classify"]').click();
    const version=$('[data-testid="pi-unreviewed-version"]');
    await version.waitForDisplayed();
-   assert.match(await version.getText(),/1\.7\.0 قيد المراجعة؛ الإصدار المقبول 1\.5\.2, 1\.6\.1/);
+   assert.match(await version.getText(),/1\.8\.0 قيد المراجعة؛ الإصدار المقبول 1\.5\.2, 1\.6\.1, 1\.7\.0/);
    assert.equal(trace().length,before.claude);
    assert.equal(piTrace().length,before.pi);
    const claude=$('[data-testid="classify-with-claude"]');

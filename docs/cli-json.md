@@ -38,6 +38,8 @@
 | `pin` | `Pin` |
 | `remove` | `Remove` |
 | `bundle delete` | `BundleDelete` |
+| `report` | `Report` |
+| `health` | `Health` |
 | `list` | `قائمة من Skill` |
 | `list --brief` | `BriefCatalog` |
 | `bundle list` | `قائمة من Bundle` |
@@ -90,8 +92,8 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-contract-version": 8,
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
-  "x-development-contract": 12,
-  "x-development-release": "0.4.0-beta",
+  "x-development-contract": 13,
+  "x-development-release": "0.6.1-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
@@ -104,6 +106,12 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
     },
     "bundle delete": {
       "$ref": "#/$defs/BundleDelete"
+    },
+    "report": {
+      "$ref": "#/$defs/Report"
+    },
+    "health": {
+      "$ref": "#/$defs/Health"
     },
     "category": {
       "$ref": "#/$defs/Edit"
@@ -221,6 +229,557 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
     "$ref": "#/$defs/Error"
   },
   "$defs": {
+    "Health": {
+      "type": "object",
+      "properties": {
+        "skill_id": {
+          "type": "string"
+        },
+        "skill_digest": {
+          "type": "string"
+        },
+        "levels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HealthLevel"
+          }
+        },
+        "reports": {
+          "$ref": "#/$defs/HealthReports"
+        },
+        "agent_load": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentLoad"
+          }
+        },
+        "evals": {
+          "$ref": "#/$defs/Evals"
+        }
+      },
+      "required": [
+        "skill_id",
+        "skill_digest",
+        "levels",
+        "reports",
+        "agent_load",
+        "evals"
+      ],
+      "additionalProperties": false
+    },
+    "HealthLevel": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "cursor"
+          ]
+        },
+        "level": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project",
+        "agent",
+        "level"
+      ],
+      "additionalProperties": false
+    },
+    "HealthReports": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer"
+        },
+        "by_outcome": {
+          "$ref": "#/$defs/HealthOutcomes"
+        },
+        "retention_days": {
+          "type": "integer"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HealthItem"
+          }
+        }
+      },
+      "required": [
+        "total",
+        "by_outcome",
+        "retention_days",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "HealthOutcomes": {
+      "type": "object",
+      "properties": {
+        "failed": {
+          "type": "integer"
+        },
+        "partial": {
+          "type": "integer"
+        },
+        "worked": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "failed",
+        "partial",
+        "worked"
+      ],
+      "additionalProperties": false
+    },
+    "HealthItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "cursor"
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
+        "received_at": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "partial",
+            "worked"
+          ]
+        },
+        "same_skill_version": {
+          "type": "boolean"
+        },
+        "withheld": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "tried",
+              "expected",
+              "happened",
+              "fix"
+            ]
+          }
+        },
+        "tried": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expected": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "happened": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "agent",
+        "project",
+        "received_at",
+        "outcome",
+        "same_skill_version",
+        "withheld"
+      ],
+      "additionalProperties": false
+    },
+    "AgentLoad": {
+      "type": "object",
+      "properties": {
+        "agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "cursor",
+            "any"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "loads",
+            "loads_with_caveat",
+            "contradicts_docs",
+            "does_not_load",
+            "hint"
+          ]
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentLoadFinding"
+          }
+        }
+      },
+      "required": [
+        "agent",
+        "status",
+        "findings"
+      ],
+      "additionalProperties": false
+    },
+    "AgentLoadFinding": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string",
+          "enum": [
+            "CL-1",
+            "CL-2",
+            "CL-4",
+            "CX-2",
+            "CX-3",
+            "CU-1",
+            "CU-2",
+            "CU-3",
+            "AS-1",
+            "AS-2",
+            "AS-3",
+            "ST-1",
+            "ST-2",
+            "ST-3",
+            "ST-4"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "docs",
+            "spec",
+            "style"
+          ]
+        },
+        "effect": {
+          "type": "string",
+          "enum": [
+            "loads",
+            "loads_with_caveat",
+            "contradicts_docs",
+            "does_not_load",
+            "hint"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "read_on": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "category",
+        "effect"
+      ],
+      "additionalProperties": false
+    },
+    "Evals": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EvalsAbsent"
+        },
+        {
+          "$ref": "#/$defs/EvalsValid"
+        },
+        {
+          "$ref": "#/$defs/EvalsInvalid"
+        }
+      ]
+    },
+    "EvalsAbsent": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "absent"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "EvalsValid": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "valid"
+          ]
+        },
+        "count": {
+          "type": "integer"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvalItem"
+          }
+        }
+      },
+      "required": [
+        "status",
+        "count",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "EvalsInvalid": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "invalid"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "EVALS_TOO_LARGE",
+            "EVALS_NOT_JSON",
+            "EVALS_SCHEMA",
+            "EVALS_NAME_MISMATCH",
+            "EVALS_DUPLICATE_ID",
+            "EVALS_FILE_MISSING"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "reason_code"
+      ],
+      "additionalProperties": false
+    },
+    "EvalItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "prompt_chars": {
+          "type": "integer"
+        },
+        "has_expected_output": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "integer"
+        },
+        "expectations": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "prompt_chars",
+        "has_expected_output",
+        "files",
+        "expectations"
+      ],
+      "additionalProperties": false
+    },
+    "Report": {
+      "type": "object",
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        },
+        "report": {
+          "$ref": "#/$defs/HealthReport"
+        },
+        "limits": {
+          "$ref": "#/$defs/HealthLimits"
+        }
+      },
+      "required": [
+        "recorded",
+        "report",
+        "limits"
+      ],
+      "additionalProperties": false
+    },
+    "HealthReport": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "skill_id": {
+          "type": "string"
+        },
+        "skill_digest": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "cursor"
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
+        "received_at": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "failed",
+            "partial",
+            "worked"
+          ]
+        },
+        "tried": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expected": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "happened": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "withheld": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "tried",
+              "expected",
+              "happened",
+              "fix"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "skill_id",
+        "skill_digest",
+        "agent",
+        "project",
+        "received_at",
+        "outcome",
+        "tried",
+        "expected",
+        "happened",
+        "withheld"
+      ],
+      "additionalProperties": false
+    },
+    "HealthLimits": {
+      "type": "object",
+      "properties": {
+        "field_chars": {
+          "type": "integer"
+        },
+        "report_bytes": {
+          "type": "integer"
+        },
+        "per_skill_agent_day": {
+          "type": "integer"
+        },
+        "retention_days": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "field_chars",
+        "report_bytes",
+        "per_skill_agent_day",
+        "retention_days"
+      ],
+      "additionalProperties": false
+    },
     "Edit": {
       "type": "object",
       "properties": {
@@ -1031,6 +1590,12 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
           "type": "array",
           "items": {
             "$ref": "#/$defs/ScanEntry"
+          }
+        },
+        "agent_load": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentLoad"
           }
         }
       },
@@ -4066,3 +4631,31 @@ cargo test --locked -p kinana --test json_contract
 ### C15 — اختيار سجل Pi بالإصدار (0.4)
 
 يعرض `pi_models.version` إصدار الحزمة الذي شغّل القائمة. يُقرأ افتراضي المزوّد من سجل الإصدار. تغيب `pi_confirmation` عندما يتعذر التحقق من الحزمة والموديل. يبقى الرمز `pc3.` ويرتبط بالإصدار والموديل المحسوم وطريقة اختياره. يُرفض الرمز المتقادم بـ`PI_CONFIRMATION_CHANGED` قبل بدء الوكلاء. إذا تبدّلت الحزمة بعد حسم الموديل، يرفض Pi إرسال النص ويظهر الرمز نفسه في أسباب توقف المزوّد.
+
+### H1 — صحة المهارات (0.6)
+
+يرتفع `x-development-contract` إلى 13 مع هذا القسم (مقترح JSON المعتمد في 2026-11-28، §0). يبقى عقد الإصدار المنشور 11.
+
+`report <skill-id> --agent <claude|codex|cursor> --tried <text> --expected <text> --happened <text> [--fix <text>] [--outcome failed|partial|worked]` يعيد Report. المشروع أقرب مشروع مسجّل في `projects.toml` يحتوي مجلد العمل الحالي؛ لا يقبل الأمر مسارًا ولا ملفًا ولا مرفقًا، ولا يقرأ stdin. `recorded=true` بعد كتابة ذرية واحدة في `~/.kinana/skill-health-<blake3(جذر المخزن)>.json` (صلاحية 0600)، لا في المشروع ولا في المخزن ولا في Git. مع `--dry-run` يجري كل التحقق ويعيد التقرير كما سيُحفظ مع `recorded=false` بلا كتابة.
+
+`report.id` يبدأ بـ`hr1.`. `skill_digest` بصمة محتوى المهارة المسجلة وقت التقرير، لا نصها. `project` مسار المشروع كما سُجّل. `outcome` افتراضيه `failed`. الحقل الذي قد يحوي قيمة سرية بمحدِّد A1 قيمته `null` واسمه في `withheld`؛ `fix` يغيب إذا لم يُرسل. `limits` تذكر 600 محرف للحقل، و3072 بايت UTF-8 لحقول التقرير معًا، و10 تقارير لمهارة ووكيل في 24 ساعة، و90 يومًا احتفاظ. يُحفظ 50 تقريرًا لكل مهارة (الأقدم يُحذف في الكتابة نفسها) و2000 لكل مخزن.
+
+لا يستعمل `report` رمز الخروج 2. كل رفض لا يكتب شيئًا:
+
+| الحالة | `code` | رمز الخروج |
+| --- | --- | --- |
+| مجلد العمل خارج أي مشروع مسجّل، أو مستوى المشروع 0 لهذا الوكيل | `SKILL_HEALTH_OFF` | 1 |
+| مهارة غير موجودة في المخزن | `SKILL_NOT_FOUND` | 1 |
+| حقل فارغ، أو فيه محرف تحكم غير السطر الجديد، أو `--agent` أو `--outcome` بقيمة غير معروفة | `REPORT_FIELD_INVALID` | 1 |
+| حقل فوق 600 محرف، أو حقول التقرير فوق 3 KiB | `REPORT_TOO_LARGE` | 1 |
+| حد اليوم للمهارة والوكيل، أو 2000 تقرير للمخزن، أو 4 MiB لملف الحالة | `REPORT_LIMIT_REACHED` | 1 |
+| ملف الحالة تالف؛ لا يُستبدل، والحل `kinana doctor` | `REPORT_STATE_UNREADABLE` | 1 |
+| خيار مطلوب غائب أو خيار غير معروف (مثل `--file` أو `--project`) | `INVALID_ARGUMENTS` | 1 |
+
+`kinana report --help` يحمل التعليمات التي يحيل إليها الموجّه: الحقول المطلوبة والاختيارية، و«Short facts only, never the request or file contents.»، والتوقف عند `SKILL_HEALTH_OFF`.
+
+`health <skill-id> [--text]` يعيد Health، وهو قراءة فقط: لا يكتب شيئًا، ولا يبدأ عملية، ولا يعتمد على المستوى. `levels` فيها كل مشروع مسجّل ووكيل مستواه 1، ومستوى 0 فقط لمشروع ووكيل لهما تقارير محفوظة لهذه المهارة. `reports.total` و`by_outcome` لتقارير المهارة في مدة الاحتفاظ من المشاريع المسجّلة، و`items` حتى 10 تقارير، الأحدث أولًا. `same_skill_version` يقارن `skill_digest` وقت التقرير ببصمة المهارة الحالية. بلا `--text` لا تظهر `tried` و`expected` و`happened` و`fix`؛ ومعه تظهر بشكلها في Report. `agent_load` و`evals` يُقرآن من النسخة المبنية في `dist` إن وُجدت، وإلا من المصدر. الخطأ الجديد الوحيد `REPORT_STATE_UNREADABLE` (خروج 1)، والمهارة غير الموجودة `SKILL_NOT_FOUND`.
+
+### L1 — توافق التحميل (0.6)
+
+`show` يضيف الحقل الاختياري `agent_load`، ولا يتغير أي حقل قائم. `agent_load` قائمة بالوكلاء الذين لهم نتيجة فقط، بالترتيب claude ثم codex ثم cursor ثم any، و`[]` تعني لا نتيجة. `status` لكل صف أشد أثر تحميل فيه، ونتائج `hint` لا ترفعه، وحالة صف `any` دائمًا `hint`. `source` و`read_on` لفئتي `docs` و`spec` فقط؛ والمصادر `code.claude.com/docs/en/skills` و`learn.chatgpt.com/docs/build-skills` و`cursor.com/docs/skills` و`agentskills.io/specification`، مقروءة في 2026-11-28. النتيجة تلميح: لا تغيّر `audit_level` ولا تمنع التفعيل. في `evals`، `id` نص دائمًا، والمعرّف العددي يُكتب بصيغته العشرية، ولا يُرجع نص الطلبات ولا التوقعات.

@@ -501,14 +501,17 @@ fn a_failure_part_way_names_the_backup_folder() {
     use std::os::unix::fs::PermissionsExt;
     let s = setup();
     fs::write(s.vault.join("skills/api/assets/a.txt"), "changed\n").unwrap();
-    let stage = s.vault.join(".skillsbox-stage/sub");
+    // The repair moves the whole stage, so deny writes on its parent.
+    let dist = s.vault.join("dist");
+    let stage = dist.join(".skillsbox-stage/sub");
     fs::create_dir_all(&stage).unwrap();
     fs::write(stage.join("f"), "x\n").unwrap();
-    fs::set_permissions(&stage, fs::Permissions::from_mode(0o500)).unwrap();
+    let permissions = fs::metadata(&dist).unwrap().permissions();
+    fs::set_permissions(&dist, fs::Permissions::from_mode(0o500)).unwrap();
     let plan = preview(&s);
     let token = plan["preview_token"].as_str().unwrap();
     let (_, _, message) = refused(&s, &["doctor", "--repair", "--confirm", token]);
-    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dist, permissions).unwrap();
     assert!(
         message.contains(plan["backup_directory"].as_str().unwrap()),
         "{message}"

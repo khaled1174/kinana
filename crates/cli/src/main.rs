@@ -1,4 +1,5 @@
 mod output;
+mod skill_health_commands;
 use clap::{Parser, error::ErrorKind};
 use kinana::{Args, BundleCommands, Commands};
 use kinana_core::{
@@ -144,6 +145,7 @@ fn run(args: &Args) -> Result<u8> {
     let read_only = match &args.command {
         Commands::List { .. }
         | Commands::Show { .. }
+        | Commands::Health { .. }
         | Commands::Search { .. }
         | Commands::Suggest { .. }
         | Commands::Status { .. }
@@ -179,8 +181,14 @@ fn run(args: &Args) -> Result<u8> {
     }
     // After an upgrade from the 0.1.0 beta this version's index does not exist
     // yet; that version's file is left as it is. A preview writes nothing, so
-    // only other commands build it.
-    if !args.dry_run {
+    // only other commands build it. `report` and `health` never build it
+    // either (owner, 2026-11-28, independent review §1): neither reads the
+    // index for its answer, and a refusal or a read must not write.
+    let builds_index = !matches!(
+        args.command,
+        Commands::Report { .. } | Commands::Health { .. }
+    );
+    if !args.dry_run && builds_index {
         prepare_index(&vault);
     }
     match &args.command {
@@ -572,16 +580,7 @@ fn run(args: &Args) -> Result<u8> {
             output::emit(&report, args.json, &text)?;
         }
         Commands::Show { id } => {
-            let detail = vault.show(id)?;
-            let text = format!(
-                "{} ({})\nCategory: {}\nHash: {}\n\n{}",
-                kinana_core::names::visible(&detail.skill.name),
-                detail.skill.id,
-                detail.skill.category,
-                detail.skill.content_hash,
-                detail.raw_skill_md
-            );
-            output::emit(&detail, args.json, &text)?;
+            skill_health_commands::show(&vault, id, args.json)?;
         }
         Commands::Search { query } => {
             let report = kinana_core::search::search(&vault, query)?;
@@ -1003,6 +1002,32 @@ fn run(args: &Args) -> Result<u8> {
                 output::emit(&report, args.json, &text)?;
             }
         },
+        Commands::Report {
+            id,
+            agent,
+            tried,
+            expected,
+            happened,
+            fix,
+            outcome,
+        } => {
+            let input = kinana_core::skill_health::ReportInput {
+                skill_id: id.clone(),
+                agent: agent.clone(),
+                outcome: outcome.clone(),
+                tried: tried.clone(),
+                expected: expected.clone(),
+                happened: happened.clone(),
+                fix: fix.clone(),
+            };
+            skill_health_commands::report(&vault, &input, args.dry_run, args.json)?;
+        }
+        Commands::Health {
+            id,
+            text: with_text,
+        } => {
+            skill_health_commands::health(&vault, id, *with_text, args.json)?;
+        }
         Commands::Undo => {
             let report = vault.undo(args.dry_run)?;
             let mut text = format!(

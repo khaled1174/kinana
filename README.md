@@ -4,10 +4,10 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.4.0 beta](https://img.shields.io/badge/version-0.4.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.4.0-beta)
+[![Version 0.6.1 beta](https://img.shields.io/badge/version-0.6.1--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.6.1-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.4.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.6.1-beta.md)
 
 ## What is Kinana?
 
@@ -21,6 +21,7 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 - **Approve descriptions.** Eligible proposals for clean skills and skills that need review are approved automatically by default. High-risk proposals wait for you. You can turn automatic approval off or approve selected proposals together.
 - **Activate by project.** Link skills to the vault or copy them into a project. Save sets as bundles and reuse them across projects. Approve high-risk activations in the app.
 - **Use the optional router.** Ask Claude Code or Codex for suggestions from the vault and approve activation when you need it.
+- **Check skill health.** See which agents can load each skill, its `evals.json` tests (listed, never run), and failure reports an agent sent with `kinana report` after you turned skill health on for a project (experimental, off by default).
 - **Undo vault changes.** Git records changes to the vault so you can undo the last one. Use deactivation to remove Kinana-managed links and copies from a project.
 
 ## How it works
@@ -89,7 +90,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.4.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.4.0-beta), download `Kinana-0.4.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.6.1 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.6.1-beta), download `Kinana-0.6.1-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -108,7 +109,7 @@ Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The sig
 | Claude Code | Link or copy | Supported | Supported |
 | Codex | Link or copy | Unavailable. Kinana cannot verify that Codex classification disallows local file reads. | Supported |
 | Cursor editor | Link or copy | Unavailable | Unavailable |
-| Pi | Unavailable | Experimental, off by default. Requires reviewed Pi **1.5.2** or **1.6.1**. | Unavailable |
+| Pi | Unavailable | Experimental, off by default. Requires reviewed Pi **1.5.2**, **1.6.1** or **1.7.0**. | Unavailable |
 
 Codex and the Cursor editor share the project’s `.agents/skills/` directory. Both can see skills activated there.
 
@@ -130,11 +131,11 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 
 ## Known issues
 
-- Some ordinary environment reads may trigger a high-risk finding. Use **Settings → Maintenance → Refresh audit** to see what the current rules change in an existing vault.
-- Pi is experimental. Automated compatibility checks passed for Pi 1.5.2 and 1.6.1. Live classification with a signed-in provider is still pending. Its model list may include models your account cannot use.
-- Classification uses prompt template 1.
+- Level 1 of skill health is experimental: `kinana report` works, but an agent may not send a report on its own. You can ask it to send one.
+- Agent compatibility uses the agents' documented rules as read on 2026-11-28. Two rules that depend on a project's total skill budget are not checked yet.
+- Windows is not part of this release. Kinana 0.6 is for Apple Silicon Macs only.
 
-[Full 0.4.0 beta release notes](RELEASE_NOTES_0.4.0-beta.md)
+[Full 0.6.1 beta release notes](RELEASE_NOTES_0.6.1-beta.md)
 
 ## Roadmap
 

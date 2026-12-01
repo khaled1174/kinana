@@ -577,7 +577,139 @@ command_contracts! {
     version_json: "--version" => |s, run| {
         run(&["--version"], 0);
         assert!(String::from_utf8(s.run(&["--version"]).stdout).unwrap().starts_with("kinana "));
+    },
+    // 0.6: the project comes from the working folder, so this contract runs
+    // the command there rather than through `run`.
+    report_json: "report" => |s, run| {
+        let _ = run;
+        setup(&s);
+        let p = project(&s);
+        let v = vault(&s);
+        fs::write(
+            kinana_core::project_registry::path(&v).unwrap(),
+            toml::to_string_pretty(&kinana_core::ProjectRegistry {
+                version: 1,
+                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone() }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let fields = ["report", "api", "--agent", "claude", "--tried", "Ran it", "--expected", "A list", "--happened"];
+        let off = checked_in(&s, &p, "error", &[&fields[..], &["Stopped"]].concat(), 1);
+        assert_eq!(off["error"]["code"], "SKILL_HEALTH_OFF");
+        kinana_core::skill_health::set_level(&v, &p, "claude", 1, true).unwrap();
+        let preview = checked_in(&s, &p, "report", &[&fields[..], &["Stopped", "--dry-run"]].concat(), 0);
+        assert_eq!(preview["recorded"], false);
+        let saved = checked_in(&s, &p, "report", &[&fields[..], &["Stopped", "--fix", "Retry", "--outcome", "partial"]].concat(), 0);
+        assert_eq!(saved["recorded"], true);
+        assert_eq!(saved["report"]["fix"], "Retry");
+        // A withheld field is null and named in `withheld`.
+        let secret = ["Fixture", "contract", "5678"].join("_");
+        let withheld = checked_in(&s, &p, "report", &[&fields[..], &[&format!("export API_TOKEN={secret}")]].concat(), 0);
+        assert_eq!(withheld["report"]["happened"], Value::Null);
+        assert_eq!(withheld["report"]["withheld"], json!(["happened"]));
+        let invalid = checked_in(&s, &p, "error", &[&fields[..], &["Stopped", "--outcome", "broken"]].concat(), 1);
+        assert_eq!(invalid["error"]["code"], "REPORT_FIELD_INVALID");
+    },
+    // 0.6 (H1, L1, L5): health and the agent_load field of show.
+    health_json: "health" => |s, run| {
+        setup(&s);
+        // A skill that fires load findings for claude, codex, cursor and any,
+        // with a valid evals.json; and one whose evals.json is invalid.
+        for (id, evals) in [
+            ("manual", r#"{"skill_name":"manual","evals":[{"id":1,"prompt":"Review the notes","expected_output":"A list","expectations":["Lists items"]}]}"#),
+            ("broken", r#"{"skill_name":"other","evals":[]}"#),
+        ] {
+            let source = s.root.join(format!("source-{id}"));
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("SKILL.md"), format!("---\nname: {id}\ndescription: Notes\ndisable-model-invocation: true\n---\n# Notes\nSee [the guide](missing.md).\n")).unwrap();
+            fs::write(source.join("evals.json"), evals).unwrap();
+            checked(&s, "add", &["add", source.to_str().unwrap()], 0);
+        }
+        let shown = checked(&s, "show", &["show", "manual"], 0);
+        let agents = shown["agent_load"].as_array().unwrap().iter().map(|row| row["agent"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(agents, ["claude", "codex", "cursor", "any"], "{shown}");
+        // The fixture's description is shorter than 40 characters (ST-1).
+        assert_eq!(
+            checked(&s, "show", &["show", "api"], 0)["agent_load"],
+            json!([{"agent":"any","status":"hint","findings":[{"rule":"ST-1","category":"style","effect":"hint"}]}])
+        );
+        let empty = run(&["health", "manual"], 0);
+        assert_eq!(empty["levels"], json!([]));
+        assert_eq!(empty["reports"]["total"], 0);
+        assert_eq!(empty["evals"]["status"], "valid");
+        assert_eq!(empty["evals"]["items"][0], json!({"id":"1","prompt_chars":16,"has_expected_output":true,"files":0,"expectations":1}));
+        assert_eq!(run(&["health", "broken"], 0)["evals"], json!({"status":"invalid","reason_code":"EVALS_NAME_MISMATCH"}));
+        let p = project(&s);
+        let v = vault(&s);
+        fs::write(
+            kinana_core::project_registry::path(&v).unwrap(),
+            toml::to_string_pretty(&kinana_core::ProjectRegistry {
+                version: 1,
+                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone() }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        kinana_core::skill_health::set_level(&v, &p, "claude", 1, true).unwrap();
+        let fields = ["report", "manual", "--agent", "claude", "--tried", "Ran it", "--expected", "A list", "--happened"];
+        checked_in(&s, &p, "report", &[&fields[..], &["Stopped", "--fix", "Retry"]].concat(), 0);
+        let secret = ["Fixture", "health", "5678"].join("_");
+        checked_in(&s, &p, "report", &[&fields[..], &[&format!("export API_TOKEN={secret}"), "--outcome", "partial"]].concat(), 0);
+        let quiet = run(&["health", "manual"], 0);
+        assert_eq!(quiet["levels"], json!([{"project": p, "agent": "claude", "level": 1}]));
+        assert_eq!(quiet["reports"]["total"], 2);
+        assert_eq!(quiet["reports"]["by_outcome"], json!({"failed":1,"partial":1,"worked":0}));
+        let items = quiet["reports"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["outcome"], "partial", "newest first");
+        assert!(items.iter().all(|item| item.get("tried").is_none() && item["same_skill_version"] == true));
+        let loud = run(&["health", "manual", "--text"], 0);
+        let items = loud["reports"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["happened"], Value::Null);
+        assert_eq!(items[0]["withheld"], json!(["happened"]));
+        assert!(items[0].get("fix").is_none());
+        assert_eq!(items[1]["fix"], "Retry");
+        assert!(!serde_json::to_string(&loud).unwrap().contains(&secret));
+        let missing = checked(&s, "error", &["health", "nothing"], 1);
+        assert_eq!(missing["error"]["code"], "SKILL_NOT_FOUND");
     }
+}
+
+/// `checked` with the command run in `cwd`.
+fn checked_in(
+    s: &Sandbox,
+    cwd: &std::path::Path,
+    command: &str,
+    input: &[&str],
+    exit: i32,
+) -> Value {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"))
+        .current_dir(cwd)
+        .env("HOME", &s.home)
+        .env("USERPROFILE", &s.home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .arg("--vault")
+        .arg(&s.vault)
+        .arg("--json")
+        .args(input)
+        .output()
+        .unwrap();
+    let context = format!(
+        "{input:?}: stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(output.status.code(), Some(exit), "{context}");
+    let value: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {context}"));
+    let doc = contract::document();
+    let shape = if command == "error" {
+        &doc["x-error"]
+    } else {
+        &doc["x-commands"][command]
+    };
+    assert!(!shape.is_null(), "undocumented command {command}");
+    contract::validate(&doc, shape, &value).unwrap_or_else(|e| panic!("{e}: {context}"));
+    value
 }
 
 #[test]
@@ -831,7 +963,7 @@ fn version_8_prose_schema_and_real_output_agree_field_by_field() {
             documented_fields("`BriefBundleSkill`: `id: string`", true),
         ),
     ];
-    assert_eq!(doc["x-development-contract"], 12);
+    assert_eq!(doc["x-development-contract"], 13);
     let mut types = types;
     for (name, fields) in &mut types {
         if *name == "BriefSkill" || *name == "BriefBundleSkill" {

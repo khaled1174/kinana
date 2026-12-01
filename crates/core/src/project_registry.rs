@@ -40,6 +40,26 @@ pub fn read(vault: &Vault) -> Result<ProjectRegistry> {
     }
 }
 
+/// The registered project of this vault nearest to `path`: the deepest
+/// registration that is `path` or one of its ancestors. Paths are compared
+/// after the registry's lexical normalization; nothing is opened but the
+/// registry. A path the registry could not hold matches nothing.
+pub fn containing(vault: &Vault, path: &Path) -> Result<Option<ProjectRegistration>> {
+    let Ok(path) = absolute_lexical(path) else {
+        return Ok(None);
+    };
+    let vault_root = absolute_lexical(&index::validate_path(&vault.root)?)?;
+    Ok(read(vault)?
+        .projects
+        .into_iter()
+        .filter(|registration| {
+            absolute_lexical(&registration.vault).is_ok_and(|root| root == vault_root)
+                && absolute_lexical(&registration.path)
+                    .is_ok_and(|project| path.starts_with(project))
+        })
+        .max_by_key(|registration| registration.path.components().count()))
+}
+
 /// Record a project only after it has a valid lock for this vault.
 /// This utility does not create or verify activation targets.
 pub fn record(vault: &Vault, project: &Path, dry_run: bool) -> Result<RegistryWriteReport> {

@@ -211,6 +211,40 @@ fn changed_payload(old: &build::ActivationPayload, new: &build::ActivationPayloa
     nodes(old) != nodes(new)
 }
 
+/// The vault's Git cannot restore another repository's private data on undo.
+fn local_git_directories(original: &Path) -> Result<Vec<PathBuf>> {
+    let mut retained = Vec::new();
+    let mut tree = walkdir::WalkDir::new(original)
+        .follow_root_links(false)
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry) = tree.next() {
+        let entry = entry.map_err(|error| Error::new("IO_ERROR", error.to_string()))?;
+        if entry.file_type().is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+            retained.push(entry.into_path());
+            tree.skip_current_dir();
+        }
+    }
+    retained.sort();
+    Ok(retained)
+}
+
+fn reject_local_git(original: &Path, id: &str, retained: &[PathBuf]) -> Result<()> {
+    if let Some(path) = retained.first() {
+        let path = path.strip_prefix(original).expect("walked under skill");
+        let path = crate::names::visible(&format!("skills/{id}/{}", path.display()));
+        let mut error = Error::decision(
+            "SKILL_HAS_UNRECOVERABLE_CONTENT",
+            format!(
+                "Update stopped at {path}. Replacing '{id}' would discard this local Git directory, and undo cannot recover it. Move it outside the skill before updating"
+            ),
+        );
+        error.reason_code = "SOURCE_UPDATE_LOCAL_GIT".into();
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Fetch each canonical repository/ref exactly once; all skills share that checkout.
 pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<OutdatedReport> {
     vault.config()?;
@@ -290,7 +324,9 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
                 let path = skill_path(prepared, record.source.subpath.as_deref())?;
                 let new = build::source_payload(&path)?;
                 frontmatter::read_skill(&path.join("SKILL.md"))?;
-                let old = build::source_payload(&vault.root.join("skills").join(&record.id))?;
+                let original = vault.root.join("skills").join(&record.id);
+                let retained = local_git_directories(&original)?;
+                let old = build::source_payload_except(&original, &retained)?;
                 if old.content_hash != record.content_hash {
                     return Err(Error::decision(
                         "SOURCE_HASH_MISMATCH",
@@ -536,14 +572,22 @@ pub fn update(
     let checkout = sources::checkout_github_ref(&url, &reference, &kind, pinned, control)?;
     let candidate = skill_path(&checkout, old_meta.source.subpath.as_deref())?;
     let original = vault.root.join("skills").join(&options.id);
-    let old_payload = build::source_payload(&original)?;
+    let payload = build::source_payload(&candidate)?;
+    let retained = local_git_directories(&original)?;
+    if payload.content_hash != old_meta.content_hash {
+        reject_local_git(&original, &options.id, &retained)?;
+    }
+    let old_payload = build::source_payload_except(&original, &retained)?;
+    let content_changed = changed_payload(&old_payload, &payload);
+    if content_changed {
+        reject_local_git(&original, &options.id, &retained)?;
+    }
     if old_payload.content_hash != old_meta.content_hash {
         return Err(Error::decision(
             "SOURCE_HASH_MISMATCH",
             "Local original differs from its recorded hash",
         ));
     }
-    let payload = build::source_payload(&candidate)?;
     let old_manifest = frontmatter::read_skill(&original.join("SKILL.md"))?;
     let manifest = frontmatter::read_skill(&candidate.join("SKILL.md"))?;
     if old_manifest.name != manifest.name {
@@ -552,7 +596,6 @@ pub fn update(
             "Source changed the original skill name; update cannot rename activation targets",
         ));
     }
-    let content_changed = changed_payload(&old_payload, &payload);
     let mut updated = old_meta.clone();
     if content_changed && updated.proposal.is_some() {
         updated.proposal_source_changed = Some(true);
@@ -571,6 +614,13 @@ pub fn update(
         || old_meta.source.tracking_kind != updated.source.tracking_kind;
     let (files, omitted_files) = diff_files(&old_payload, &payload);
     let mut warnings = vec![];
+    if !retained.is_empty() {
+        warnings.push(UpdateWarning {
+            reason_code: "SOURCE_UPDATE_LOCAL_GIT_PRESERVED".into(),
+            old_description: None,
+            new_description: None,
+        });
+    }
     if old_meta.description.original != manifest.description
         && old_meta.description.active == "improved"
     {
@@ -619,8 +669,23 @@ pub fn update(
     let dist = vault.root.join("dist");
     let meta_path = vault.root.join("meta").join(format!("{}.toml", options.id));
     let mut observations = vec![];
+    let mut anchors = vec![];
+    if retained.is_empty() {
+        observations.push((original.clone(), Snapshot::read(&original)?));
+    } else {
+        // Provenance only. Observe the managed files without reading Git's
+        // private objects or following anything inside its directories.
+        anchors.push((original.clone(), fs::symlink_metadata(&original)?));
+        for entry in &old_payload.entries {
+            let path = original.join(&entry.relative);
+            if entry.bytes.is_some() {
+                observations.push((path.clone(), Snapshot::read(&path)?));
+            } else {
+                anchors.push((path.clone(), fs::symlink_metadata(&path)?));
+            }
+        }
+    }
     for path in [
-        original.clone(),
         meta_path.clone(),
         dist.join(&options.id),
         dist.join(".skillsbox-build.toml"),
@@ -694,7 +759,21 @@ pub fn update(
     )?;
     let mut writes = vec![];
     if content_changed {
-        writes.push(write_tree(original.clone(), &dist, payload.clone())?);
+        let write = write_tree(original.clone(), &dist, payload.clone())?;
+        // Bind the exclusion to the exact before-snapshot used at publication.
+        // A local .git omitted by the payload adds nodes to this snapshot.
+        if !write
+            .before
+            .as_ref()
+            .is_some_and(|before| before.matches_payload(&old_payload))
+        {
+            reject_local_git(&original, &options.id, &local_git_directories(&original)?)?;
+            return Err(Error::decision(
+                "SOURCE_PREVIEW_STALE",
+                "Local source changed during update",
+            ));
+        }
+        writes.push(write);
     }
     let after_meta = patched_meta(&meta_bytes, &updated, content_changed)?;
     writes.push(PlannedWrite {
@@ -726,7 +805,6 @@ pub fn update(
     }
     let guarded =
         crate::activation_risk::guard_cache_writes(vault, &writes, updated.audit.level == "risky")?;
-    let mut anchors = vec![];
     for path in [
         &vault.root,
         &vault.root.join("skills"),
@@ -814,7 +892,7 @@ pub fn update(
         .entries
         .iter()
         .chain(payload.entries.iter())
-        .filter(|e| e.bytes.is_some())
+        .filter(|e| content_changed && e.bytes.is_some())
         .map(|e| Path::new("skills").join(&options.id).join(&e.relative))
         .collect::<BTreeSet<_>>();
     paths.insert(Path::new("meta").join(format!("{}.toml", options.id)));

@@ -37,15 +37,17 @@ impl Scratch {
                 "Source scratch parent is not a directory",
             ));
         }
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| Error::new("IO_ERROR", error.to_string()))?
-            .as_nanos();
+        let timestamp = crate::scratch::clock_tag(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| Error::new("IO_ERROR", error.to_string()))?
+                .as_nanos(),
+        );
         for _ in 0..128 {
             let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
             let root = state_dir.join(format!(
                 "source-{}-{timestamp}-{sequence}",
-                std::process::id()
+                crate::scratch::process_tag()
             ));
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]

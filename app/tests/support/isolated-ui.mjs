@@ -48,12 +48,39 @@ async function connectTestBridge() {
 
 export async function focusTestWindow() {
   await connectTestBridge();
+  await installFixedClock();
   await browser.execute(() => { document.title = 'Kinana E2E'; });
   await browser.tauri.execute(({core}) => core.invoke('plugin:window|set_focus', {label: 'main'}));
   await browser.waitUntil(() => browser.execute(() => document.visibilityState === 'visible'));
 }
 
+// Parity runs only (owner decision 2026-11-27): the page clock starts at the
+// instant the runner already uses for git dates and moves exactly one second
+// each time the page creates "now" (new Date()), so times the interface shows,
+// such as "last source check", are the same on every run while a second check
+// still gets a later time. Date.now() runs in real time from the same start,
+// so elapsed-time displays and timeouts keep working; the interface shows
+// wall-clock times only through new Date(). Installed before every click and
+// display check, so a reloaded document gets it again.
+export const FIXED_CLOCK = Date.UTC(2001, 0, 1, 12, 0, 0);
+const fixedClock = fixed => {
+  if (window.__kinanaFixedClock) return;
+  const Real = Date;
+  let current = fixed;
+  const started = performance.now();
+  class FixedDate extends Real {
+    constructor(...args) { if (args.length) super(...args); else super(current += 1000); }
+    static now() { return fixed + Math.round(performance.now() - started); }
+  }
+  window.Date = FixedDate;
+  window.__kinanaFixedClock = true;
+};
+async function installFixedClock() {
+  if (process.env.KINANA_PARITY_CAPTURE === '1') await browser.execute(fixedClock, FIXED_CLOCK);
+}
+
 async function settleAnimations() {
+  await installFixedClock();
   await browser.execute(() => {
     // WebKit can park finite entry animations when macOS changes window focus.
     for (const animation of document.getAnimations()) {
@@ -65,6 +92,21 @@ async function settleAnimations() {
 }
 
 export function prepareTestDriver() {
+  if (process.env.KINANA_PARITY_CAPTURE === '1') {
+    browser.overwriteCommand('saveScreenshot', async function(original, file, ...args) {
+      const result = await original(file, ...args);
+      const {capture} = await import('./parity-capture.mjs');
+      const name = path.basename(file, '.png').replace(/-(ar|en)(?=-|$)/g, '');
+      await capture(name);
+      return result;
+    });
+    // Remember the spec's own scroll so the capture can repeat it in each view.
+    browser.overwriteCommand('scrollIntoView', async function(original, options) {
+      const {rememberScroll} = await import('./parity-capture.mjs');
+      rememberScroll(this, options ?? {block: 'start', inline: 'nearest'});
+      return original(options);
+    }, true);
+  }
   browser.overwriteCommand('refresh', async function (original) {
     const previousDocument = await browser.execute(() => performance.timeOrigin);
     await original();
@@ -74,6 +116,7 @@ export function prepareTestDriver() {
       previousDocument,
     ));
     await connectTestBridge();
+    await installFixedClock();
   });
   browser.overwriteCommand('isDisplayed', async function (original, options) {
     await settleAnimations();

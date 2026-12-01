@@ -7,6 +7,13 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 /// Parse the YAML frontmatter as data. The Markdown body is never rendered or run.
 pub fn parse_skill(text: &str) -> Result<SkillManifest> {
+    parse_skill_mapping(text).map(|(manifest, _)| manifest)
+}
+
+/// The manifest together with the whole frontmatter mapping, read by the same
+/// parser, for checks that look at optional fields (`agent_load`). The
+/// mapping is data; no field in it changes what `parse_skill` accepts.
+pub(crate) fn parse_skill_mapping(text: &str) -> Result<(SkillManifest, Yaml)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines();
     if lines.next().map(str::trim_end) != Some("---") {
@@ -50,10 +57,12 @@ pub fn parse_skill(text: &str) -> Result<SkillManifest> {
     };
     let name = get("name")?;
     validate_name(&name)?;
-    Ok(SkillManifest {
+    let manifest = SkillManifest {
         name,
         description: get("description")?,
-    })
+    };
+    let mut docs = docs;
+    Ok((manifest, docs.swap_remove(0)))
 }
 
 /// The shared single-component rule used by manifests and project lock names.

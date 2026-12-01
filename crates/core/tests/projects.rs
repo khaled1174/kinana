@@ -334,3 +334,100 @@ fn approved_risky_links_materialize_missing_automatic_and_manual_caches() {
         }));
     }
 }
+
+#[test]
+fn protected_directory_identity_governs_activation_and_scan_roots() {
+    let f = Fixture::new();
+    let home = f.root.join("home");
+    fs::create_dir_all(home.join(".agents/skills/child")).unwrap();
+    fs::create_dir_all(home.join(".pi/skills")).unwrap();
+    fs::create_dir_all(home.join(".codex/skills")).unwrap();
+    let alias = |name: &str| f.root.join(name);
+    let cases = [
+        (home.clone(), alias("HOME")),
+        (
+            home.join(".agents/skills/child"),
+            alias("HOME/.AGENTS/SKILLS/child"),
+        ),
+        (home.join(".pi/skills"), alias("home/.PI/skills")),
+        (home.join(".codex/skills"), alias("home/.CODEX/skills")),
+        (f.vault.root.clone(), alias("VAULT")),
+        (f.vault.root.join("skills"), alias("VAULT/skills")),
+        (alias("source"), alias("SOURCE")),
+    ];
+    let before = tree(&f.root);
+    for (protected, alternate) in cases {
+        let mut paths = vec![protected];
+        if alternate.is_dir() {
+            paths.push(alternate);
+        }
+        for project in paths {
+            let opts = kinana_core::ActivateOptions {
+                project: project.clone(),
+                home: home.clone(),
+                selections: vec!["test-reference".into()],
+                agent: "claude".into(),
+                mode: "copy".into(),
+                include_secondary: vec![],
+                dry_run: true,
+            };
+            assert!(
+                kinana_core::activate::activate(&f.vault, &opts).is_err(),
+                "CLI accepted {project:?}"
+            );
+            let request = Request::Use {
+                project: project.clone(),
+                selections: opts.selections,
+                agent: opts.agent,
+                mode: opts.mode,
+                include_secondary: vec![],
+            };
+            assert_eq!(
+                projects::preview(&f.vault, &home, &request)
+                    .unwrap_err()
+                    .code,
+                "PROTECTED_PROJECT"
+            );
+        }
+    }
+    for path in [home.clone(), alias("HOME"), alias("VAULT/skills")] {
+        if path.is_dir() {
+            assert_eq!(
+                kinana_core::settings::validate_scan_paths(&f.vault, &home, &[path])
+                    .unwrap_err()
+                    .code,
+                "INVALID_SCAN_ROOT"
+            );
+        }
+    }
+    assert_eq!(tree(&f.root), before);
+}
+
+#[test]
+fn former_source_with_a_non_directory_ancestor_allows_an_unrelated_project() {
+    let f = Fixture::new();
+    let parent = f.root.join("retired");
+    let source = parent.join("other-skill");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: other-skill\ndescription: Another reference\n---\nOther.",
+    )
+    .unwrap();
+    import::add(
+        &f.vault,
+        source.to_str().unwrap(),
+        &f.root.join("scratch"),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    fs::rename(&parent, f.root.join("archived")).unwrap();
+    fs::write(parent, "the directory has been replaced").unwrap();
+    let before = tree(&f.root);
+    assert!(
+        projects::preview(&f.vault, &f.root, &f.request("claude", "copy"))
+            .unwrap()
+            .changed
+    );
+    assert_eq!(tree(&f.root), before);
+}

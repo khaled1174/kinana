@@ -816,3 +816,413 @@ pub(super) const DEFAULT_MODELS_1_6_1: &[(&str, &str)] = &[
     ("zai", "glm-5.3"),
     ("zai-coding-cn", "glm-5.3"),
 ];
+
+pub(super) const VERSION_1_7_0: &str = "1.7.0";
+// From the reviewed npm archive (SRI-checked by scripts/review-agent-release.py)
+// and evidence/0.6-pi-1.7.0/pin-manifest-1.7.0.json.
+pub(super) const FILES_1_7_0: &[(&str, &str)] = &[
+    (
+        "dist/bundle/chunks/anthropic-messages-VOAE66ME.js",
+        "d06347b8dbc60d4e9b119750bc6cc70aa265a2cf008d3bffbd6f3bda725d9506",
+    ),
+    (
+        "dist/bundle/chunks/anthropic.js",
+        "d4ab34f8978397b9d2624f00619965624bcc9ec3fa4c78c8e705deb2e1e3c90b",
+    ),
+    (
+        "dist/bundle/chunks/azure-openai-responses-FWQRNMCY.js",
+        "3403f793492081ad9557bd0b7d3b05a76e32859773fa83eeddea99fb1df97b69",
+    ),
+    (
+        "dist/bundle/chunks/bedrock-converse-stream.js",
+        "e2df5c573068593ada280ebc458e38698a38aad27c71914cf114c80562cf6b55",
+    ),
+    (
+        "dist/bundle/chunks/chunk-2BKJ4UF2.js",
+        "47d6af6230557820428a6fbf460acdce11bcf795417f3303ef49b4dbf6de856d",
+    ),
+    (
+        "dist/bundle/chunks/chunk-2HV66XRA.js",
+        "2ba1a33f2fef60692509ad04cd5e6d12409a6f1a8c44209c3cd03e0b22cb076d",
+    ),
+    (
+        "dist/bundle/chunks/chunk-4RDFYA35.js",
+        "4ef1d17ad841ff204a4dba4b61cde4bbcee49f765179b6e5698a11e7b359af19",
+    ),
+    (
+        "dist/bundle/chunks/chunk-5AGIVGSV.js",
+        "f840aed1d03226f77a333cd66d5dae1e5ee0c2b4d01d8ed1ac34fdcdf9a1d4bf",
+    ),
+    (
+        "dist/bundle/chunks/chunk-6QGV3IWD.js",
+        "8d728b7211853f7a29cf09a1e599dcca264e4d39b6f48b4a3e77cf32023f1f8d",
+    ),
+    (
+        "dist/bundle/chunks/chunk-7CBJINYJ.js",
+        "5401236e4da2cce35c20239d79bc636775de7bbaf6e134be36d94fd37ba24bbf",
+    ),
+    (
+        "dist/bundle/chunks/chunk-7DDKXS2Q.js",
+        "aa90f9e16cacad7839e197161694affdf6b2de411f7dc0950f645d6b1a1fbb42",
+    ),
+    (
+        "dist/bundle/chunks/chunk-7ZC4UXSL.js",
+        "966f65719e661df0e5eacd16731556941fd44c174f6132ec9b93b0a53e2d074e",
+    ),
+    (
+        "dist/bundle/chunks/chunk-AIIDHDL2.js",
+        "3b62cab7ba3dac5c905b9b7ad426d61612590b8e6ef39b1b8bba3be8db9e2b50",
+    ),
+    (
+        "dist/bundle/chunks/chunk-ARDROFM7.js",
+        "b131b0a82c1ca0cb3ecb57aa18a6070a2a6feb37751b353065186ecdfb17e437",
+    ),
+    (
+        "dist/bundle/chunks/chunk-B5VNXULW.js",
+        "6267623f4054d98ecf06f0ff8c7d9dea6ce60fc47efd04d05fc5126ec981b0c9",
+    ),
+    (
+        "dist/bundle/chunks/chunk-D5E4JUBX.js",
+        "a7de61daade45a9c402b09c2b00569e35c44395bea6e0b2d2e7621bceae8f6a1",
+    ),
+    (
+        "dist/bundle/chunks/chunk-D5U74ZAG.js",
+        "a55cbfd76f8a7a80a23f202005a1116bb098d4a755f2f2d567f1f687adc4c9bd",
+    ),
+    (
+        "dist/bundle/chunks/chunk-E3GEPN3H.js",
+        "f79beafd054dad32f1290eb42a7c3a42e27db951d77c5756bc4f3c56e2919b4d",
+    ),
+    (
+        "dist/bundle/chunks/chunk-FFMDRXC4.js",
+        "21a74b842af9d17846fdfa8be71a28b47b1c151de75c0e025d584601f2fe2000",
+    ),
+    (
+        "dist/bundle/chunks/chunk-G5K7SYL7.js",
+        "d028586b5525181965a01ec69edde84fa60622f2f85bf1dab92af1ad33da3456",
+    ),
+    (
+        "dist/bundle/chunks/chunk-GBB3EUD7.js",
+        "b52a22eafd0c982f0ec7a85a0d8f4518fe4050330f859c9a05e8166c46908ef6",
+    ),
+    (
+        "dist/bundle/chunks/chunk-GMDZZCKH.js",
+        "948e984fc7c8b0f4439b744aef6acb47bdb253541906c35e07271e7ccd4944fb",
+    ),
+    (
+        "dist/bundle/chunks/chunk-HFTJRRFR.js",
+        "538d7ef4461fbf070fa6fba1e2b724b9f2330fb1c2734c6251cbb10c1a150ca1",
+    ),
+    (
+        "dist/bundle/chunks/chunk-IEBK4HQA.js",
+        "3b07961b26eb46ace687019f3ae47f6a56766abef9184c5109cea52e1db4209c",
+    ),
+    (
+        "dist/bundle/chunks/chunk-INODY4DR.js",
+        "e3231973be6d08dbb8bce6442df56a8b66fc351fc4d6e7c53b72e3597df1c40a",
+    ),
+    (
+        "dist/bundle/chunks/chunk-IOF7AZCL.js",
+        "4b238804b107e5434152ebb098c124e7611ae889b2a3085448b26c18e59eee8a",
+    ),
+    (
+        "dist/bundle/chunks/chunk-J35HXFD7.js",
+        "ebfa32dc06abeac3ed95d50f35e593e3d9d2d561b24a10dfc4293039c2ab3cf4",
+    ),
+    (
+        "dist/bundle/chunks/chunk-JXWJOIH4.js",
+        "4bd7d1229982199bf257b9245f3ab6f3f504e60d7d952da1dec2622c86e42093",
+    ),
+    (
+        "dist/bundle/chunks/chunk-L2ZPNLYD.js",
+        "1844f76b5205621f5436945573f6f6ccda8593253c8460a026cb232c4b1c4830",
+    ),
+    (
+        "dist/bundle/chunks/chunk-LPXNMA2W.js",
+        "7d7e51bf2069d67fa4cae020fb7c5aa4547b6474637b2b69bc845f14f296cb50",
+    ),
+    (
+        "dist/bundle/chunks/chunk-LVVZS2NO.js",
+        "57217486b8062a238c18ca66a4465e117da44077427ed1a4aafbc0ab967c7fa8",
+    ),
+    (
+        "dist/bundle/chunks/chunk-LWG2CUTI.js",
+        "98c6970617823af29aa19e25bdbb7a83441b98db3c4223bd377972c4248cf824",
+    ),
+    (
+        "dist/bundle/chunks/chunk-MDJ5LWZA.js",
+        "09d42815ce09036fadc9b807b0b9a1ca1eee2b476465634a9cdd4884f0e9f0f7",
+    ),
+    (
+        "dist/bundle/chunks/chunk-O5MXS5TI.js",
+        "19825c3af3f6738ee6319fcc7427a6b4bd5ececae2de5b628af9dc9030da9963",
+    ),
+    (
+        "dist/bundle/chunks/chunk-OVXT2WQH.js",
+        "3e354dd7492ba59eb85688312d9dfa6b7ce6faf5d46762b378fc23b32e6718fb",
+    ),
+    (
+        "dist/bundle/chunks/chunk-P7FPUEYA.js",
+        "b5177b84899ce4c1028fcb2af6b8916400f8cbca3e367cd5e74f7cd9520b545f",
+    ),
+    (
+        "dist/bundle/chunks/chunk-PGXDEOVV.js",
+        "f0b47433d78fb06285591c50d978d76c68dc792132583a57299a9c76e90aec3c",
+    ),
+    (
+        "dist/bundle/chunks/chunk-PJACZCIR.js",
+        "d2343e89fc8314710e8472fa9e6bacd08f0143c61fc78b1bf8731d46870e2923",
+    ),
+    (
+        "dist/bundle/chunks/chunk-PRRNXB7S.js",
+        "13b9610ca269aec6b6438b5dbebd6b662a80e2fa892fe14163b745516bfb7478",
+    ),
+    (
+        "dist/bundle/chunks/chunk-PST3NXKM.js",
+        "62f1b901029e1985a1860a25f69b53daa32ee9384ccba9a63c7f2a8bea582665",
+    ),
+    (
+        "dist/bundle/chunks/chunk-Q6QBNASS.js",
+        "08e5b872ce77217f476915cf88ef5cc9163909fc7a4fc617556e7de69426c6de",
+    ),
+    (
+        "dist/bundle/chunks/chunk-RDZVAGPR.js",
+        "4ca33f0d3352601de80f7209048f923d3d12324f0581b44f9762f09a8c5a0bd1",
+    ),
+    (
+        "dist/bundle/chunks/chunk-S2GRKWHT.js",
+        "577a5a4766dff9b27766c53842f239ed5c5d98804aa5e029ca948a1c3a05eb53",
+    ),
+    (
+        "dist/bundle/chunks/chunk-TMTOQ7H7.js",
+        "916767615577e60505f1c35ce0450f6ddd66e694c06439d9d2fab6e3b838bbf8",
+    ),
+    (
+        "dist/bundle/chunks/chunk-UTB4DTYQ.js",
+        "e92fc910b38df67fe5620f4d1ba03de1d3e83c18fcb31c034209de13c77b5263",
+    ),
+    (
+        "dist/bundle/chunks/chunk-V7D5E4XS.js",
+        "602a728132806169ab97e1d44a7cd5f695762960f62e73e23f46aa0fde25ff19",
+    ),
+    (
+        "dist/bundle/chunks/chunk-Z2XZSUHM.js",
+        "8245a447e874ef02179fbc856bba80ed245f594d8d860e77f31c30ee13b8eb5f",
+    ),
+    (
+        "dist/bundle/chunks/chunk-ZG74NES2.js",
+        "e67021d96211abc180c96169b14cfa63d8ace47176f9421c3c20b69c16b6f1f6",
+    ),
+    (
+        "dist/bundle/chunks/cli-VMQIKEKH.js",
+        "351b91179267d6c9976eb7acae346092fde6215b51a671b3725084650acbe11a",
+    ),
+    (
+        "dist/bundle/chunks/cloudflare-workers-ai-system-one-Z73UPEZ7.js",
+        "7e91218df08d457c973cba4925eadaf7351bdaa5704d901f31e541b0e3d7be89",
+    ),
+    (
+        "dist/bundle/chunks/codemode-worker.js",
+        "3de959db819c6d6c62adbb193caf0d0b31d882cef2ea8d2a9c1292468e0efd8d",
+    ),
+    (
+        "dist/bundle/chunks/easter-egg-3d-BOWYTYMI.js",
+        "2890e953a374a28d9fcfd521195bc4849499f02c8ea07d3adae91b830423ddc9",
+    ),
+    (
+        "dist/bundle/chunks/execute-UXTJZEKY.js",
+        "d9e4776c36b76adeb411765c77d9ca1665def90e6d9e04a5150c0273536a634e",
+    ),
+    (
+        "dist/bundle/chunks/github-copilot.js",
+        "46389f4dd1c39111eb4ebba02ba70731e69793c1a5992926f25631e60858b99f",
+    ),
+    (
+        "dist/bundle/chunks/google-generative-ai-VI7CGXA2.js",
+        "3ab62eae8668e6fa367db4469ce9e08facb28cddbc02b0af1cd67cf5cb95b757",
+    ),
+    (
+        "dist/bundle/chunks/google-vertex-UGCMSJWH.js",
+        "67aa5937f58cc39232297f29953b8fc0464b238c93bf5d8e086ebc5dfa4e29e5",
+    ),
+    (
+        "dist/bundle/chunks/https-proxy-agent-LVOO5TPL.js",
+        "a4b8949cd94aced3ee88f1b2cef0168c952714634bd7bc054641bead493e414b",
+    ),
+    (
+        "dist/bundle/chunks/image-resize-worker.js",
+        "e4c8f06ed99aa9bca2bed0e4194a24e75bd67ea7b8c099e8e0980f0059180825",
+    ),
+    (
+        "dist/bundle/chunks/jiti-loader-GL4HJFAD.js",
+        "21117121e0fb6369b3868f6cc30eeb2a2c3243d837364e5a3e00725e943a3a8f",
+    ),
+    (
+        "dist/bundle/chunks/jiti-static-loader-2RCDI6B4.js",
+        "5ebd50d305b678eca37e6f150663350ee75ff0f98d6450d801d7bafb0ce944d5",
+    ),
+    (
+        "dist/bundle/chunks/kimi-coding.js",
+        "dea47a24e3ec31a87a67e25cbad29b122ad813c4c1a08d87045044cfb103e574",
+    ),
+    (
+        "dist/bundle/chunks/lib-4AVRLBHM.js",
+        "5877648e61b477c2333cd4d75d74c4cb489d50ea7ea71cc630416aea2ea224c4",
+    ),
+    (
+        "dist/bundle/chunks/llama-cpp-classify-SKDW7RUG.js",
+        "12e8de3a92f15b61c4d49d58102ec882aa961331168d7bf43983d3be45d059b7",
+    ),
+    (
+        "dist/bundle/chunks/meta.js",
+        "73edcabffbf60066f03c9331f449c09687cc011c76b720a2b51aee8e53716e8b",
+    ),
+    (
+        "dist/bundle/chunks/mistral-conversations-F2GKIAZI.js",
+        "40d3d6b5035147d775a4cf784ea51d0e96e024ae681ba6e5b3373e3ba14facf2",
+    ),
+    (
+        "dist/bundle/chunks/multipart-parser-FMGQ7342.js",
+        "1bffb7192100719d935f0af9013bf14f9396ff3df839566f06c2b7f2b59d24f2",
+    ),
+    (
+        "dist/bundle/chunks/node-AUOGOBCN.js",
+        "28cd46f0516a8bf24210c98a5d48525cbe497ce35f16f89ab3b9b2ef360627f3",
+    ),
+    (
+        "dist/bundle/chunks/node-KCMANYC2.js",
+        "790b2f22d360ab7dfbb76d9851929c1c9bb53a50731978542de96c2536e77ded",
+    ),
+    (
+        "dist/bundle/chunks/openai-chatgpt.js",
+        "42d8e677b0bc3906c1753b98d3d4e7e31b736b3dafc0c2e4ec537377eff57957",
+    ),
+    (
+        "dist/bundle/chunks/openai-codex-responses-B54DADY4.js",
+        "d1d1e0709ce8dc1d87d73b2e6dda0b11ea86a6f826bf239df398f1e452c5e6ff",
+    ),
+    (
+        "dist/bundle/chunks/openai-codex.js",
+        "db56194893acb3ea9a6ddd826ae92d589faa9ed5b2d3ef427e61560e43dc7339",
+    ),
+    (
+        "dist/bundle/chunks/openai-completions-5UNXROMA.js",
+        "ba5ac59125e552af0051a5b26a4580dbadd7f8271b9b5af38f1207ee03fc3659",
+    ),
+    (
+        "dist/bundle/chunks/openai-decisions-IN2F5D4R.js",
+        "cde4117450e62cb3fbe280451dd5786257a7242501e3270aa6a9264522d14d12",
+    ),
+    (
+        "dist/bundle/chunks/openai-responses-2567WJBU.js",
+        "25df5d777f2b8b2e07a4268d63a1cf086b1022b8a496ea1383ceecce1a4a5157",
+    ),
+    (
+        "dist/bundle/chunks/openrouter-images-MPCL4RTO.js",
+        "57afad72b19332b3076f5b0c25b69d47a8b6d86c2df04571f6ea3e0f448a3b9a",
+    ),
+    (
+        "dist/bundle/chunks/openrouter.js",
+        "c4ba5419658ae6b0f3071f07b119221630c7e7e17fa54ec70d5df197362b8958",
+    ),
+    (
+        "dist/bundle/chunks/pi-decision-GZ2BG2JB.js",
+        "8385ea556fba69250efcd68b0ce234fede0fd1d3d4743721ae3f4dfc67b13fa3",
+    ),
+    (
+        "dist/bundle/chunks/pi-image-CXEQM6AW.js",
+        "6a07e712c17caa0442e16da184946a0182a2a758042309387d81ddd150bb15a9",
+    ),
+    (
+        "dist/bundle/chunks/pi-messages-PDCTBGXV.js",
+        "8849a2ec1ea01a6f014a187c184585a9bc0172b2ddce0bbe67da0feb1b4b6005",
+    ),
+    (
+        "dist/bundle/chunks/radius.js",
+        "159a5aab370771b84a2292b1ea21532f515c978aab440c22654d843d28a1dfbf",
+    ),
+    (
+        "dist/bundle/chunks/runtime-JESTW74H.js",
+        "14b98bc7a226409f58cb7fba11f3e13e6404c6d8f4342c38223df18a4200fde3",
+    ),
+    (
+        "dist/bundle/chunks/src-QKGKDFSU.js",
+        "b06dc2cc6054d276cbc407a8b15e882f1783de4ccc4392b20e8cee3e2309a43b",
+    ),
+    (
+        "dist/bundle/chunks/typesafe-system-one-6M47QHZX.js",
+        "4b3c0d1d725f62324876e7307316598b60b5f9fd0b310e6f28f09c9565595825",
+    ),
+    (
+        "dist/bundle/chunks/virtual-modules-GF5EVBST.js",
+        "1d1cb2c5e53f12c5493405dbb3bf14da61b580c250b47afa9297fe9255cc3a76",
+    ),
+    (
+        "dist/bundle/chunks/xai.js",
+        "ac763030c179cb3ac8a70416f89e1a5d3fbf6c5c3b8e6ccbd6a5bc6a44d0b78c",
+    ),
+    (
+        "dist/bundle/cli-runtime.js",
+        "8eaa65d9ab310c97a30273e61c2509ce6f208a7603a6fefea56109204e809580",
+    ),
+    (
+        "dist/bundle/cli.js",
+        "2f498a2ed8783ac8009b3c0c5dfabd5aec0de01f3e98b055363f8d44ea7720f6",
+    ),
+    (
+        "dist/bundle/index.js",
+        "2ace49f47641b15f72843f0feb61772bd76375398a7e17f207863b6ad000898d",
+    ),
+    (
+        "dist/bundle/rpc-entry.js",
+        "7910d081fc3d1bc1f8a298ddb8087a61a5ee5d8927369dca0ebf03939d2bf26f",
+    ),
+    (
+        "package.json",
+        "35c42dfefe000c27fc13c187bf6bc63b72888d356146eae4142cfba17a3f86f3",
+    ),
+];
+pub(super) const DEFAULT_MODELS_1_7_0: &[(&str, &str)] = &[
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("ant-ling", "Ling-3.1-flash"),
+    ("anthropic", "claude-opus-5-5"),
+    ("azure", "gpt-6.2-sol"),
+    ("baseten", "zai-org/GLM-5.3"),
+    ("cerebras", "gpt-oss-120b"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("deepseek", "deepseek-v4-pro"),
+    ("fireworks", "accounts/fireworks/models/kimi-k3"),
+    ("github-copilot", "gpt-6.1-sol"),
+    ("google", "gemini-4-argon"),
+    ("google-vertex", "gemini-4-argon"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
+    ("kimi-coding", "kimi-for-coding"),
+    ("meta", "muse-spark-1.3"),
+    ("minimax", "MiniMax-M3"),
+    ("minimax-cn", "MiniMax-M3"),
+    ("mistral", "mistral-medium-latest"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    ("openai", "gpt-6.2-sol"),
+    ("openai-codex", "gpt-6.2-sol"),
+    ("opencode", "kimi-k2.7-code"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("openrouter", "moonshotai/kimi-k2.7-code"),
+    ("qwen-token-plan", "qwen3.8-max"),
+    ("qwen-token-plan-cn", "qwen3.8-max"),
+    ("qwen-token-plan-individual", "qwen3.8-max"),
+    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+    ("radius", "balanced"),
+    ("together", "moonshotai/Kimi-K3"),
+    ("vercel-ai-gateway", "zai/glm-5.3"),
+    ("xai", "grok-4.7"),
+    ("xiaomi", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+];

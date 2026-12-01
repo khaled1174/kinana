@@ -1,7 +1,7 @@
 //! Read-only project observations; lock files remain authoritative.
 use crate::activation_transaction::Snapshot;
 use crate::{
-    ActivationStatus, Error, LockedSkill, ProjectStatus, Result, StatusReport, agents, hash, index,
+    ActivationStatus, Error, LockedSkill, ProjectStatus, Result, StatusReport, hash, index,
     lockfile, project_registry, vault::Vault,
 };
 use std::{
@@ -187,26 +187,21 @@ pub(crate) fn validate_mutation_project(
     let project = index::validate_path(project)?;
     let root = index::validate_path(&vault.root)?;
     let home = index::validate_path(home)?;
-    if !fs::symlink_metadata(&project)?.is_dir()
-        || project.starts_with(&root)
-        || project == home
-        || project.starts_with(home.join(".cursor/skills"))
-        || agents::SUPPORTED.iter().any(|agent| {
-            project.starts_with(home.join(agents::project_skills(agent).expect("known agent")))
-        })
-    {
+    if !fs::symlink_metadata(&project)?.is_dir() {
         return Err(Error::decision(
             "PROTECTED_PROJECT",
             "Choose a real project outside the vault and global skill directories",
         ));
     }
-    for record in vault.records()? {
-        if record
-            .source
-            .found_in
-            .iter()
-            .any(|source| project.starts_with(source))
-        {
+    let directory = crate::directory_guard::Directory::open(&project)?;
+    if directory.protected_project(&root, &home)? {
+        return Err(Error::decision(
+            "PROTECTED_PROJECT",
+            "Choose a real project outside the vault and global skill directories",
+        ));
+    }
+    for source in vault.records()?.iter().flat_map(|r| &r.source.found_in) {
+        if directory.within(source)? {
             return Err(Error::decision(
                 "PROTECTED_PROJECT",
                 "Cannot modify an imported source tree",

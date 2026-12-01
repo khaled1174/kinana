@@ -8,6 +8,10 @@ license.workspace = true
 # Test builds only (the desktop `e2e` feature): KINANA_TEST_PI_PACKAGE_MANIFEST
 # may name a fake Pi package's pinned files. Never in a signed build.
 test-pi-manifest = []
+# Test builds only (the desktop `e2e` feature and the parity test CLI): private
+# scratch directories are named without the process id or clock, so a
+# synthetic session shows the same paths on every run. Never in a signed build.
+test-fixed-scratch-names = []
 
 [dependencies]
 blake3.workspace = true

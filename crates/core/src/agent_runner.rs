@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -611,6 +612,30 @@ fn classification_prompt(
         }
     };
     Ok(render_prompt(raw, &data, schema, &delimiter, guide))
+}
+
+// Only the delimiter varies between identical requests. Use a fixed nonce for
+// local estimates and consent; classification_prompt still generates a fresh one.
+const ESTIMATE_DELIMITER: &str = "skill-00000000000000000000000000000000";
+
+pub(crate) fn direct_pi_prompt_digests(
+    skills: &[(&str, &str, &[String])],
+    allowed: &AllowedValues<'_>,
+    existing: &[SkillRecord],
+    guide: Option<&str>,
+) -> BTreeMap<String, String> {
+    let schema = proposal_schema(allowed).to_string();
+    skills
+        .iter()
+        .map(|&(id, raw, files)| {
+            let data = classification_data(id, files, allowed, existing);
+            let prompt = render_prompt(raw, &data, &schema, ESTIMATE_DELIMITER, guide);
+            (
+                id.to_owned(),
+                blake3::hash(prompt.as_bytes()).to_hex().to_string(),
+            )
+        })
+        .collect()
 }
 
 fn classification_data(

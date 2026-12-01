@@ -1,3 +1,4 @@
+import { UiMark, MarkedLabel } from "./UiMark";
 import {useState} from "react";
 import {FolderSearch,Plus} from "lucide-react";
 import {settingsApi,asError,type AgentSkillLocations,type CoreError} from "../bridge";
@@ -10,9 +11,9 @@ import {Textarea} from "./ui/textarea";
 import {ErrorNotice} from "./common";
 import {PathView} from "./PathView";
 
-export function AgentScanSources({t,disabled,roots,onRootsChange,onAddRoot,onScan}:{
+export function AgentScanSources({t,disabled,roots,onRootsChange,onSelectionChange,onAddRoot,onScan}:{
  t:Text;disabled:boolean;roots:string;onRootsChange:(value:string)=>void;
- onAddRoot:()=>void;onScan:(roots:string[])=>void;
+ onSelectionChange:()=>void;onAddRoot:()=>void;onScan:(roots:string[])=>void;
 }) {
  const p=settingsMessages[t.locale as "ar"|"en"];
  const [selected,setSelected]=useState(["claude","codex","cursor"]);
@@ -29,13 +30,13 @@ export function AgentScanSources({t,disabled,roots,onRootsChange,onAddRoot,onSca
   <p className="settings-help">{p.autoScanHint}</p>
   <fieldset disabled={disabled||finding} className="scan-agent-choices">
    <legend>{p.chooseScanAgents}</legend>
-   {["claude","codex","cursor"].map(agent=><label key={agent} className="checkbox-label"><Checkbox data-testid={`scan-agent-${agent}`} checked={selected.includes(agent)} onCheckedChange={checked=>{setSelected(old=>checked?[...old,agent]:old.filter(a=>a!==agent));setLocations(undefined);setError(undefined);}}/>{name(agent)}</label>)}
+   {["claude","codex","cursor"].map(agent=><label key={agent} className="checkbox-label"><Checkbox data-testid={`scan-agent-${agent}`} checked={selected.includes(agent)} onCheckedChange={checked=>{onSelectionChange();setSelected(old=>checked?[...old,agent]:old.filter(a=>a!==agent));setLocations(undefined);setError(undefined);}}/>{name(agent)}</label>)}
   </fieldset>
   {error&&<ErrorNotice error={error} t={t}/>}
   <Button data-testid="scan-agent-skills" disabled={disabled||finding||!selected.length} onClick={()=>void find()}><FolderSearch/>{finding?p.discoveringAgents:p.scanMySkills}</Button>
   {locations&&<div className="scan-agent-locations" data-testid="scan-agent-locations" aria-live="polite">
    {!locations.roots.length&&<p role="status">{p.noAgentLocations}</p>}
-   {locations.locations.map(location=><div key={location.path}><PathView path={location.path}/><span className="settings-help">{location.agents.map(name).join(" / ")} · {location.status==="ready"?p.locationReady:location.status==="missing"?p.locationMissing:reasonText(location.reason_code,t.locale)}</span></div>)}
+   {locations.locations.map(location=><div key={location.path}><PathView path={location.path}/><span className="settings-help">{location.agents.map(name).join(" / ")}{" "}<UiMark/>{" "}{location.status==="ready"?<MarkedLabel text={p.locationReady}/>:location.status==="missing"?<MarkedLabel text={p.locationMissing}/>:reasonText(location.reason_code,t.locale)}</span></div>)}
   </div>}
   <details className="scan-manual-sources">
    <summary data-testid="manual-scan-toggle">{p.manualScan}</summary>

@@ -134,6 +134,7 @@ pub struct Snapshot {
     pub error: Option<Error>,
     pub agents: Vec<crate::AgentInfo>,
     pub remote: Option<String>,
+    pub remote_credentials_redacted: bool,
     pub backups: Vec<PathBuf>,
 }
 pub fn read(vault: &Vault, home: &Path) -> Result<Snapshot> {
@@ -151,10 +152,10 @@ pub fn read(vault: &Vault, home: &Path) -> Result<Snapshot> {
             "The selected location contains a non-vault tree; preserved",
         ));
     }
-    let remote = if config.is_some() {
-        gitlog::configured_remote(&vault.root)?
+    let (remote, remote_credentials_redacted) = if config.is_some() {
+        gitlog::remote_for_settings(&vault.root)?
     } else {
-        None
+        (None, false)
     };
     let mut backups = vec![];
     if let Some(parent) = vault.index_path.parent()
@@ -191,6 +192,7 @@ pub fn read(vault: &Vault, home: &Path) -> Result<Snapshot> {
         error,
         agents: agents::detect(home),
         remote,
+        remote_credentials_redacted,
         backups,
     })
 }
@@ -395,17 +397,8 @@ fn candidate(vault: &Vault, home: &Path, action: &Action) -> Result<BoxConfig> {
     }
     let scan_paths = scan_paths
         .iter()
-        .map(|p| resolve(home, p))
+        .map(|p| validated_scan_root(vault, home, p))
         .collect::<Result<Vec<_>>>()?;
-    if scan_paths
-        .iter()
-        .any(|p| p == home || p.starts_with(&vault.root) || !p.is_dir())
-    {
-        return Err(Error::new(
-            "INVALID_SCAN_ROOT",
-            "Choose existing explicit roots outside the vault, not the home directory itself",
-        ));
-    }
     let mut config = vault.config()?;
     config.classification_agent = classification_agent.clone();
     config.categories = categories.clone();
@@ -540,7 +533,45 @@ fn config_bytes(vault: &Vault, config: &BoxConfig) -> Result<Vec<u8>> {
     }
     Ok(toml::to_string_pretty(&document)?.into_bytes())
 }
+pub(crate) fn remote_contains_credentials(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.contains('?') {
+        return true;
+    }
+    if let Some((scheme, location)) = raw.split_once("://") {
+        let authority = location.split(['/', '?', '#']).next().unwrap_or("");
+        return authority.rsplit_once('@').is_some_and(|(userinfo, _)| {
+            userinfo.contains(':') || scheme.eq_ignore_ascii_case("https")
+        }) || url::Url::parse(raw).is_ok_and(|url| url.password().is_some())
+            || location
+                .split_once('@')
+                .is_some_and(|(before, _)| password_before_at(before));
+    }
+    // In scp syntax the path can contain '@' (host:path@x), so a password is
+    // a ':' before the first '@' followed by the host:path separator after it.
+    // The password itself may contain '/'.
+    !Path::new(raw).is_absolute()
+        && raw
+            .split_once('@')
+            .is_some_and(|(userinfo, host_path)| userinfo.contains(':') && host_path.contains(':'))
+}
+
+/// `user:secret` before the first '@' of a URL's location, where the secret
+/// may contain '/'. `host:port/path@x` is a port and an '@' in the path.
+fn password_before_at(before: &str) -> bool {
+    before.split_once(':').is_some_and(|(_, rest)| {
+        let port = rest.split('/').next().unwrap_or("");
+        !(rest.contains('/') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn validate_remote(url: &str) -> Result<()> {
+    if remote_contains_credentials(url) {
+        return Err(Error::new(
+            "REMOTE_CREDENTIALS_REJECTED",
+            "Do not store credentials in remote URLs",
+        ));
+    }
     if url.is_empty()
         || url.trim() != url
         || url.chars().any(char::is_control)
@@ -560,14 +591,6 @@ fn validate_remote(url: &str) -> Result<()> {
         || Path::new(url).is_absolute())
     {
         return Err(Error::new("INVALID_REMOTE", "Unsupported remote protocol"));
-    }
-    if (url.starts_with("https://") && url[8..].split('/').next().is_some_and(|s| s.contains('@')))
-        || url.contains('?')
-    {
-        return Err(Error::new(
-            "REMOTE_CREDENTIALS_REJECTED",
-            "Do not store credentials in remote URLs",
-        ));
     }
     Ok(())
 }
@@ -1026,17 +1049,22 @@ pub fn validate_scan_paths(vault: &Vault, home: &Path, paths: &[PathBuf]) -> Res
     }
     paths
         .iter()
-        .map(|p| {
-            let p = resolve(home, p)?;
-            if p == home || p.starts_with(&vault.root) || !p.is_dir() {
-                return Err(Error::new(
-                    "INVALID_SCAN_ROOT",
-                    "Choose existing roots outside the vault, not the whole home",
-                ));
-            }
-            Ok(p)
-        })
+        .map(|p| validated_scan_root(vault, home, p))
         .collect()
+}
+
+fn validated_scan_root(vault: &Vault, home: &Path, path: &Path) -> Result<PathBuf> {
+    let path = resolve(home, path)?;
+    if path.is_dir() {
+        let directory = crate::directory_guard::Directory::open(&path)?;
+        if !directory.matches(home)? && !directory.within(&vault.root)? {
+            return Ok(path);
+        }
+    }
+    Err(Error::new(
+        "INVALID_SCAN_ROOT",
+        "Choose existing explicit roots outside the vault, not the home directory itself",
+    ))
 }
 #[derive(Default)]
 pub struct Control(std::sync::atomic::AtomicU8);

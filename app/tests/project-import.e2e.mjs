@@ -1,3 +1,4 @@
+import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -162,7 +163,7 @@ describe('Opt-in import of project skills', () => {
     await control('scan-primary-local-version-1').click();
     await control('scan-risky-hint').waitForDisplayed();
     assert.equal(await control('confirm-scan-import').isEnabled(), false);
-    await control('scan-allow-risky').click();
+    await checkpoint('06-risk-before');await control('scan-allow-risky').click();
     await control('confirm-scan-import').waitForEnabled();
     await control('confirm-scan-import').click();
     await $('.scan-dialog').waitForExist({reverse: true, timeout: 60000});
@@ -184,7 +185,7 @@ describe('Opt-in import of project skills', () => {
     await agent.click();
     await control("scan-classification-agent-keywords").waitForDisplayed();
     await control("scan-classification-agent-keywords").click();
-    await control('confirm-classify').waitForEnabled();
+    await checkpoint('07-imported-estimate');await control('confirm-classify').waitForEnabled();
     assert.match(await control('classify-count').getText(), /[2٢]/);
     await control('cancel-classify').click();
     await $('.classify-dialog').waitForExist({reverse: true});

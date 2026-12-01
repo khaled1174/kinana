@@ -70,6 +70,16 @@ pub fn classification(report: &crate::ClassifyReport) -> Result<Value> {
     }
     encoded(report, codes)
 }
+/// Desktop confirmations echo the displayed estimate, including direct Pi's
+/// destination. CLI classification JSON keeps its published schema.
+pub fn classification_preview(report: &crate::ClassifyReport, agent: &str) -> Result<Value> {
+    let mut value = classification(report)?;
+    value["agent"] = Value::String(agent.to_owned());
+    if let Some(destination) = &report.estimated_tokens.direct_pi {
+        value["estimated_tokens"]["direct_pi"] = serde_json::json!(destination);
+    }
+    Ok(value)
+}
 pub fn import(report: &crate::ImportReport) -> Result<Value> {
     let mut codes = vec![];
     if report.requires_preparation {

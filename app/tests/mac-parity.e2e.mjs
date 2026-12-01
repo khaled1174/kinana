@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {capture, entries} from './support/parity-capture.mjs';
+const byId = id => $(`[data-testid="${id}"]`);
+const click = async id => {const el=await byId(id);await el.waitForClickable();await el.click();};
+describe('Frozen macOS UI parity evidence',function () {
+  this.timeout(900000);
+  it('records the vault, detail tabs, import, bundles, projects and settings',async()=>{
+    await (await byId('search')).waitForDisplayed();
+    await capture('03-vault-list');
+    await click('toggle-filters');await capture('03-filter-open');await click('toggle-filters');
+    const row=await $('[data-testid="skill-emil-design-foundations"] .skill-select');
+    await row.click();await (await byId('skill-details')).waitForDisplayed();
+    await capture('04-preview');await $('.frontmatter summary').click();await capture('04-frontmatter-open');await click('tab-raw');await capture('04-raw');
+    await click('tab-info');await capture('04-info');
+    await click('add-skill');await (await byId('import-source')).waitForDisplayed();await capture('06-import-input');
+    await browser.keys('Escape');await browser.waitUntil(async()=>!await (await byId('import-source')).isExisting());
+    await click('vault-tab-bundles');await capture('09-bundle-list');
+    await click('new-bundle');await (await byId('bundle-id')).waitForDisplayed();await capture('09-bundle-editor');
+    await browser.keys('Escape');await browser.waitUntil(async()=>!await (await byId('bundle-id')).isExisting());
+    await click('vault-tab-groups');await capture('09-groups');
+    await click('nav-projects');await (await byId('refresh-projects')).waitForDisplayed();await capture('10-projects');
+    await click('nav-settings');await (await byId('settings-tab-general')).waitForDisplayed();await capture('13-general');
+    await click('settings-tab-sources');await capture('13-sources');
+    const prompt=await byId('taxonomy-settings');
+    await prompt.scrollIntoView({block:'start'});await capture('13-taxonomy');
+    const rules=await byId('definition-rules');await rules.scrollIntoView({block:'center'});
+    const original=await rules.getValue();await rules.setValue('Synthetic review rule.');await capture('13-taxonomy-edited');
+    await rules.setValue(original);
+    await click('settings-tab-maintenance');await capture('13-maintenance');
+    assert.ok(entries.length>=48);
+  });
+});

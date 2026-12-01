@@ -1,3 +1,4 @@
+import {checkpoint} from './support/parity-capture.mjs';
 import {syntheticSkill} from './support/synthetic-skill.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs';
@@ -15,9 +16,9 @@ describe('First launch on an empty HOME — 6.4',()=>{
   await $('[data-testid="settings-preview"]').waitForDisplayed();
   const next = await $('[data-testid="confirm-settings"]');
   assert.equal(await next.getText(),'التالي');
-  await next.click();
+  await checkpoint('14-select-vault-confirm');await next.click();
   await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting());
-  await browser.saveScreenshot(path.join(evidence,'onboarding-agents-ar.png'));await $('[data-testid="onboarding-next"]').click();await $('[data-testid="manual-scan-toggle"]').click();await $('[data-testid="settings-scan-paths"]').setValue(sourceProject);await $('[data-testid="settings-scan"]').click();await $('[data-testid="scan-results"]').waitForDisplayed();if(await $('[data-testid="scan-allow-risky"]').isExisting())await $('[data-testid="scan-allow-risky"]').click();await $('[data-testid="confirm-scan-import"]').waitForEnabled();await $('[data-testid="confirm-scan-import"]').click();await browser.waitUntil(async()=>!await $('.scan-dialog').isExisting());await $('[data-testid="onboarding-classify-skill"]').click();await $('[role="option"]').click();await $('[data-testid="onboarding-classify"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();const before=await invoke('skill_detail',{id:'emil-performance'});assert.equal(before.detail.metadata.description.active,'original');await browser.saveScreenshot(path.join(evidence,'onboarding-classify-estimate.png'));
+  await browser.saveScreenshot(path.join(evidence,'onboarding-agents-ar.png'));await $('[data-testid="onboarding-next"]').click();await checkpoint('02-choose-sources');await $('[data-testid="manual-scan-toggle"]').click();await $('[data-testid="settings-scan-paths"]').setValue(sourceProject);await $('[data-testid="settings-scan"]').click();await $('[data-testid="scan-results"]').waitForDisplayed();await checkpoint('02-review-scan');if(await $('[data-testid="scan-allow-risky"]').isExisting())await $('[data-testid="scan-allow-risky"]').click();await $('[data-testid="confirm-scan-import"]').waitForEnabled();await $('[data-testid="confirm-scan-import"]').click();await browser.waitUntil(async()=>!await $('.scan-dialog').isExisting());await $('[data-testid="onboarding-classify-skill"]').click();await $('[role="option"]').click();await $('[data-testid="onboarding-classify"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();const before=await invoke('skill_detail',{id:'emil-performance'});assert.equal(before.detail.metadata.description.active,'original');await browser.saveScreenshot(path.join(evidence,'onboarding-classify-estimate.png'));
  });
  it('classifies through the UI with the isolated provider fixture',async function(){
   this.timeout(180000);
@@ -31,7 +32,7 @@ describe('First launch on an empty HOME — 6.4',()=>{
   agentCalls=trace.length;
  });
  it('finishes onboarding',async()=>{
-  await $('[data-testid="cancel-classify"]').click();await $('[data-testid="onboarding-next"]').click();await $('[data-testid="onboarding-router"]').click();
+  await $('[data-testid="cancel-classify"]').click();await $('[data-testid="onboarding-next"]').click();await checkpoint('02-router');await $('[data-testid="onboarding-router"]').click();
   await $('[data-testid="settings-preview"]').waitForDisplayed();
   await $('[data-testid="confirm-settings"]').click();
   await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting());

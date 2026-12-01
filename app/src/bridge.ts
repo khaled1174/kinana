@@ -16,7 +16,7 @@ export type Groups = {candidates:{skill_ids:string[];category:string|null;reason
 export type ImportReport = {source:string;dry_run:boolean;requires_preparation:boolean;items:{id:string|null;name:string|null;path:string;status:string;content_hash:string|null;review_token:string|null;description?:string|null;audit:Audit;selected:boolean;error:string|null;reason_code?:string|null}[];imported:string[];duplicates:string[];variants:string[];committed:boolean;warnings:string[];diagnostic_codes?:string[]};
 export type ImportStatus = {prepared:boolean;stage:string;done:boolean;report:ImportReport|null;error:CoreError|null};
 export type ClaudeSettings = {model:string;effort:string};
-export type TokenEstimate = {claude?:ClaudeSettings;fixed_tokens_per_call:number;fixed_tokens_total:number;skill_tokens_total:number;total_input_tokens:number;retry_limit_input_tokens:number;calibration:{source_log:string;claude_version:string}|null};
+export type TokenEstimate = {direct_pi?:PiConfirmation;claude?:ClaudeSettings;fixed_tokens_per_call:number;fixed_tokens_total:number;skill_tokens_total:number;total_input_tokens:number;retry_limit_input_tokens:number;calibration:{source_log:string;claude_version:string}|null};
 export type ProviderStatus = {agent:string;status:string;reason_code?:string;planned_calls:number};
 export type ClassificationStop = {reason_code:string;message:string;classified:number;remaining:string[];providers?:ProviderStatus[]};
 export type PiConfirmation = {provider:string;model:string;model_default:boolean;skills:number;max_calls:number;token:string};
@@ -29,6 +29,17 @@ export type ClassificationReport = {agent?:string;providers?:ProviderStatus[];st
 export type PendingDescription = {id:string;name:string;current:string;proposed:string;source_changed:boolean};
 export type BatchReview = {decision:string;items:{id:string;original:string;current:string;proposed:string;active:string}[];preview_token:string;requires_confirmation:boolean;dry_run:boolean;committed:boolean};
 export type ClassificationProgress = {total:number;completed:number;skipped:number;current_id:string|null};
+// 0.6 skill health (SPEC §1.1–§1.6; JSON proposal §2 and §4).
+export type HealthAgent = "claude"|"codex"|"cursor";
+export type LoadEffect = "loads"|"loads_with_caveat"|"contradicts_docs"|"does_not_load"|"hint";
+export type AgentLoadFinding = {rule:string;category:"docs"|"spec"|"style";effect:LoadEffect;source?:string;read_on?:string};
+export type AgentLoad = {agent:HealthAgent|"any";status:LoadEffect;findings:AgentLoadFinding[]};
+export type EvalsState = {status:"absent"}|{status:"valid";count:number;items:{id:string;prompt_chars:number;has_expected_output:boolean;files:number;expectations:number}[]}|{status:"invalid";reason_code:string};
+export type HealthLevel = {project:string;agent:HealthAgent;level:number};
+export type HealthItem = {id:string;agent:HealthAgent;project:string;received_at:string;outcome:"failed"|"partial"|"worked";same_skill_version:boolean;withheld:string[];tried?:string|null;expected?:string|null;happened?:string|null;fix?:string|null};
+export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState};
+export type HealthLevelReport = {project:string;agent:HealthAgent;level:number;changed:boolean;removed_reports:number};
+export type HealthOffPreview = {project:string;agent:HealthAgent;level:number;reports:number;confirmation:string};
 function reviewedItems(report:ImportReport, select:string[]) {
   const paths=new Set(select);
   return Object.fromEntries(report.items.filter(item=>paths.has(item.path)).map(item=>[item.path,[item.content_hash,item.review_token]]));
@@ -39,6 +50,12 @@ export const api = {
   connect:(path:string)=>invoke<Catalog>("connect_vault",{path}),
   detail:(id:string)=>invoke<Detail>("skill_detail",{id}),
   pin:(id:string,pinned:boolean)=>invoke<{changed:boolean;committed:boolean}>("pin_skill",{id,pinned}),
+  skillHealth:(id:string)=>invoke<SkillHealth>("skill_health",{id}),
+  healthLevels:()=>invoke<HealthLevel[]>("health_levels"),
+  skillLoad:(id:string,agent:string)=>invoke<AgentLoad[]>("skill_load",{id,agent}),
+  raiseHealthLevel:(project:string,agent:HealthAgent,acknowledged:boolean)=>invoke<HealthLevelReport>("set_health_level",{project,agent,level:1,acknowledged}),
+  previewHealthOff:(project:string,agent:HealthAgent)=>invoke<HealthOffPreview>("preview_health_off",{project,agent}),
+  confirmHealthOff:(project:string,agent:HealthAgent,confirmation:string)=>invoke<HealthLevelReport>("confirm_health_off",{project,agent,confirmation}),
   category:(id:string,category:string)=>invoke<{committed:boolean}>("category_skill",{id,category}),
   review:(id:string,decision:string)=>invoke<{committed:boolean}>("review_skill",{id,decision}),
   pendingDescriptions:()=>invoke<PendingDescription[]>("pending_descriptions"),
@@ -55,6 +72,9 @@ export const api = {
   reveal:(id:string)=>invoke<void>("reveal_skill_folder",{id}),
   bundles:()=>invoke<Bundle[]>("vault_bundles"),
   groups:()=>invoke<Groups>("vault_groups"),
+  pairSkips:()=>invoke<{skill_ids:[string,string]}[]>("vault_pair_skips"),
+  skipPair:(ids:[string,string])=>invoke<void>("skip_pair",{ids}),
+  restorePair:(ids:[string,string])=>invoke<void>("restore_pair",{ids}),
   saveBundle:(bundle:Bundle,editing:boolean,dryRun:boolean)=>invoke<{committed:boolean;warnings:string[];diagnostic_codes?:string[]}>("save_bundle",{bundle:{name:bundle.name,title:bundle.title,agents:bundle.agents,skills:bundle.skills.map(({id,role,group})=>({id,role,group}))},editing,dryRun}),
   previewImport:(input:string)=>invoke<ImportReport>("preview_import",{input}),
   prepareImport:(input:string)=>invoke<void>("prepare_import",{input}),
@@ -64,12 +84,15 @@ export const api = {
 };
 export const bootstrap=api.bootstrap;
 export function asError(value:unknown):CoreError {return typeof value==="object" && value!==null && "code" in value && "message" in value ? value as CoreError : {code:"DESKTOP_ERROR",message:String(value)};}
+export type SpreadProject={path:string;name:string;agents:string[]};
+export type Spread={scanned:number;unscanned:{path:string;name:string;state:string}[];skills:{id:string;name:string;projects:SpreadProject[]}[];local:{name:string;projects:SpreadProject[]}[]};
 export type Project = {path:string;name:string;state:string;bundle:string|null;activations:{id:string;name:string;agent:string;mode:string;invocation:string;target:string;state:string;message:string;reason_code:string}[];local:{agent:string;entry:{path:string;name:string|null;status:string;skill_id:string|null;content_hash:string|null;error:string|null}}[];warnings:string[];diagnostic_codes?:string[]};
 export type ProjectRequest = {action:"use";project:string;selections:string[];agent:string;mode:string;include_secondary:string[]}|{action:"unuse";project:string;ids:string[];agent:string}|{action:"adopt";project:string;agent:string};
 export type ActivationRisk={id:string;role:string;audit_level:"risky";rules_version:number|null;details:Audit["details"]};
 export type ProjectPreview = {risky:ActivationRisk[];request:ProjectRequest;token:string;changed:boolean;changes:{target:string;source:string|null;id:string|null;agent:string|null;mode:string|null;invocation:string|null;changed:boolean}[];candidates:{target:string;agent:string;id:string|null;eligible:boolean;reason:string;reason_code:string;content_hash:string|null;link_to:string|null}[];warnings:string[];diagnostic_codes?:string[];gitignore_suggestions:string[]};
 export const projectApi = {
  list:(selected:string[])=>invoke<Project[]>("projects",{selected}),
+ spread:(selected:string[])=>invoke<Spread>("project_spread",{selected}),
  preview:(request:ProjectRequest)=>invoke<ProjectPreview>("preview_project",{request}),
  start:(request:ProjectRequest,token:string,acknowledgeRisk=false)=>invoke<void>("start_project",{request,token,confirmed:true,acknowledgeRisk}),
  status:()=>invoke<{done:boolean;committing:boolean;report:ProjectPreview|null;error:CoreError|null}>("project_status"),
@@ -83,7 +106,7 @@ export type Config={classification_claude?:ClaudeSettings;classification_pi?:PiS
 export type TaxonomyEntry={value:string;definition:string;default:string|null;customized:boolean};
 export type PromptPreview={prompt_version:number;definitions_sent:boolean;text:string;arguments:string[];template_hash:string;skill_text_placeholder:string;skill_data_placeholder:string;delimiter_placeholder:string};
 export type TaxonomyView={effective:{categories:TaxonomyEntry[];stack_rule:string;stacks:TaxonomyEntry[];stages:TaxonomyEntry[];rules:string[];default_rules:string[];rules_customized:boolean};preview:PromptPreview|null;error:CoreError|null};
-export type Settings={migration_required:boolean;vault_location_codes:string[];vault:string;index:string;home:string;preferences:string;first_run:boolean;path_conflict:boolean;config:Config|null;error:CoreError|null;agents:Agent[];remote:string|null;backups:string[]};
+export type Settings={migration_required:boolean;vault_location_codes:string[];vault:string;index:string;home:string;preferences:string;first_run:boolean;path_conflict:boolean;config:Config|null;error:CoreError|null;agents:Agent[];remote:string|null;remote_credentials_redacted:boolean;backups:string[]};
 export type SettingsAction={kind:"initialize"|"select_vault";path:string}|{kind:"save";classification_agent:string;categories:string[];stacks?:string[];stages?:string[];scan_paths:string[];record_found_in:boolean;definitions?:Definitions;pi?:PiSettings;claude?:ClaudeSettings;auto_approve_descriptions?:boolean}|{kind:"rebuild_index"|"install_router"|"refresh_audit"}|{kind:"remote";url:string};
 // Reasons core gives for each planned settings change. UPGRADE_ROUTER (8.4): an owned, unmodified earlier router text is replaced by the current one.
 // RELOCATE_ROUTER: the app moved and the router's CLI path is rewritten; ROUTER_PREVIOUS_CLI_PATH and ROUTER_CLI_PATH name both ends.

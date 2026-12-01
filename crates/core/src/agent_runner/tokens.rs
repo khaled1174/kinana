@@ -44,7 +44,7 @@ pub(crate) fn estimate(
         "",
         &data,
         &proposal_schema(allowed).to_string(),
-        "skill-00000000000000000000000000000000",
+        super::ESTIMATE_DELIMITER,
         guide,
     );
     // The rendered prompt already contains the dimension guidance, both lists,
@@ -89,5 +89,6 @@ pub(crate) fn estimate(
         retry_limit_input_tokens: total_input_tokens.saturating_mul(2),
         calibration: (!uncalibrated).then_some(calibration),
         claude: Default::default(),
+        direct_pi: None,
     })
 }

@@ -727,3 +727,69 @@ fn legacy_state_is_not_prompted_and_the_answer_never_creates_new_state() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn remote_password_is_refused_for_every_transport_before_configuration() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    for url in [
+        "ssh://git:fixture@example.invalid/repo",
+        "HTTPS://name:fixture@example.invalid/repo",
+        "http://name:fixture@example.invalid/repo",
+        "git+ssh://name:fixture@example.invalid/repo",
+        "git:fixture@example.invalid:repo",
+        // A password or token may itself contain '/'.
+        "ssh://git:fix/ture@example.invalid/repo",
+        "HTTPS://name:fix/ture@example.invalid/repo",
+        "git:fix/ture@example.invalid:repo",
+    ] {
+        let action = Action::Remote { url: url.into() };
+        let error = settings::preview(&f.vault, &f.home, &action).expect_err("credential rejected");
+        assert_eq!(error.code, "REMOTE_CREDENTIALS_REJECTED");
+        assert!(!error.message.contains("fixture"));
+    }
+    assert_eq!(kinana_core::gitlog::configured_remote(&f.vault.root)?, None);
+    for url in [
+        "ssh://git@example.invalid:22/repo",
+        "git@example.invalid:repo",
+        // '@' in the path after a port or an scp host is not a credential.
+        "ssh://example.invalid:22/team/repo@v1",
+        "git@example.invalid:team/repo@v1",
+    ] {
+        settings::preview(&f.vault, &f.home, &Action::Remote { url: url.into() })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_remote_password_is_hidden_and_settings_warn_without_changing_git() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let url = "ssh://git:fixture@example.invalid/repo";
+    let status = std::process::Command::new("git")
+        .current_dir(&f.vault.root)
+        .args(["config", "--local", "remote.origin.url", url])
+        .status()?;
+    assert!(status.success());
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&f.vault.root)
+            .args([
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.url",
+                "ssh://git@example.invalid/second"
+            ])
+            .status()?
+            .success()
+    );
+    let config = f.vault.root.join(".git/config");
+    let before = fs::read(&config)?;
+    let snapshot = serde_json::to_value(settings::read(&f.vault, &f.home)?).unwrap();
+    assert!(!snapshot.to_string().contains("fixture"));
+    assert_eq!(snapshot["remote_credentials_redacted"], true);
+    assert_eq!(snapshot["remote"], serde_json::Value::Null);
+    assert_eq!(fs::read(config)?, before);
+    Ok(())
+}

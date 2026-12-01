@@ -410,14 +410,30 @@ fn display_evidence(
     )
 }
 
-fn excerpt(text: &str, rule: &str) -> Option<String> {
-    // Do not log secret-bearing source lines, URL credentials, or query values.
-    if (may_hold_secret(text) && !(rule == "destructive" && simple_safe_delete(text)))
+/// A1's test for one excerpt: the text may hold a secret-bearing source
+/// line, URL credentials or a query value. A simple `rm -rf "$NAME"` is
+/// shown for the destructive rule.
+fn withholds_excerpt(text: &str, rule: &str) -> bool {
+    (may_hold_secret(text) && !(rule == "destructive" && simple_safe_delete(text)))
         || strong_secrets(text)
         || text.contains('@')
         || text.contains('?')
         || (weak_secrets(text) && (text.contains('=') || text.contains(':')))
-    {
+}
+
+/// The same detector for agent-written text (0.6 skill health reports): true
+/// when A1 would withhold any line of it, or all of it, from an excerpt,
+/// including the lines it withholds for a private key or credential option.
+pub(crate) fn may_reveal_secret(text: &str) -> bool {
+    let lines = text.lines().collect::<Vec<_>>();
+    withheld_lines(&lines).iter().any(Option::is_some)
+        || lines.iter().any(|line| withholds_excerpt(line, "report"))
+        || withholds_excerpt(text, "report")
+}
+
+fn excerpt(text: &str, rule: &str) -> Option<String> {
+    // Do not log secret-bearing source lines, URL credentials, or query values.
+    if withholds_excerpt(text, rule) {
         return None;
     }
     let mut chars =

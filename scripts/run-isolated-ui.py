@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 
 BUNDLE = "io.github.khaled1174.kinana"
 TEST_ID = BUNDLE + ".e2e"
@@ -29,6 +30,21 @@ ACCOUNT_PATHS = (
     ".kinana-write.lock", ".kinana-preview-write.lock",
     ".claude/skills", ".agents/skills", ".codex/skills", ".cursor/skills", ".pi/skills",
 )
+# Owner decision 2026-11-27: Codex owns ~/.codex/skills/.system and rewrites it
+# each time it starts. That subtree alone is left out of the hashed fingerprint;
+# its metadata (time, entry count, sizes, no content) is recorded around every
+# session. Any other change under ~/.codex/skills, and in every other protected
+# root, still stops the run.
+CODEX_SYSTEM = ".codex/skills/.system"
+# Owner decisions 2026-11-27 (evening): the regular app's caches are cleared by
+# macOS and by the app itself, so ~/Library/Caches/<bundle>,
+# ~/Library/Caches/com.apple.WebKit.*/<bundle> and their counterparts in the
+# per-user cache folder under /var/folders (C/<bundle> and
+# C/com.apple.WebKit.*+<bundle>) get the same treatment as .system: metadata
+# around every session, «تغيّر» with its time, no stop. The regular app's data
+# and settings (Application Support, Preferences, WebKit data), its temporary
+# folder (T/), the preview build and every other location stay strict. The
+# sandbox still denies the test any access to these caches.
 CONFIGS = {
     "isolation": "wdio.isolated.conf.mjs", "projects": "wdio.isolated.conf.mjs",
     "ui": "wdio.conf.mjs", "classification": "wdio.classification.conf.mjs",
@@ -71,11 +87,14 @@ def darwin_paths(roots, bundle):
             if path.name == bundle or helper.fullmatch(path.name)}
 
 
-def snapshot(path):
+def snapshot(path, skip=frozenset()):
     digest = hashlib.sha256()
     counts = {"files": 0, "directories": 0, "links": 0, "bytes": 0, "credential_exclusions": 0}
+    excluded = sorted(os.fspath(item.relative_to(path)) for item in skip)
 
     def visit(entry):
+        if entry in skip:
+            return
         name = entry.name.casefold()
         if (name in {"auth.json", "auth.toml", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", ".netrc", ".npmrc"}
                 or name.startswith(".env") or re.search(r"(^|[._-])(auth|tokens?|credentials?|private[._-]?key|api[._-]?key|secrets?|keychain)([._-]|$)", name)
@@ -113,7 +132,10 @@ def snapshot(path):
     if not exists(path):
         return {"status": "absent"}
     visit(path)
-    return {"status": "present", "sha256": digest.hexdigest(), **counts}
+    result = {"status": "present", "sha256": digest.hexdigest(), **counts}
+    if excluded:
+        result["excluded"] = excluded
+    return result
 
 
 def protected_roots(account, system_roots):
@@ -126,8 +148,26 @@ def protected_roots(account, system_roots):
     return roots
 
 
-def fingerprints(roots):
-    return {str(path): snapshot(path) for path in sorted(roots)}
+def app_cache_roots(account, cache_dir):
+    """The regular app's cache folders that a change does not stop the run for."""
+    caches = account / "Library/Caches"
+    roots = {caches / BUNDLE, cache_dir / BUNDLE,
+             caches / "com.apple.WebKit.Networking" / BUNDLE, caches / "com.apple.WebKit.WebContent" / BUNDLE}
+    if exists(caches):
+        roots.update(folder / BUNDLE for folder in caches.glob("com.apple.WebKit.*") if exists(folder / BUNDLE))
+    if exists(cache_dir):
+        roots.update(darwin_paths((cache_dir,), BUNDLE))
+    return roots
+
+
+def fingerprints(roots, skip=frozenset()):
+    return {str(path): snapshot(path, frozenset(item for item in skip if item.parent == path))
+            for path in sorted(roots)}
+
+
+def protected_changes(before, after):
+    """Roots whose fingerprint differs; any entry here stops the run."""
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
 def process_table():
@@ -141,18 +181,67 @@ def system_metadata(root):
     entries = {}
 
     def visit(entry):
-        info = entry.lstat()
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:   # Codex may be rewriting the folder right now
+            return
         entries[str(entry)] = {
+            "kind": "directory" if stat.S_ISDIR(info.st_mode) else "link" if stat.S_ISLNK(info.st_mode) else "file",
             "inode": info.st_ino, "uid": info.st_uid, "size": info.st_size,
             "created": info.st_birthtime, "modified_ns": info.st_mtime_ns,
         }
         if stat.S_ISDIR(info.st_mode):
-            for child in sorted(entry.iterdir()):
+            try:
+                children = sorted(entry.iterdir())
+            except FileNotFoundError:
+                return
+            for child in children:
                 visit(child)
 
     if exists(root):
         visit(root)
     return entries
+
+
+def iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="seconds")
+
+
+def system_summary(entries):
+    """Metadata only: when it was read, how many entries, their sizes, last change."""
+    files = [item for item in entries.values() if item["kind"] == "file"]
+    latest = max((max(item["created"], item["modified_ns"] / 1e9) for item in entries.values()), default=None)
+    return {"recorded_at": iso(time.time()), "status": "present" if entries else "absent",
+            "entries": len(entries), "files": len(files), "bytes": sum(item["size"] for item in files),
+            "latest_change": iso(latest) if latest else None}
+
+
+def metadata_record(path, before, after, before_summary, after_summary):
+    """A location compared by metadata only. When it was removed the time of the
+    change is unknown; the window between the two readings is recorded."""
+    changed = before != after
+    record = {"path": path, "excluded_from_fingerprint": True,
+              "before": before_summary, "after": after_summary, "changed": changed,
+              "label": "تغيّر" if changed else "لم يتغيّر",
+              "changed_at": after_summary["latest_change"] if changed else None}
+    if changed:
+        record["change_window"] = [before_summary["recorded_at"], after_summary["recorded_at"]]
+    return record
+
+
+def codex_system_record(before, after, before_summary, after_summary):
+    return metadata_record("~/" + CODEX_SYSTEM, before, after, before_summary, after_summary)
+
+
+def app_cache_records(before, roots):
+    """before maps each cache root to (metadata, summary) read before the session."""
+    records = []
+    for root in sorted(set(before) | set(roots), key=str):
+        meta_before, summary_before = before.get(root) or ({}, system_summary({}))
+        meta_after = system_metadata(root)
+        records.append(metadata_record(str(root), meta_before, meta_after, summary_before,
+                                       system_summary(meta_after)))
+    return records
 
 
 def observe_system_writers(root, driver_pid):
@@ -287,16 +376,32 @@ def run(args):
 
     name, signature = verify_app(args.app)
     protected = protected_roots(account, system_roots)
-    before = fingerprints(protected)
-    process_baseline = process_table()
     codex_skills = account / ".codex/skills"
-    codex_system = codex_skills / ".system"
+    codex_system = account / CODEX_SYSTEM
+    skip = frozenset({codex_system})
     system_before = system_metadata(codex_system)
+    system_before_summary = system_summary(system_before)
+    caches = app_cache_roots(account, system_roots[0])
+    caches_before = {root: (meta, system_summary(meta)) for root in caches
+                     for meta in [system_metadata(root)]}
+    before = fingerprints(protected - caches, skip)
+    process_baseline = process_table()
     system_writers = {}
     # Fixed-location lookup intentionally rejects anything under world-writable
     # /private/tmp. The Finder-path fixture needs the user's private temp root.
     session_parent = system_roots[1] if args.spec == "agents-outside-path" else Path("/private/tmp")
-    run_root = Path(tempfile.mkdtemp(prefix="kinana-ui-", dir=session_parent))
+    if args.parity_reference:
+        prior = json.loads(args.parity_reference.read_text())
+        run_root = Path(prior["session"])
+        if (not args.parity or not prior["accepted"] or prior["spec"] != args.spec
+                or prior["uid"] != os.getuid() or run_root.parent != session_parent
+                or not re.fullmatch(r"kinana-ui-[a-zA-Z0-9_]+", run_root.name)):
+            raise ValueError("Expected a matching isolated reference session")
+        # The comparison coordinator archives its own completed fixture first.
+        # A fresh private directory at the same path keeps UI path text stable.
+        run_root.mkdir(mode=0o700, exist_ok=False)
+    else:
+        run_root = Path(tempfile.mkdtemp(prefix="kinana-ui-", dir=session_parent))
     report = {"suite": args.suite, "uid": os.getuid(), "session": str(run_root),
               "signature": signature, "before": before, "after": None,
               "application_paths": [], "processes": {}, "archived": [], "accepted": False,
@@ -338,7 +443,7 @@ def run(args):
         repo_app = Path(__file__).resolve().parents[1] / "app"
         if args.spec:
             env["KINANA_ISOLATED_SPEC"] = args.spec
-        if args.spec in {"onboarding", "fresh-default"}:
+        if args.spec in {"onboarding", "fresh-default", "picker-onboarding-parity", "picker-empty-parity"}:
             env["KINANA_UI_EMPTY"] = "1"
         if args.spec == "migration":
             env["KINANA_UI_LEGACY"] = "1"
@@ -346,6 +451,10 @@ def run(args):
             env["KINANA_UI_AGENT_HOME_CASE"] = (
                 "missing" if args.spec == "agents-unavailable" else "outside-path"
             )
+        if args.parity:
+            env["KINANA_PARITY_CAPTURE"] = "1"
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "2001-01-01T12:00:00Z"
+            env["TZ"] = "UTC"
         config = CONFIGS[args.suite]
         command = ["/usr/bin/sandbox-exec", "-f", str(profile), str(args.node),
                    "node_modules/@wdio/cli/bin/wdio.js", "run", config]
@@ -380,12 +489,15 @@ def run(args):
         while time.monotonic() < settle_until:
             sample_system_writers()
             time.sleep(0.25)
-        report["after"] = fingerprints(protected | protected_roots(account, system_roots))
-        report["changed"] = sorted(path for path in report["before"].keys() | report["after"].keys()
-                                   if report["before"].get(path) != report["after"].get(path))
+        caches |= app_cache_roots(account, system_roots[0])
+        report["after"] = fingerprints((protected | protected_roots(account, system_roots)) - caches, skip)
+        report["changed"] = protected_changes(report["before"], report["after"])
+        report["app_caches"] = app_cache_records(caches_before, caches)
+        system_after = system_metadata(codex_system)
+        report["codex_system"] = codex_system_record(system_before, system_after, system_before_summary,
+                                                     system_summary(system_after))
         report["codex_system_changes"] = []
-        if str(codex_skills) in report["changed"]:
-            system_after = system_metadata(codex_system)
+        if report["codex_system"]["changed"]:
             report["codex_system_changes"] = [
                 {"path": path, "before": system_before.get(path), "after": system_after.get(path),
                  "observed_writers": list(system_writers.get(path, {}).values()),
@@ -442,6 +554,8 @@ def main():
     app_tests = Path(__file__).resolve().parents[1] / "app" / "tests"
     specs = sorted(p.name.removesuffix(".e2e.mjs") for p in app_tests.glob("*.e2e.mjs")
                    if p.name != "classification-live.e2e.mjs")
+    parser.add_argument("--parity-reference", type=Path, help="Replay an archived synthetic session at its original, now vacant path.")
+    parser.add_argument("--parity", action="store_true", help="Record both locales and viewport sizes at visual checkpoints.")
     parser.add_argument("--spec", choices=specs)
     args = parser.parse_args()
     if args.spec:

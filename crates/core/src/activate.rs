@@ -213,12 +213,8 @@ fn plan(
             "Project must be an existing real directory",
         ));
     }
-    if project.starts_with(&root)
-        || project == home
-        || project.starts_with(home.join(".claude/skills"))
-        || project.starts_with(home.join(".agents/skills"))
-        || project.starts_with(home.join(".cursor/skills"))
-    {
+    let directory = crate::directory_guard::Directory::open(&project)?;
+    if directory.protected_project(&root, &home)? {
         return Err(conflict(
             "Choose a project outside the vault and global skill directories",
         ));
@@ -226,7 +222,7 @@ fn plan(
     vault.config()?;
     let records = vault.records()?;
     for source in records.iter().flat_map(|record| &record.source.found_in) {
-        if project.starts_with(source) {
+        if directory.within(source)? {
             return Err(conflict(
                 "Activation must not modify an imported source tree",
             ));

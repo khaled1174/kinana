@@ -8,7 +8,9 @@ license.workspace = true
 [features]
 default = []
 custom-protocol = ["tauri/custom-protocol"]
-e2e = ["dep:tauri-plugin-wdio-webdriver", "dep:tauri-plugin-wdio", "kinana-core/test-pi-manifest"]
+e2e = ["dep:tauri-plugin-wdio-webdriver", "dep:tauri-plugin-wdio", "kinana-core/test-pi-manifest", "kinana-core/test-fixed-scratch-names"]
+
+parity-picker = ["e2e"]
 
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = [] }

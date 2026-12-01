@@ -1,3 +1,4 @@
+import { UiMark } from "./UiMark";
 import { useEffect, useState } from "react";
 import { api, asError, type ClassificationProgress, type ClassificationReport, type CoreError, type SkippedClassification } from "../bridge";
 import type { Text } from "../i18n";
@@ -11,6 +12,7 @@ import { classificationOutcome, itemReason, showProviderDetails, STOPS_THAT_ASK,
 import { settingsApi } from "../bridge";
 import { settingsMessages } from "../settings-i18n";
 import { piNotes } from "./PiSettings";
+import { agentLine, claudeMayRun, usageText } from "../lib/classify-agent";
 
 export type ClassifySelection =
   | { id: string; all?: never; pending?: never; importedIds?: never }
@@ -46,6 +48,8 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const [remaining, setRemaining] = useState<string[]|undefined>(importedIds);
   const [piEnabled, setPiEnabled] = useState(false);
   const [piAccount, setPiAccount] = useState("");
+  // The agent saved in box.toml, to say where the window's agent came from (rc4).
+  const [savedAgent, setSavedAgent] = useState<string>();
   // r5/r6 (owner, 2026-11-24): the saved choice to approve the descriptions
   // of skills that are not risky after the run, and the state of its undo.
   const [autoApprove, setAutoApprove] = useState(true);
@@ -68,6 +72,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       setPiAccount(s.config?.classification_pi?.account || "");
       setPiEnabled(s.config?.classification_pi?.enabled ?? false);
       setAutoApprove(s.config?.auto_approve_descriptions ?? true);
+      setSavedAgent(s.config?.classification_agent || "claude");
       if (batchChoice) setAgent((s.config?.classification_agent || "claude") as BatchAgent);
     }).catch(e => { if (active && batchChoice) { setError(asError(e)); setLoading(false); } });
     return () => { active = false; };
@@ -188,6 +193,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   }
 
   const estimate = preview?.estimated_tokens;
+  const piDestination = preview?.agent === "pi" ? estimate?.direct_pi : preview?.pi_confirmation;
   const number = new Intl.NumberFormat(t.locale);
   const outcome = classificationOutcome(report?.items || []);
   const fallback = outcome.fallback;
@@ -223,7 +229,13 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const piAsk = report?.stopped?.reason_code === "PI_CONFIRMATION_REQUIRED" ? report.pi_confirmation : error?.code === "PI_CONFIRMATION_CHANGED" ? preview?.pi_confirmation : undefined;
   // The approval box then shows the reloaded preview's settings, never the
   // stale ones (re-review of 40c6474, L-b).
-  useEffect(() => { if (error?.code === "PI_CONFIRMATION_CHANGED") { setPiToken(undefined); setPreview(undefined); setPreviewNonce(n => n + 1); } }, [error?.code]);
+  useEffect(() => {
+    if (error?.code === "PI_CONFIRMATION_CHANGED" || error?.code === "CLASSIFY_ESTIMATE_CHANGED") {
+      setPiToken(undefined);
+      setPreview(undefined);
+      setPreviewNonce(n => n + 1);
+    }
+  }, [error?.code]);
   function continueWithPi() { if (!piAsk) return; if (left?.length) setRemaining(left); setPiToken(piAsk.token); setError(undefined); setReport(undefined); if (left?.length) setPreview(undefined); setProgress(undefined); }
   const ar = t.locale === "ar";
   const clock = (ms: number) => { const seconds = Math.max(0, Math.floor(ms / 1000)); return `${number.format(Math.floor(seconds / 60))}:${number.format(seconds % 60).padStart(2, number.format(0))}`; };
@@ -266,11 +278,20 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     </ul>
   );
   return <Dialog open onOpenChange={value => { if (!value) void close(); }}>
-    <DialogContent className="classify-dialog" closeLabel={t.close} showCloseButton={!running}>
+    <DialogContent className="classify-dialog" closeLabel={t.close} showCloseButton={!running} aria-busy={loading}>
       <DialogHeader>
         <DialogTitle>{importedIds && all ? (ar ? "تصنيف المهارات المستوردة" : "Classify imported skills") : pending && all ? t.classifyPending : all ? t.classifyAll : t.classifyTitle}</DialogTitle>
-        <DialogDescription>{keywordId ? (ar ? "ستُصنّف هذه المهارة وحدها بالكلمات المفتاحية عند التأكيد." : "Confirm to classify this skill using keywords.") : pending ? t.classifyPendingExplain : all ? t.classifyAllExplain : t.classifyExplain}</DialogDescription>
+        <DialogDescription>{keywordId || preview?.agent === "keywords"
+          ? all ? (ar ? "عند التأكيد تُصنَّف المهارات المحددة محليًا بالكلمات المفتاحية." : "Confirm to classify the selected skills locally using keywords.")
+                : (ar ? "عند التأكيد تُصنَّف هذه المهارة محليًا بالكلمات المفتاحية." : "Confirm to classify this skill locally using keywords.")
+          : pending ? t.classifyPendingExplain : all ? t.classifyAllExplain : t.classifyExplain}</DialogDescription>
       </DialogHeader>
+      {/* rc4 (owner, 2026-11-30, KIN-19): the agent that will run, where the
+          choice came from, and what it uses up; "Claude" only when Claude can run. */}
+      {preview?.agent && !keywordId && !report && <p className="classify-agent" data-testid="classify-agent" data-agent={preview.agent} data-source={savedAgent && preview.agent !== savedAgent ? "window" : "settings"}>
+        <strong>{agentLine(preview.agent, savedAgent && preview.agent !== savedAgent ? "window" : "settings", piEnabled, t.locale)}</strong>
+        {usageText(preview.agent, t.locale) && <> {usageText(preview.agent, t.locale)}</>}
+      </p>}
       {all ? <p data-testid="classify-count">{t.skills}: <bdi>{number.format(preview?.selected || 0)}</bdi></p> : <p dir="auto"><strong>{keywordId ?? id}</strong></p>}
       {batchChoice && !running && !report && !keywordId && <Choice testId="scan-classification-agent"
         label={settingsMessages[ar ? "ar" : "en"].agent} value={agent || ""}
@@ -285,15 +306,15 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       {loading && <p role="status">{t.loading}</p>}
       {estimate && <dl className="cost-estimate" data-testid="classify-estimate">
         {[[t.agentCalls, preview.estimated_agent_calls], [t.fixedPerCall, estimate.fixed_tokens_per_call], [t.fixedTotal, estimate.fixed_tokens_total], [all ? t.skillTokensAll : t.skillTokens, estimate.skill_tokens_total], [t.totalTokens, estimate.total_input_tokens], [t.retryTokens, estimate.retry_limit_input_tokens]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{number.format(Number(value))}</dd></div>)}
-        {(preview?.agent === "claude" || preview?.agent === "auto") && <div data-testid="classify-claude-model"><dt>{ar ? "موديل Claude" : "Claude model"}</dt><dd><bdi>{estimate.claude?.model || (ar ? "افتراضي Claude Code" : "Claude Code default")}</bdi></dd></div>}
-        {estimate.claude?.effort && <div><dt>{ar ? "جهد Claude" : "Claude effort"}</dt><dd><bdi>{estimate.claude.effort}</bdi></dd></div>}
+        {claudeMayRun(preview?.agent ?? "") && <div data-testid="classify-claude-model"><dt>{ar ? "موديل Claude" : "Claude model"}</dt><dd><bdi>{estimate.claude?.model || (ar ? "افتراضي Claude Code" : "Claude Code default")}</bdi></dd></div>}
+        {claudeMayRun(preview?.agent ?? "") && estimate.claude?.effort && <div data-testid="classify-claude-effort"><dt>{ar ? "جهد Claude" : "Claude effort"}</dt><dd><bdi>{estimate.claude.effort}</bdi></dd></div>}
         {/* The calibration's source log is a development path; it never reaches the screen. */}
         {estimate.calibration && <div><dt>{t.estimateBasis}</dt><dd data-testid="classify-estimate-basis">{t.estimateBasisValue}</dd></div>}
       </dl>}
       {!hasStoppedProviders && providerDetails}
       {preview && !report && !keywordId && agent !== "keywords" && autoApprove && <p className="settings-help" data-testid="classify-auto-approve-note">{ar ? "بعد التصنيف تُعتمد أوصاف المهارات غير مرتفعة المخاطر تلقائيًا في commit يمكن التراجع عنه، وتبقى مرتفعة المخاطر بانتظار مراجعتك. يمكن إيقاف ذلك من الإعدادات." : "After the run, the descriptions of skills that are not high risk are approved automatically in a commit you can undo; high-risk skills wait for your review. You can turn this off in Settings."}</p>}
       {providers.some(p => p.agent === "pi" && (p.status === "planned" || p.status === "fallback")) && <ul className="classification-providers" data-testid="pi-notes">
-        {preview?.pi_confirmation && <li data-testid="pi-preview-model">{ar ? "Pi إن لزم" : "Pi if needed"}: <bdi dir="ltr">{preview.pi_confirmation.provider}</bdi> · <bdi dir="ltr">{preview.pi_confirmation.model}</bdi>{preview.pi_confirmation.model_default && <> ({ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"})</>}</li>}
+        {piDestination && <li data-testid="pi-preview-model">{preview?.agent === "pi" ? "Pi" : ar ? "Pi إن لزم" : "Pi if needed"}: <bdi dir="ltr">{piDestination.provider}</bdi>{" "}<UiMark/>{" "}<bdi dir="ltr">{piDestination.model}</bdi>{piDestination.model_default && <> ({ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"})</>}</li>}
         <li>{piNotes[ar ? "ar" : "en"][(piAccount || "unspecified") as "subscription" | "api_key" | "unspecified"]}</li>
         <li>{piNotes[ar ? "ar" : "en"].uncalibrated}</li>
         <li>{piNotes[ar ? "ar" : "en"].cache}</li>
@@ -302,7 +323,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
         <strong>{ar ? "هل تسمح بالتصنيف عبر Pi (تجريبي)؟" : "Allow classification with Pi (experimental)?"}</strong>
         <dl className="cost-estimate">
           <div><dt>{ar ? "المزوّد" : "Provider"}</dt><dd><bdi dir="ltr">{piAsk.provider}</bdi></dd></div>
-          <div><dt>{ar ? "الموديل" : "Model"}</dt><dd data-testid="pi-confirmation-model" data-default={piAsk.model_default ? "true" : "false"}><bdi dir="ltr">{piAsk.model}</bdi>{piAsk.model_default && <> · {ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"}</>}</dd></div>
+          <div><dt>{ar ? "الموديل" : "Model"}</dt><dd data-testid="pi-confirmation-model" data-default={piAsk.model_default ? "true" : "false"}><bdi dir="ltr">{piAsk.model}</bdi>{piAsk.model_default && <>{" "}<UiMark/>{" "}{ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"}</>}</dd></div>
           <div><dt>{ar ? "أقصى عدد للاستدعاءات" : "Most calls"}</dt><dd data-testid="pi-confirmation-calls">{number.format(piAsk.max_calls)}</dd></div>
         </dl>
         <p>{ar ? `لـ${number.format(piAsk.skills)} مهارة، استدعاء لكل مهارة ومحاولة إضافية واحدة إن لزم. الرفض يوقف التصنيف ولا يكتب شيئًا للمهارات غير المكتملة.` : `For ${piAsk.skills} skills: one call each, plus one retry if needed. Declining stops here and writes nothing for the skills not classified.`}</p>
@@ -314,7 +335,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       </div>}
       {running && <div className="operation-progress" role="status" data-testid="classify-progress">
         <p>{committing ? t.committing : stopping ? t.classifyStopping : t.classifying}</p>
-        {all && <p>{t.progress}: <bdi>{number.format(processed)} / {number.format(total)}</bdi>{progress?.current_id && <> · <bdi dir="auto">{progress.current_id}</bdi></>}</p>}
+        {all && <p>{t.progress}: <bdi>{number.format(processed)} / {number.format(total)}</bdi>{progress?.current_id && <>{" "}<UiMark/>{" "}<bdi dir="auto">{progress.current_id}</bdi></>}</p>}
         {current && !committing && <p data-testid="classify-elapsed" data-seconds={Math.floor((now - current.since) / 1000)}>{ar ? "الوقت في المهارة الحالية" : "Time on the current skill"}: <bdi dir="ltr">{clock(now - current.since)}</bdi> {ar ? "من" : "of"} <bdi dir="ltr">{clock(120000)}</bdi> <span className="settings-help">{ar ? "(بعدها تُتخطّى المهارة بسببها)" : "(then the skill is skipped with its reason)"}</span></p>}
         <Progress value={total ? processed / total * 100 : null} aria-label={t.progress} />
       </div>}
@@ -322,10 +343,10 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
         <strong>{report.stopped.reason_code === "CANCELLED" ? t.classifyCancelledSaved : stopFromPi ? piReason(report.stopped.reason_code, ar) : reasonText(report.stopped.reason_code, t.locale)}</strong>
         {hasStoppedProviders && providerDetails}
         {resets && <p><bdi dir="ltr">{resets}</bdi></p>}
-        <p data-testid="classification-stopped-counts">{t.classifiedCount}: <bdi>{number.format(report.stopped.classified)}</bdi> · {t.remainingCount}: <bdi>{number.format(report.stopped.remaining.length)}</bdi></p>
+        <p data-testid="classification-stopped-counts">{t.classifiedCount}: <bdi>{number.format(report.stopped.classified)}</bdi>{" "}<UiMark/>{" "}{t.remainingCount}: <bdi>{number.format(report.stopped.remaining.length)}</bdi></p>
       </div>}
       {skipped.length > 0 && <div role="alert" className="classification-warning" data-testid="classification-skipped">
-        <strong>{ar ? "مهارات بقيت دون تصنيف" : "Skills left unclassified"} · <bdi>{number.format(skipped.length)}</bdi></strong>
+        <strong>{ar ? "مهارات بقيت دون تصنيف" : "Skills left unclassified"}{" "}<UiMark/>{" "}<bdi>{number.format(skipped.length)}</bdi></strong>
         <ul className="classification-items skipped-items">
           {skipped.map(item => <li key={item.id} data-reason={item.reason_code}>
             <bdi dir="auto" className="item-name" title={item.id} data-testid="classification-skipped-name">{item.id}</bdi>
@@ -352,8 +373,8 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
         {approvalUndo === "done"
           ? <p data-testid="auto-approval-undone">{ar ? `تم التراجع عن الاعتماد التلقائي. عادت ${number.format(report.auto_approved.ids.length)} من الأوصاف تنتظر مراجعتك.` : `The automatic approval was undone; ${report.auto_approved.ids.length} description${report.auto_approved.ids.length === 1 ? "" : "s"} wait for your review again.`}</p>
           : <p className="auto-approval-line"><span data-testid="auto-approval-count" data-count={report.auto_approved.ids.length}>{approvedCount(report.auto_approved.ids.length)}</span>
-            {" · "}<Button variant="link" size="sm" data-testid="auto-approval-show" aria-expanded={showApproved} onClick={() => setShowApproved(v => !v)}>{ar ? "عرض" : "Show"}</Button>
-            {" · "}<Button variant="link" size="sm" data-testid="auto-approval-undo" disabled={approvalUndo !== "idle"} onClick={() => { setApprovalError(undefined); setApprovalUndo("confirming"); }}>{ar ? "تراجع" : "Undo"}</Button></p>}
+            {" "}<UiMark/>{" "}<Button variant="link" size="sm" data-testid="auto-approval-show" aria-expanded={showApproved} onClick={() => setShowApproved(v => !v)}>{ar ? "عرض" : "Show"}</Button>
+            {" "}<UiMark/>{" "}<Button variant="link" size="sm" data-testid="auto-approval-undo" disabled={approvalUndo !== "idle"} onClick={() => { setApprovalError(undefined); setApprovalUndo("confirming"); }}>{ar ? "تراجع" : "Undo"}</Button></p>}
         {approvalUndo === "confirming" && <div data-testid="auto-approval-confirmation">
           <p>{ar ? `سيعود ${number.format(report.auto_approved.ids.length)} من الأوصاف إلى انتظار المراجعة.` : `Descriptions that will return to review: ${number.format(report.auto_approved.ids.length)}.`}</p>
           <div className="button-row">

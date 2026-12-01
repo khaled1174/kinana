@@ -398,7 +398,7 @@ impl Publication {
         let stage = loop {
             let candidate = parent.join(format!(
                 ".skillsbox-index-rebuild-{}-{}",
-                std::process::id(),
+                crate::scratch::process_tag(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match private_directory(&candidate) {

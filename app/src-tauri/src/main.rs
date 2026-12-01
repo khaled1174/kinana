@@ -1,10 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
+#[cfg(feature = "parity-picker")]
+mod parity_picker;
+#[cfg(feature = "parity-picker")]
+use parity_picker::init as dialog_plugin;
+#[cfg(not(feature = "parity-picker"))]
+use tauri_plugin_dialog::init as dialog_plugin;
 fn main() {
     let home = bridge::home().expect("HOME unavailable");
     let app = tauri::Builder::default()
         .manage(bridge::Desktop::new(&home))
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(dialog_plugin())
         .setup(|app| {
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .on_navigation(|url| {
@@ -34,6 +40,7 @@ fn main() {
             bridge::scan_status,
             bridge::cancel_scan,
             bridge::projects,
+            bridge::project_spread,
             bridge::preview_project,
             bridge::start_project,
             bridge::project_status,
@@ -42,6 +49,12 @@ fn main() {
             bridge::connect_vault,
             bridge::skill_detail,
             bridge::pin_skill,
+            bridge::skill_health,
+            bridge::health_levels,
+            bridge::skill_load,
+            bridge::set_health_level,
+            bridge::preview_health_off,
+            bridge::confirm_health_off,
             bridge::category_skill,
             bridge::review_skill,
             bridge::pending_descriptions,
@@ -57,6 +70,9 @@ fn main() {
             bridge::reveal_skill_folder,
             bridge::vault_bundles,
             bridge::vault_groups,
+            bridge::vault_pair_skips,
+            bridge::skip_pair,
+            bridge::restore_pair,
             bridge::save_bundle,
             bridge::preview_import,
             bridge::prepare_import,

@@ -4,11 +4,25 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {selectClosed} from './support/select-settled.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url)),evidence=process.env.KINANA_UI_EVIDENCE||path.join(root,'docs/evidence/pre-phase-7-cursor');
 const project=path.join(process.env.KINANA_UI_BASE,'مشروع Cursor'),vault=path.join(process.env.KINANA_UI_HOME,'SkillsBox');
 async function invoke(command,params={}){return browser.tauri.execute(async({core},command,params)=>core.invoke(command,params),command,params);}
 function tree(root){return readdirSync(root).sort().map(name=>{const p=path.join(root,name),m=lstatSync(p);return[name,m.isSymbolicLink()?{link:readlinkSync(p)}:m.isDirectory()?{directory:tree(p)}:{sha256:createHash('sha256').update(readFileSync(p)).digest('hex')}];});}
-async function choose(id,label){await $(`[data-testid="${id}"]`).click();for(const item of await $$('[role="option"]'))if(await item.getText()===label){await item.click();return;}throw Error(label);}
+async function choose(id,label){
+  const trigger=$(`[data-testid="${id}"]`);
+  await trigger.click();
+  const list=$('[role="listbox"][data-state="open"]');
+  await list.waitForDisplayed();
+  const optionId=await browser.execute(label=>{
+    const options=document.querySelectorAll('[role="listbox"][data-state="open"] [role="option"]');
+    return [...options].find(entry=>entry.innerText===label)?.dataset.testid;
+  },label);
+  assert.ok(optionId,label);
+  const option=$(`[data-testid="${optionId}"]`);
+  await option.waitForClickable();await option.click();
+  await selectClosed(id);
+}
 async function confirm(){await $('[data-testid="confirm-project"]').click();await browser.waitUntil(async()=>!await $('.project-dialog').isExisting());}
 describe('Cursor activation support without Cursor classification',()=>{
  it('shows three agent paths and keeps Cursor outside classification choices',async()=>{

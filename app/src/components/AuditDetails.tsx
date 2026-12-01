@@ -1,3 +1,4 @@
+import { UiMark, MarkedLabel } from "./UiMark";
 import type {Audit} from "../bridge";
 import type {Text} from "../i18n";
 import {reasonText} from "../reasons";
@@ -44,7 +45,7 @@ function Line({ d, t }: { d: Detail; t: Text }) {
       <strong>{reasonText(d.reason_code, t.locale)}</strong>{" "}{ar ? "في" : "in"}{" "}
       {/* One left-to-right run, so Arabic text never reorders it into "3path:" (r4). */}
       <bdi dir="ltr" className="audit-location" data-testid="audit-location"><PathView path={d.path}/>{d.line !== null && <>:{d.line}{d.end_line !== null && d.end_line !== d.line && "–" + d.end_line}</>}</bdi>
-      {" · "}{d.level === "risky" ? t.risky : t.review}
+      {" "}<UiMark/>{" "}{d.level === "risky" ? t.risky : t.review}
     </p>
     {/* r5 (owner, item 4a): the names and forms are shown; values never are. */}
     {!!d.forms?.length && <p className="audit-forms" data-testid="audit-forms">{ar ? "الصيغة" : "Form"}: {d.forms.map(form => <code key={form} dir="ltr" data-testid="audit-form">{formText(form, ar)}</code>)}</p>}
@@ -62,7 +63,7 @@ export function AuditDetails({audit,t}:{audit:Audit;t:Text}) {
  const formsMissing=audit.details.some(d=>d.rule==="secrets")&&!audit.details.some(d=>d.forms?.length);
  return <div className="audit-details">
    {older}
-   {formsMissing&&<p className="notice" data-testid="audit-forms-refresh">{ar?"لعرض أسماء المتغيرات وصيغها في أسباب الأسرار، أعد الفحص من الإعدادات ← الصيانة ← تحديث الفحص.":"To see variable names and forms in the secrets reasons, refresh the audit in Settings › Maintenance › Refresh audit."}</p>}
+   {formsMissing&&<p className="notice" data-testid="audit-forms-refresh"><MarkedLabel text={ar?"لعرض أسماء المتغيرات وصيغها في أسباب الأسرار، أعد الفحص من الإعدادات ← الصيانة ← تحديث الفحص.":"To see variable names and forms in the secrets reasons, refresh the audit in Settings › Maintenance › Refresh audit."}/></p>}
    {groups.length ? groups.map(group=>{
      const key=`${group.rule}\u0000${group.path}`;
      // r6 (owner, 2026-11-24): one place is one line, without a group
@@ -72,11 +73,11 @@ export function AuditDetails({audit,t}:{audit:Audit;t:Text}) {
      const forms=groupForms(group);
      const shownForms=forms.slice(0,3);
      const summary=<>
-       <span className="audit-group-rule">{label}</span>{" · "}
-       <span data-testid="audit-group-count" data-count={group.details.length}>{placesLabel(group.details.length,t.locale)}</span>{" · "}
-       <bdi dir="ltr" className="audit-group-path"><PathView path={group.path}/></bdi>{" · "}
+       <span className="audit-group-rule">{label}</span>{" "}<UiMark/>{" "}
+       <span data-testid="audit-group-count" data-count={group.details.length}>{placesLabel(group.details.length,t.locale)}</span>{" "}<UiMark/>{" "}
+       <bdi dir="ltr" className="audit-group-path"><PathView path={group.path}/></bdi>{" "}<UiMark/>{" "}
        <span className={group.level==="risky"?"audit-group-level risky":"audit-group-level"}>{group.level==="risky"?t.risky:t.review}</span>
-       {shownForms.length>0&&<span className="audit-group-forms">{" · "}{shownForms.map(form=><code key={form} dir="ltr">{formText(form,ar)}</code>)}{forms.length>shownForms.length&&"…"}</span>}
+       {shownForms.length>0&&<span className="audit-group-forms">{" "}<UiMark/>{" "}{shownForms.map(form=><code key={form} dir="ltr">{formText(form,ar)}</code>)}{forms.length>shownForms.length&&"…"}</span>}
      </>;
      return <details key={key} className="audit-group" data-testid="audit-group" data-rule={group.rule} data-level={group.level} data-count={group.details.length}>
        <summary data-testid="audit-group-summary">{summary}</summary>

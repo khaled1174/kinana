@@ -201,6 +201,75 @@ pub async fn pin_skill(
     let v = state.vault()?;
     work(move || core::edit::set_pinned(&v, &id, pinned, false)).await
 }
+/// 0.6 skill health: the skill's levels, reports (with their text, shown
+/// raw by the window), C18 and evals.json. Read only.
+#[tauri::command]
+pub async fn skill_health(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+) -> Result<core::skill_health::Health, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health::health(&v, &id, true)).await
+}
+/// C18 for activating one skill for one agent (the activation preview's
+/// status line): the per-skill rules plus that agent's activation notes.
+#[tauri::command]
+pub async fn skill_load(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+    agent: String,
+) -> Result<Vec<core::agent_load::AgentLoad>, Error> {
+    let v = state.vault()?;
+    work(move || {
+        let dir = core::skill_health::health_skill_dir(&v, &id)?;
+        core::agent_load::check_for_activation(&dir, &agent)
+    })
+    .await
+}
+/// Every registered project and agent above level 0.
+#[tauri::command]
+pub async fn health_levels(
+    state: tauri::State<'_, Desktop>,
+) -> Result<Vec<core::skill_health::LevelEntry>, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health::levels(&v)).await
+}
+/// Raise a registered project and agent to level 1 after the consent dialog
+/// (`acknowledged`). Lowering goes through `preview_health_off` and
+/// `confirm_health_off`, so the window always shows what is removed.
+#[tauri::command]
+pub async fn set_health_level(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+    level: u8,
+    acknowledged: bool,
+) -> Result<core::skill_health::LevelReport, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health::set_level(&v, &project, &agent, level, acknowledged)).await
+}
+/// How many reports lowering a project and agent to level 0 removes, and the
+/// token that confirms it.
+#[tauri::command]
+pub async fn preview_health_off(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+) -> Result<core::skill_health::HealthOffPreview, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health::preview_health_off(&v, &project, &agent)).await
+}
+/// Lower to level 0 and remove those reports, if the preview still holds.
+#[tauri::command]
+pub async fn confirm_health_off(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+    confirmation: String,
+) -> Result<core::skill_health::LevelReport, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health::confirm_health_off(&v, &project, &agent, &confirmation)).await
+}
 #[tauri::command]
 pub async fn category_skill(
     state: tauri::State<'_, Desktop>,
@@ -348,14 +417,11 @@ pub async fn preview_classify(
     let v = state.vault()?;
     let agent = chosen_agent(&v, agent, batch_choice.unwrap_or(false))?;
     work(move || {
-        let mut value = core::diagnostics::classification(&core::classify::classify(
+        let report = core::classify::classify(
             &v,
             &classify_options(id, all, pending, ids, agent.clone(), true),
-        )?)?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert("agent".into(), serde_json::Value::String(agent));
-        }
-        Ok(value)
+        )?;
+        core::diagnostics::classification_preview(&report, &agent)
     })
     .await
 }
@@ -486,6 +552,25 @@ pub async fn vault_bundles(
 pub async fn vault_groups(state: tauri::State<'_, Desktop>) -> Result<serde_json::Value, Error> {
     let v = state.vault()?;
     work(move || core::diagnostics::groups(&core::groups::discover(&v)?)).await
+}
+/// 0.6 V2: overlap pairs the user skipped, still applying to the current
+/// content. Local state only; the vault and Git are not touched.
+#[tauri::command]
+pub async fn vault_pair_skips(
+    state: tauri::State<'_, Desktop>,
+) -> Result<Vec<core::pair_skips::SkippedPair>, Error> {
+    let v = state.vault()?;
+    work(move || core::pair_skips::skipped(&v)).await
+}
+#[tauri::command]
+pub async fn skip_pair(state: tauri::State<'_, Desktop>, ids: [String; 2]) -> Result<(), Error> {
+    let v = state.vault()?;
+    work(move || core::pair_skips::skip(&v, &ids[0], &ids[1])).await
+}
+#[tauri::command]
+pub async fn restore_pair(state: tauri::State<'_, Desktop>, ids: [String; 2]) -> Result<(), Error> {
+    let v = state.vault()?;
+    work(move || core::pair_skips::restore(&v, &ids[0], &ids[1])).await
 }
 #[tauri::command]
 pub async fn save_bundle(
@@ -786,6 +871,20 @@ pub async fn projects(
             .iter()
             .map(core::diagnostics::project)
             .collect()
+    })
+    .await
+}
+/// 0.6 V3: "enabled in N of M projects" for every vault skill, from the same
+/// inspection as `projects`. Read-only; app only, not in the CLI JSON.
+#[tauri::command]
+pub async fn project_spread(
+    state: tauri::State<'_, Desktop>,
+    selected: Vec<PathBuf>,
+) -> Result<core::projects::Spread, Error> {
+    let v = state.vault()?;
+    work(move || {
+        let listed = core::projects::list(&v, &selected)?;
+        Ok(core::projects::spread(&listed, &v.records()?))
     })
     .await
 }

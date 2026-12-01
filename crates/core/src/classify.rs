@@ -259,17 +259,18 @@ fn classify_inner(
         estimated_agent_calls,
         config.classification_pi.enabled,
     );
+    let inputs: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            (
+                target.id.as_str(),
+                target.raw.as_str(),
+                target.files.as_slice(),
+            )
+        })
+        .collect();
     let mut estimated_tokens = agent_runner::estimate_tokens(
-        &targets
-            .iter()
-            .map(|target| {
-                (
-                    target.id.as_str(),
-                    target.raw.as_str(),
-                    target.files.as_slice(),
-                )
-            })
-            .collect::<Vec<_>>(),
+        &inputs,
         &allowed,
         &existing,
         estimated_agent_calls,
@@ -277,12 +278,6 @@ fn classify_inner(
         options.agent == "pi",
     )?;
     estimated_tokens.claude = claude.clone();
-    if expected_estimate.is_some_and(|expected| expected != &estimated_tokens) {
-        return Err(Error::decision(
-            "CLASSIFY_ESTIMATE_CHANGED",
-            "Classification settings or the estimate changed; preview and confirm again",
-        ));
-    }
     // Pi under `auto` needs the user's explicit confirmation before its
     // first call (owner, 2026-11-18). A confirmation is checked before any
     // call: one for other settings or skills is refused, not ignored.
@@ -291,11 +286,16 @@ fn classify_inner(
         .then(|| agent_runner::pi::plan_model(vault, &existing, &config.classification_pi));
     let pi_model = pi_plan.as_ref().and_then(|result| result.as_ref().ok());
     let target_ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
-    // The token binds what Pi would receive (owner, 2026-11-19, item 2).
-    let digests: BTreeMap<String, String> = targets
-        .iter()
-        .map(|t| (t.id.clone(), pi_content_digest(&t.raw, &t.files)))
-        .collect();
+    // Direct desktop consent covers each rendered request. Auto keeps its
+    // existing pc3 token format for CLI previews and resumed batches.
+    let digests = if options.agent == "pi" {
+        agent_runner::direct_pi_prompt_digests(&inputs, &allowed, &existing, guide.as_deref())
+    } else {
+        targets
+            .iter()
+            .map(|t| (t.id.clone(), pi_content_digest(&t.raw, &t.files)))
+            .collect()
+    };
     let pi_skills = |ids: &[&str]| -> Vec<(String, String)> {
         ids.iter()
             .map(|id| {
@@ -306,6 +306,23 @@ fn classify_inner(
             })
             .collect()
     };
+    if options.agent == "pi" {
+        estimated_tokens.direct_pi = pi_model.map(|model| {
+            pi_confirmation(
+                &config.classification_pi,
+                model,
+                &claude,
+                options.full,
+                &pi_skills(&target_ids),
+            )
+        });
+    }
+    if expected_estimate.is_some_and(|expected| expected != &estimated_tokens) {
+        return Err(Error::decision(
+            "CLASSIFY_ESTIMATE_CHANGED",
+            "Classification settings or the estimate changed; preview and confirm again",
+        ));
+    }
     let pi_confirmed = match &options.pi_confirmation {
         Some(_) if !pi_possible => {
             return Err(Error::new(
@@ -914,8 +931,7 @@ fn providers(agent: &str, calls: usize, pi_enabled: bool) -> Vec<crate::Provider
     }
 }
 
-/// What Pi would receive for one skill: the selected text (all of
-/// SKILL.md with `--full`, else its excerpt) and the file names.
+/// The selected skill text and file names bound by the CLI's auto Pi token.
 pub fn pi_content_digest(raw: &str, files: &[String]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kinana-pi-skill-content-v1\0");
@@ -927,10 +943,8 @@ pub fn pi_content_digest(raw: &str, files: &[String]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// The confirmation `auto` needs before it sends `skills` (id, content
-/// digest) to Pi. The token binds every Pi setting, `--full` and each
-/// skill's [`pi_content_digest`], like Claude's confirmed estimate (owner,
-/// 2026-11-19, item 2); ids and settings hold no NUL.
+/// Bind the resolved destination, settings, `--full` and each target's
+/// (id, digest) to one confirmation. IDs and settings hold no NUL.
 fn pi_confirmation(
     settings: &crate::PiSettings,
     planned: &agent_runner::pi::ModelPlan,
@@ -945,7 +959,7 @@ fn pi_confirmation(
     // provider (0.3, r5): a different default or a newly chosen model is a
     // different confirmation.
     let model = planned.model.model.clone();
-    let model_default = planned.model.pi_default;
+    let model_default = planned.model.model_default;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kinana-pi-confirmation-v3\0");
     for part in [

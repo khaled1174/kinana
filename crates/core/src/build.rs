@@ -655,7 +655,7 @@ fn plan_skipping(
             ));
         }
         let mut payload = Vec::new();
-        read_payload(&source, Path::new(""), &mut payload)?;
+        read_payload(&source, Path::new(""), &mut payload, &[])?;
         payload.sort_by(|left, right| left.relative.cmp(&right.relative));
         let on_disk = match leftovers.get(id) {
             Some(leave_out) => {
@@ -824,8 +824,15 @@ fn apply_description(
 }
 
 pub(crate) fn source_payload(path: &Path) -> Result<ActivationPayload> {
+    source_payload_except(path, &[])
+}
+
+pub(crate) fn source_payload_except(
+    path: &Path,
+    retained: &[PathBuf],
+) -> Result<ActivationPayload> {
     let mut entries = Vec::new();
-    read_payload(path, Path::new(""), &mut entries)?;
+    read_payload(path, Path::new(""), &mut entries, retained)?;
     entries.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(ActivationPayload {
         content_hash: payload_hash(&entries),
@@ -874,11 +881,18 @@ fn inventory_ids(skills: &Path, meta: &Path) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-fn read_payload(root: &Path, relative: &Path, entries: &mut Vec<PayloadEntry>) -> Result<()> {
+fn read_payload(
+    root: &Path,
+    relative: &Path,
+    entries: &mut Vec<PayloadEntry>,
+    retained: &[PathBuf],
+) -> Result<()> {
     let directory = require_directory(&root.join(relative))?;
     for child in fs::read_dir(directory)? {
         let child = child?;
-        if relative.as_os_str().is_empty() && child.file_name() == ".git" {
+        if (relative.as_os_str().is_empty() && child.file_name() == ".git")
+            || retained.contains(&child.path())
+        {
             continue;
         }
         let relative = relative.join(child.file_name());
@@ -903,7 +917,7 @@ fn read_payload(root: &Path, relative: &Path, entries: &mut Vec<PayloadEntry>) -
             permissions: metadata.permissions(),
         });
         if metadata.is_dir() {
-            read_payload(root, &relative, entries)?;
+            read_payload(root, &relative, entries, retained)?;
         }
     }
     Ok(())
