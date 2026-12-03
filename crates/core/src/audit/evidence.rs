@@ -193,16 +193,22 @@ fn credential_option(normalized: &str) -> bool {
         {
             continue;
         }
+        // Rules version 6 (0.7 item 16): `--pass…` (`--pass`, `--passwd`,
+        // `--passphrase`), `--cookie…` and the cookie option `-b` too.
+        let long = token.split('=').next().unwrap_or("");
         if matches!(
-            token.split('=').next(),
-            Some("--password" | "--user" | "--proxy-user" | "--proxy-password")
-        ) || token.strip_prefix('-').is_some_and(|option| {
-            !option.starts_with('-')
-                && option
-                    .bytes()
-                    .take_while(u8::is_ascii_alphabetic)
-                    .any(|c| matches!(c, b'p' | b'u'))
-        }) {
+            long,
+            "--password" | "--user" | "--proxy-user" | "--proxy-password"
+        ) || long.starts_with("--pass")
+            || long.starts_with("--cookie")
+            || token.strip_prefix('-').is_some_and(|option| {
+                !option.starts_with('-')
+                    && option
+                        .bytes()
+                        .take_while(u8::is_ascii_alphabetic)
+                        .any(|c| matches!(c, b'p' | b'u' | b'b'))
+            })
+        {
             return true;
         }
     }
@@ -349,8 +355,145 @@ impl HeaderContext {
                 break;
             }
         }
+        // Rules version 6 (0.7 item 16): a `Cookie:` or `Set-Cookie:` header,
+        // or a quoted `"Cookie"` key followed by its value. Only the header
+        // form: the word alone ("cookies are cleared") is shown.
+        if !found && self.tail.is_none() {
+            for (at, key) in text.match_indices("cookie") {
+                let identifier = |c: char| c.is_alphanumeric() || c == '_';
+                let after = &text[at + key.len()..];
+                if text[..at].chars().next_back().is_some_and(identifier)
+                    || after.chars().next().is_some_and(identifier)
+                {
+                    continue;
+                }
+                let quote = text.as_bytes().get(at.wrapping_sub(1)).copied();
+                let (after, quoted) = match quote {
+                    Some(q @ (b'"' | b'\'' | b'`')) if after.as_bytes().first() == Some(&q) => {
+                        (&after[1..], true)
+                    }
+                    _ => (after, false),
+                };
+                let separated = after.trim_start().starts_with([':', '='])
+                    || (quoted && after.trim_start().starts_with(','));
+                if !separated {
+                    continue;
+                }
+                found = true;
+                self.tail = Some(HeaderTail::Separator);
+                self.in_comment = false;
+                self.continue_line(after);
+                if self.tail.is_some() {
+                    break;
+                }
+            }
+        }
         continued || found
     }
+}
+
+/// Rules version 6 (0.7 item 16): a sentence that gives a password, such as
+/// "the password is X" or "passphrase was X".
+fn password_sentence(normalized: &str) -> bool {
+    let words = words(normalized);
+    words.windows(3).any(|w| {
+        matches!(w[0], "password" | "passwd" | "passphrase") && matches!(w[1], "is" | "was")
+    })
+}
+
+/// Known provider-token prefixes (SPEC §8 secrets (b)(1)). Shared by the N2
+/// token-shape rule and the X3 test for a plain user name in a source URL.
+/// The four AWS letters and `AIza` are matched with their case; the others,
+/// which hold a `_` or `-`, without it.
+const TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "sk_prod_",
+    "rk_live_",
+    "rk_test_",
+    "rk_prod_",
+    "npm_",
+    "xoxa-",
+    "xoxb-",
+    "xoxe-",
+    "xoxp-",
+    "xoxr-",
+    "AKIA",
+    "ASIA",
+    "ABIA",
+    "ACCA",
+    "AIza",
+];
+
+/// The length of the known token prefix `text` starts with, if any.
+fn token_prefix(text: &str) -> Option<usize> {
+    TOKEN_PREFIXES.iter().find_map(|prefix| {
+        let head = text.get(..prefix.len())?;
+        let matched = if prefix.contains(['_', '-']) {
+            head.eq_ignore_ascii_case(prefix)
+        } else {
+            head == *prefix
+        };
+        matched.then_some(prefix.len())
+    })
+}
+
+/// X3 (owner, 2026-12-02): the userinfo of a source URL that is accepted, a
+/// plain user name: 1 to 39 of `[A-Za-z0-9._-]` (so no ':'), not starting
+/// with a known token prefix.
+pub(crate) fn simple_user_name(user: &str) -> bool {
+    (1..=39).contains(&user.len())
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && token_prefix(user).is_none()
+}
+
+/// N2 (rules version 6): what A1 withholds as a credential although no
+/// option or header names it, in text that keeps its case:
+/// - a known token prefix at a word start followed by 16 or more token
+///   characters, whatever their randomness or exact length;
+/// - an '@' after `//` in the same word: URL userinfo with or without a
+///   scheme, also when the token holds '/' or '#';
+/// - scp form `user@host:path` whose user is not a plain user name.
+fn credential_shape(text: &str) -> bool {
+    let b = text.as_bytes();
+    let token_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    let shaped = (0..b.len()).any(|i| {
+        (i == 0 || !token_char(b[i - 1]))
+            && text.is_char_boundary(i)
+            && token_prefix(&text[i..]).is_some_and(|len| {
+                b[i + len..].iter().take_while(|&&c| token_char(c)).count() >= 16
+            })
+    });
+    let word_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    shaped
+        || text.match_indices("//").any(|(at, sep)| {
+            text[at + sep.len()..]
+                .split(word_end)
+                .next()
+                .is_some_and(|run| run.contains('@'))
+        })
+        || text.split(word_end).any(|word| {
+            let word = word.trim_start_matches(['(', '[', '{']);
+            !word.contains("://")
+                && word.split_once('@').is_some_and(|(user, rest)| {
+                    rest.split_once(':').is_some_and(|(host, _)| {
+                        !host.is_empty()
+                            && host
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+                    }) && !simple_user_name(user)
+                })
+        })
 }
 
 fn withheld_lines(lines: &[&str]) -> Vec<Option<Withheld>> {
@@ -364,7 +507,10 @@ fn withheld_lines(lines: &[&str]) -> Vec<Option<Withheld>> {
         }
         let logical = normalize_text(&lines[start..=i].join("\n"));
         let private = update_key_span(&logical, &mut key_label);
-        let credentials = header.withholds(&logical) || credential_option(&logical);
+        let credentials = header.withholds(&logical)
+            || credential_option(&logical)
+            || password_sentence(&logical)
+            || credential_shape(&normalize_keep_case(&lines[start..=i].join("\n")));
         if private {
             findings[start..=i].fill(Some(Withheld::PrivateKey));
         } else if credentials {
@@ -429,6 +575,47 @@ pub(crate) fn may_reveal_secret(text: &str) -> bool {
     withheld_lines(&lines).iter().any(Option::is_some)
         || lines.iter().any(|line| withholds_excerpt(line, "report"))
         || withholds_excerpt(text, "report")
+}
+
+/// Whether A1 withholds a stored excerpt of `rule` when it is read back: the
+/// same tests the excerpt passed when it was written, so a stored file that
+/// was edited, or claims the current rules, never shows what they withhold.
+pub(crate) fn excerpt_withheld(text: &str, rule: &str) -> bool {
+    withheld_lines(&[text])[0].is_some() || withholds_excerpt(text, rule)
+}
+
+/// Whether A1 withholds a stored path, or a "path: reason" line, when it is
+/// read back. A path is shown by design (a `.env` or `.ssh/id_rsa` finding
+/// names its file, and only its content is withheld), so only what A1 hides
+/// as a value is withheld here: a credential or private-key line, or a value
+/// the forms extractor replaces with its literal-secret or private-key
+/// marker, or URL credentials (`scheme://user:secret@host`).
+pub(crate) fn stored_path_withheld(text: &str) -> bool {
+    use super::forms::{LITERAL_SECRET, PRIVATE_KEY};
+    let lines = text.lines().collect::<Vec<_>>();
+    withheld_lines(&lines).iter().any(Option::is_some)
+        || lines
+            .iter()
+            .any(|line| crate::settings::url_contains_credentials(line) || url_userinfo(line))
+        || [false, true].into_iter().any(|sensitive| {
+            super::forms::secret_forms(text, sensitive)
+                .iter()
+                .any(|form| form == LITERAL_SECRET || form == PRIVATE_KEY)
+        })
+}
+
+/// Whether any URL in the line (any scheme, anywhere in the line) has a
+/// userinfo part: `scheme://<something>@host`. A stored path or findings line
+/// is shown only for display, so any `@` in a URL authority is withheld,
+/// whether it holds a token, a user and password, or a user name.
+fn url_userinfo(line: &str) -> bool {
+    line.match_indices("://").any(|(at, sep)| {
+        let authority = line[at + sep.len()..]
+            .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        authority.contains('@')
+    })
 }
 
 fn excerpt(text: &str, rule: &str) -> Option<String> {

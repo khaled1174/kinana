@@ -28,6 +28,12 @@ struct Target {
 pub struct ClassifyControl {
     state: std::sync::atomic::AtomicU8,
     progress: std::sync::Mutex<ClassifyProgress>,
+    /// Tests only: the read of the state (counted from 1) at which a cancel
+    /// lands, so a test can put it between any two reads of a run.
+    #[cfg(test)]
+    cancel_at_read: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
 }
 #[derive(Clone, Default, serde::Serialize)]
 pub struct ClassifyProgress {
@@ -55,6 +61,13 @@ impl ClassifyControl {
             || self.is_cancelled()
     }
     pub fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.reads.fetch_add(1, SeqCst) + 1 == self.cancel_at_read.load(SeqCst) {
+                let _ = self.state.compare_exchange(0, 1, SeqCst, SeqCst);
+            }
+        }
         self.state.load(std::sync::atomic::Ordering::SeqCst) == 1
     }
     pub fn is_committing(&self) -> bool {
@@ -193,6 +206,14 @@ fn classify_inner(
     if options.agent == "pi" && !config.classification_pi.enabled {
         return Err(agent_runner::pi_disabled());
     }
+    // 02 (owner, 2026-12-02): only a stopped `auto` run resumes through Pi,
+    // and only with the Pi confirmation the user accepted for it.
+    if options.pi_resume && (options.agent != "auto" || options.pi_confirmation.is_none()) {
+        return Err(Error::new(
+            "INVALID_ARGUMENTS",
+            "A resume approved for Pi needs `auto` and the Pi confirmation it was approved with",
+        ));
+    }
     // A run that may use Pi checks its settings first, also when box.toml
     // was edited by hand: no preview, confirmation or call with an empty
     // provider or model (owner, 2026-11-18).
@@ -254,8 +275,13 @@ fn classify_inner(
 
     let uses_claude = matches!(options.agent.as_str(), "claude" | "auto" | "pi");
     let estimated_agent_calls = if uses_claude { targets.len() } else { 0 };
+    // A resume approved for Pi runs Pi alone, so Pi is its only provider.
     let providers = providers(
-        &options.agent,
+        if options.pi_resume {
+            "pi"
+        } else {
+            &options.agent
+        },
         estimated_agent_calls,
         config.classification_pi.enabled,
     );
@@ -278,12 +304,33 @@ fn classify_inner(
         options.agent == "pi",
     )?;
     estimated_tokens.claude = claude.clone();
+    // 03 (owner, 2026-12-02): the desktop confirmation also binds the text a
+    // Claude or `auto` run sends (an edit at the same cost is a new preview)
+    // and whether its descriptions are approved after the run, read here
+    // when the run starts. Neither reaches the CLI Estimate.
+    if uses_claude_settings {
+        estimated_tokens.prompt_digest = Some(agent_runner::batch_prompt_digest(
+            &inputs,
+            &allowed,
+            &existing,
+            guide.as_deref(),
+        ));
+    }
+    if options.agent != "keywords" {
+        estimated_tokens.auto_approve = Some(config.auto_approve_descriptions);
+    }
     // Pi under `auto` needs the user's explicit confirmation before its
     // first call (owner, 2026-11-18). A confirmation is checked before any
     // call: one for other settings or skills is refused, not ignored.
     let pi_possible = options.agent == "auto" && config.classification_pi.enabled;
-    let pi_plan = (pi_possible || options.agent == "pi")
-        .then(|| agent_runner::pi::plan_model(vault, &existing, &config.classification_pi));
+    let pi_plan = (pi_possible || options.agent == "pi").then(|| {
+        agent_runner::pi::plan_model(
+            vault,
+            &existing,
+            &config.classification_pi,
+            options.pi_unreviewed.as_deref(),
+        )
+    });
     let pi_model = pi_plan.as_ref().and_then(|result| result.as_ref().ok());
     let target_ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
     // Direct desktop consent covers each rendered request. Auto keeps its
@@ -445,11 +492,10 @@ fn classify_inner(
     let mut claude_seen = false;
     for target in targets {
         if let Some(c) = control {
-            if !options.dry_run && c.is_cancelled() {
-                stop = Some(cancelled());
+            if let Some(cancel) = next_skill_stop(|| c.is_cancelled(), options.dry_run)? {
+                stop = Some(cancel);
                 break;
             }
-            c.check()?;
             if !options.dry_run {
                 c.progress
                     .lock()
@@ -487,6 +533,9 @@ fn classify_inner(
         let mut classified_by = "keywords".to_string();
         let mut prompt_version = None;
         if !options.dry_run && options.agent != "keywords" {
+            // One time limit for the skill, whichever providers try it
+            // (item 22, owner 2026-12-02).
+            let deadline = std::time::Instant::now() + agent_runner::skill_timeout();
             let request = |requested: &'static str| agent_runner::ClassificationRequest {
                 id: &target.id,
                 raw: &target.raw,
@@ -497,14 +546,19 @@ fn classify_inner(
                 guide: guide.as_deref(),
                 pi: Some(&config.classification_pi),
                 pi_plan: pi_plan.as_ref(),
+                pi_unreviewed: options.pi_unreviewed.as_deref(),
                 claude: Some(&claude),
                 claude_events: options.claude_events,
+                deadline: Some(deadline),
             };
-            // `auto` may try enabled Pi after explicit confirmation.
+            // `auto` may try enabled Pi after explicit confirmation. A resume
+            // the user approved for Pi goes to Pi directly: Claude is not
+            // started again, even if it would work by now (owner, 02,
+            // 2026-12-02); `pi_resume` holds only with a matching token.
             let mut failures: Vec<(&str, String, String)> = Vec::new();
             let mut chosen: Option<agent_runner::AgentOutcome> = None;
             let mut skill_attempts = 0;
-            if matches!(options.agent.as_str(), "claude" | "auto") {
+            if matches!(options.agent.as_str(), "claude" | "auto") && !options.pi_resume {
                 if let Some((code, message)) = &claude_stopped {
                     // Claude stopped the run earlier (limit or login): every
                     // later skill would stop the same way.
@@ -561,7 +615,7 @@ fn classify_inner(
             let try_pi = chosen.is_none()
                 && !failures
                     .iter()
-                    .any(|(_, code, _)| skill_failure(code, skill_attempts))
+                    .any(|(agent, code, _)| skill_failure(agent, code, skill_attempts))
                 && (options.agent == "pi"
                     || (options.agent == "auto" && config.classification_pi.enabled));
             if try_pi
@@ -657,7 +711,7 @@ fn classify_inner(
             }
             let Some(outcome) = chosen else {
                 if let [(agent, code, _)] = failures.as_slice()
-                    && skill_failure(code, skill_attempts)
+                    && skill_failure(agent, code, skill_attempts)
                 {
                     report.skipped.push(SkippedClassification {
                         id: target.id,
@@ -1002,9 +1056,12 @@ fn pi_confirmation(
 /// platform at all). Only these let `auto` use keywords (owner, 2026-11-18).
 const CLAUDE_ABSENT: [&str; 2] = ["AGENT_EXECUTABLE_NOT_FOUND", "AGENT_PLATFORM_UNSUPPORTED"];
 
-fn skill_failure(code: &str, attempts: usize) -> bool {
+fn skill_failure(agent: &str, code: &str, attempts: usize) -> bool {
     matches!(code, "AGENT_TIMEOUT" | "AGENT_REFUSED")
         || (code == "INVALID_AGENT_PROPOSAL" && attempts == 2)
+        // Item 44, option 3 (owner, 2026-12-02): Pi's output past its
+        // request-based limit belongs to this skill; the batch goes on.
+        || (agent == "pi" && code == "AGENT_OUTPUT_LIMIT")
 }
 
 /// Stop codes after which the user chooses the next step: the CLI exits 2
@@ -1097,6 +1154,23 @@ fn failure(outcome: &agent_runner::AgentOutcome) -> (String, String) {
             .unwrap_or_else(|| "AGENT_UNAVAILABLE".into()),
         detail,
     )
+}
+
+/// The cancellation check before each skill, given how to read the state.
+/// The state is read once: a cancel landing between two reads must not
+/// turn a real run's stop (which saves the completed skills) into an error
+/// that drops them. A cancelled preview fails.
+fn next_skill_stop(mut is_cancelled: impl FnMut() -> bool, dry_run: bool) -> Result<Option<Error>> {
+    if !is_cancelled() {
+        return Ok(None);
+    }
+    if dry_run {
+        return Err(Error::new(
+            "CANCELLED",
+            "Classification cancelled before publication",
+        ));
+    }
+    Ok(Some(cancelled()))
 }
 
 fn cancelled() -> Error {
@@ -1584,11 +1658,113 @@ const KEYWORDS: &[(&str, &[&str])] = &[
 mod tests {
     use super::*;
 
+    /// Cross-review of 22: the run itself, with the cancel landing at each
+    /// read of the state in turn. Once a skill is completed the run never
+    /// fails: it stops before the next skill and commits the completed ones.
+    /// A second read in the loop (the old `c.check()?`) fails this.
+    #[test]
+    fn a_cancel_at_any_read_of_a_run_keeps_its_completed_skills() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut most = 0;
+        for at in 1..=8 {
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("kinana-cancel-{}-{at}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let vault = Vault::new(root.join("vault"), root.join("index.db"));
+            vault.init(false).unwrap();
+            for name in ["first", "second", "third"] {
+                let source = root.join("sources").join(name);
+                std::fs::create_dir_all(&source).unwrap();
+                std::fs::write(
+                    source.join("SKILL.md"),
+                    format!("---\nname: {name}\ndescription: Review React components\n---\n# {name}\n"),
+                )
+                .unwrap();
+                crate::import::add(
+                    &vault,
+                    source.to_str().unwrap(),
+                    &root.join("scratch").join(name),
+                    &crate::ImportOptions::default(),
+                )
+                .unwrap();
+            }
+            let control = ClassifyControl::default();
+            control.cancel_at_read.store(at, SeqCst);
+            let result = classify_with_control(
+                &vault,
+                &ClassifyOptions {
+                    ids: vec!["first".into(), "second".into(), "third".into()],
+                    agent: "keywords".into(),
+                    confirmed: true,
+                    ..Default::default()
+                },
+                &control,
+            );
+            let completed = control.progress().completed;
+            match result {
+                Ok(report) => {
+                    assert_eq!(report.items.len(), completed, "cancel at read {at}");
+                    assert_eq!(report.committed, completed > 0, "cancel at read {at}");
+                }
+                Err(error) => {
+                    assert_eq!(error.code, "CANCELLED", "cancel at read {at}");
+                    assert_eq!(
+                        completed, 0,
+                        "cancel at read {at}: an error after {completed} completed skills"
+                    );
+                }
+            }
+            most = most.max(completed);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert_eq!(most, 3, "no run classified every skill");
+    }
+
+    /// Review 0.7, item 22 (the race): a cancel that lands at any moment of
+    /// the check before the next skill stops a real run with its completed
+    /// skills kept for the commit; it never returns an error that drops
+    /// them. A preview still fails on a cancel.
+    #[test]
+    fn a_cancel_during_the_next_skill_check_keeps_the_completed_skills() {
+        // Each case: what successive reads of the state see.
+        for reads in [[false, false], [false, true], [true, true]] {
+            let mut seen = reads.into_iter();
+            let mut read = || seen.next().unwrap_or(true);
+            match next_skill_stop(&mut read, false) {
+                Ok(Some(stop)) => {
+                    assert!(reads[0], "{reads:?}: stopped before any cancel");
+                    assert_eq!(stop.code, "CANCELLED");
+                    assert!(stop.message.contains("completed skills are saved"));
+                }
+                Ok(None) => assert!(!reads[0], "{reads:?}: a seen cancel was ignored"),
+                Err(error) => panic!("{reads:?}: a real run returned {}", error.code),
+            }
+        }
+        let mut cancelled_preview = || true;
+        assert_eq!(
+            next_skill_stop(&mut cancelled_preview, true)
+                .unwrap_err()
+                .code,
+            "CANCELLED"
+        );
+        let mut running_preview = || false;
+        assert!(
+            next_skill_stop(&mut running_preview, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn skill_failure_does_not_treat_provider_failures_as_skippable() {
-        assert!(skill_failure("AGENT_TIMEOUT", 1));
-        assert!(skill_failure("INVALID_AGENT_PROPOSAL", 2));
-        assert!(!skill_failure("INVALID_AGENT_PROPOSAL", 1));
+        assert!(skill_failure("claude", "AGENT_TIMEOUT", 1));
+        assert!(skill_failure("claude", "INVALID_AGENT_PROPOSAL", 2));
+        assert!(!skill_failure("claude", "INVALID_AGENT_PROPOSAL", 1));
+        assert!(skill_failure("pi", "AGENT_OUTPUT_LIMIT", 1));
+        assert!(!skill_failure("claude", "AGENT_OUTPUT_LIMIT", 1));
         for code in [
             "AGENT_USAGE_LIMIT",
             "AGENT_NOT_LOGGED_IN",
@@ -1598,7 +1774,7 @@ mod tests {
             "AGENT_EXECUTABLE_NOT_FOUND",
             "AGENT_EXECUTABLE_UNTRUSTED",
         ] {
-            assert!(!skill_failure(code, 1), "{code}");
+            assert!(!skill_failure("pi", code, 1), "{code}");
         }
     }
 

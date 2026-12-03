@@ -50,6 +50,9 @@ const SUPERSEDED_TEMPLATES: &[&str] = &[
     // Releases 0.3.0 and the 0.4.0 betas (93cd873): before the 0.6 skill
     // health line pointing to `kinana report --help` (owner's option هـ).
     include_str!("../../../router-skill/superseded/templates/SKILL-0.3.0.md"),
+    // Releases 0.6.0 and 0.6.1 (46de1b0): before the activation step passed
+    // `--confirm <preview_token>` (item 31, owner 2026-12-02).
+    include_str!("../../../router-skill/superseded/templates/SKILL-0.6.1.md"),
 ];
 /// Far above any shipped router text; bounds what an ownership check reads.
 const MAX_SKILL_BYTES: usize = 64 * 1024;
@@ -1171,7 +1174,7 @@ mod tests {
     }
 
     const CURRENT_SKILL_HASH_PIN: &str =
-        "184835e588780a4a36a75114b63873d4e715b4ebae4d140b0be1f511a181a1fe";
+        "421387db0859fdea892dc135bbb1dbc4ce6cf574a061a41a7c9d0196e12b45b5";
 
     /// A template as an earlier release with the CLI path could have shipped.
     pub(super) const OLD_TEMPLATE: &str = concat!(
@@ -1887,6 +1890,15 @@ mod tests {
             installed_text().len()
         );
         assert_eq!(hex(SKILL), CURRENT_SKILL_HASH_PIN);
+    }
+
+    /// Item 31 (owner, 2026-12-02): the activation step passes the token
+    /// the preview returned, so a plan that changed after approval is
+    /// refused with USE_PREVIEW_CHANGED instead of being applied.
+    #[test]
+    fn the_activation_step_passes_the_preview_token() {
+        let step = SKILL.lines().find(|line| line.starts_with("5. ")).unwrap();
+        assert!(step.contains("`--confirm <preview_token>`"), "{step}");
     }
 
     /// 0.6 (owner's option هـ, 2026-11-28): one line under 80 bytes points

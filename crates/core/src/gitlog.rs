@@ -541,7 +541,21 @@ impl Repository {
             if !is_managed(&relative) {
                 return Err(invalid());
             }
-            let absolute = crate::index::validate_path(&self.root.join(path))?;
+            let absolute = match crate::index::validate_path(&self.root.join(path)) {
+                Ok(absolute) => absolute,
+                // A source update may turn a directory holding tracked files
+                // into a file. Keep those old exact paths in the allowlist so
+                // Git may remove their index entries.
+                Err(error)
+                    if error.code == "INVALID_PATH"
+                        && self.under_regular_file(path)
+                        && self.tracked()?.iter().any(|file| file.path == relative) =>
+                {
+                    normalized.insert(relative);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match fs::symlink_metadata(&absolute) {
                 Ok(metadata) if metadata.is_file() => {}
                 // A source update may turn a tracked file into a directory.
@@ -565,15 +579,28 @@ impl Repository {
         ] {
             let output = checked(self.command().args(args).output()?)?;
             for known in nul_paths(&output.stdout)? {
-                if known
-                    .match_indices('/')
-                    .any(|(index, _)| normalized.contains(&known[..index]))
+                // A listed descendant is the one expansion that adds nothing.
+                if !normalized.contains(known)
+                    && known
+                        .match_indices('/')
+                        .any(|(index, _)| normalized.contains(&known[..index]))
                 {
                     return Err(invalid());
                 }
             }
         }
         Ok(normalized)
+    }
+
+    /// Whether an ancestor of the relative `path`, below the vault root, is a
+    /// regular file (not a link), so `path` itself cannot exist.
+    fn under_regular_file(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+            .any(|ancestor| {
+                fs::symlink_metadata(self.root.join(ancestor)).is_ok_and(|meta| meta.is_file())
+            })
     }
 
     fn prune_removed_skills(&self, changed: &[&str]) -> Result<()> {
@@ -780,9 +807,26 @@ pub fn unstage_managed(root: &Path) -> Result<()> {
 
 /// Revert the latest vault commit, retaining the complete Git history.
 pub fn undo(root: &Path, dry_run: bool) -> Result<UndoReport> {
+    undo_expecting(root, dry_run, None)
+}
+
+/// The refusal of an undo bound to a commit that is no longer the latest.
+pub(crate) fn not_latest() -> Error {
+    Error::decision(
+        "AUTO_APPROVAL_NOT_LATEST",
+        "The vault changed after the automatic approval; undo it from the vault history instead",
+    )
+}
+
+/// Like [`undo`]; with `expected`, the commit reverted must be that one: a
+/// newer commit at HEAD is refused, never reverted in its place.
+pub fn undo_expecting(root: &Path, dry_run: bool, expected: Option<&str>) -> Result<UndoReport> {
     let repository = Repository::open(root)?;
     repository.ensure_clean()?;
     let reverted_commit = repository.head()?;
+    if expected.is_some_and(|commit| commit != reverted_commit) {
+        return Err(not_latest());
+    }
     let parents = checked(
         repository
             .command()
@@ -1063,6 +1107,98 @@ pub(crate) fn prepare_repair(
         .ok_or_else(|| Error::new("GIT_ERROR", "Git did not accept the path list"))?
         .write_all(&input)?;
     checked(child.wait_with_output()?).map(|_| ())
+}
+
+/// Whether any committed version of a metadata file records a local
+/// location (`source.found_in`), or any committed `box.toml` names scan
+/// roots (`scan_paths`), including versions no longer at `HEAD`.
+/// Reads objects only: no checkout, filter or conversion runs.
+pub(crate) fn history_records_locations(root: &Path) -> Result<bool> {
+    let repository = Repository::open(root)?;
+    let log = checked(
+        repository
+            .command()
+            .args([
+                "log",
+                "--format=",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--root",
+                "HEAD",
+                "--",
+                "meta",
+                "box.toml",
+            ])
+            .output()?,
+    )?;
+    // Raw lines are ":<mode> <mode> <old blob> <new blob> <status>\t<path>".
+    let blobs = String::from_utf8_lossy(&log.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix(':')?.split_whitespace().nth(3))
+        .filter(|blob| blob.bytes().any(|byte| byte != b'0'))
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>();
+    if blobs.is_empty() {
+        return Ok(false);
+    }
+    let mut child = repository
+        .command()
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::new("GIT_ERROR", "Git did not accept the object list"))?;
+    let input = blobs
+        .iter()
+        .map(|blob| format!("{blob}\n"))
+        .collect::<String>();
+    // Write from another thread: Git answers while it still reads the list.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = checked(child.wait_with_output()?)?;
+    writer
+        .join()
+        .map_err(|_| Error::new("GIT_ERROR", "Git object list writer failed"))??;
+    let mut rest = output.stdout.as_slice();
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..end]).to_string();
+        rest = &rest[end + 1..];
+        let size = match header.split(' ').collect::<Vec<_>>()[..] {
+            [_, "blob", size] => size
+                .parse::<usize>()
+                .map_err(|_| Error::new("GIT_ERROR", "Invalid Git object size"))?,
+            _ => continue,
+        };
+        let bytes = rest
+            .get(..size)
+            .ok_or_else(|| Error::new("GIT_ERROR", "Truncated Git object"))?;
+        rest = rest.get(size + 1..).unwrap_or_default();
+        let text = String::from_utf8_lossy(bytes);
+        let listed = |value: Option<&toml::Value>| {
+            value
+                .and_then(toml::Value::as_array)
+                .is_some_and(|paths| !paths.is_empty())
+        };
+        let recorded = match toml::from_str::<toml::Value>(&text) {
+            Ok(value) => {
+                listed(
+                    value
+                        .get("source")
+                        .and_then(|source| source.get("found_in")),
+                ) || listed(value.get("scan_paths"))
+            }
+            // A version Kinana cannot read is counted when it names a field.
+            Err(_) => text.contains("found_in") || text.contains("scan_paths"),
+        };
+        if recorded {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The bytes Git's index holds for `path` (stage 0), or `None` when it has no

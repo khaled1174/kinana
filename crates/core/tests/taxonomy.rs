@@ -534,7 +534,15 @@ fn a_removed_value_takes_its_sent_definition_and_an_orphan_never_blocks_classifi
     std::process::Command::new("git")
         .arg("-C")
         .arg(&f.vault.root)
-        .args(["commit", "-qam", "0.2 left a definition behind"])
+        .args([
+            "-c",
+            "user.name=Kinana Test",
+            "-c",
+            "user.email=kinana-test@example.invalid",
+            "commit",
+            "-qam",
+            "0.2 left a definition behind",
+        ])
         .status()?;
     let config = f.vault.config()?;
     assert!(agent_runner::prompt_preview(&config).is_ok());

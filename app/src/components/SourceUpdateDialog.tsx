@@ -12,18 +12,29 @@ import {Checkbox} from "./ui/checkbox";
 import {Progress} from "./ui/progress";
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription,DialogFooter} from "./ui/dialog";
 import {ErrorNotice} from "./common";
+import {followSourceJob,type SourceJobOutcome} from "../lib/source-job";
 
 export function SourceUpdateDialog({id,t,onClose,onSaved}:{id:string;t:Text;onClose:()=>void;onSaved:()=>void}){
  const p=sourceMessages[t.locale as "ar"|"en"];
  const [reference,setReference]=useState("");const [report,setReport]=useState<SourceUpdateReport|null>(null);
  const [error,setError]=useState<CoreError|null>(null),[busy,setBusy]=useState(false),[committing,setCommitting]=useState(false),[allowRisky,setAllowRisky]=useState(false);
- const sourceId=useRef(""),active=useRef(true),cancelled=useRef(false),started=useRef(false);
+ const sourceId=useRef(""),active=useRef(true),cancelRequested=useRef(false),following=useRef(false),started=useRef(false);
  useEffect(()=>{active.current=true;if(!started.current){started.current=true;void run({id,dry_run:true});}return()=>{active.current=false;};},[id]);
- async function run(options:SourceUpdateOptions){setBusy(true);setError(null);cancelled.current=false;const job=crypto.randomUUID();sourceId.current=job;try{
+ // The cancel request is sent from the polling loop. If the engine refuses it
+ // because the update is already being saved, the loop keeps following the
+ // job, and a committed update refreshes the vault (0.7 item 24).
+ async function run(options:SourceUpdateOptions){setBusy(true);setError(null);cancelRequested.current=false;following.current=true;const job=crypto.randomUUID();sourceId.current=job;let outcome:SourceJobOutcome|null=null;try{
   await sourceApi.start(job,{action:"update",options});
-  while(active.current){const state=await sourceApi.status(job);if(!active.current||cancelled.current)return;setCommitting(state.committing);if(state.done){if(cancelled.current)return;if(state.error)throw state.error;const result=state.report as SourceUpdateReport;setReport(result);if(result.committed){onSaved();onClose();}return;}await new Promise(resolve=>setTimeout(resolve,100));}
- }catch(e){if(active.current&&!cancelled.current){setError(asError(e));setReport(null);}}finally{try{await sourceApi.cancel(job);}catch(e){if(active.current)setError(asError(e));}if(active.current){setBusy(false);setCommitting(false);}}}
- async function close(){if(committing)return;cancelled.current=true;try{const accepted=await sourceApi.cancel(sourceId.current);if(accepted)onClose();}catch(e){setError(asError(e));}}
+  outcome=await followSourceJob({status:()=>sourceApi.status(job),cancel:()=>sourceApi.cancel(job)},{active:()=>active.current,cancelRequested:()=>cancelRequested.current,wait:()=>new Promise(resolve=>setTimeout(resolve,100)),onStatus:state=>setCommitting(state.committing)});
+  if(!outcome||!active.current)return;
+  if(outcome.cancelled){onClose();return;}
+  if(outcome.status.error)throw outcome.status.error;
+  const result=outcome.status.report as SourceUpdateReport;
+  if(result.committed){onSaved();onClose();return;}
+  if(cancelRequested.current){onClose();return;}
+  setReport(result);
+ }catch(e){if(active.current){setError(asError(e));setReport(null);}}finally{following.current=false;if(!outcome){try{await sourceApi.cancel(job);}catch(e){if(active.current)setError(asError(e));}}if(active.current){setBusy(false);setCommitting(false);}}}
+ async function close(){if(committing)return;if(following.current){cancelRequested.current=true;return;}try{const accepted=await sourceApi.cancel(sourceId.current);if(accepted)onClose();}catch(e){setError(asError(e));}}
  function preview(){setAllowRisky(false);setReport(null);void run({id,reference:reference||undefined,dry_run:true});}
  function confirm(){if(report)void run({id,reference:reference||undefined,confirm:report.preview_token,allow_risky:allowRisky});}
  function details(value:SourceFileInfo|null){return value?<dl className="source-file-info"><dt>{value.kind==="directory"?t.locale==="ar"?"مجلد":"Directory":t.locale==="ar"?"ملف":"File"}</dt><dd><bdi dir="ltr">{p.mode}: {value.mode.toString(8)}{" "}<UiMark/>{" "}{value.bytes} {p.bytes}</bdi></dd>{value.content_hash&&<dd><bdi dir="ltr">{value.content_hash}</bdi></dd>}</dl>:<p>—</p>;}

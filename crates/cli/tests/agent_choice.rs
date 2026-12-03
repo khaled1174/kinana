@@ -378,7 +378,15 @@ fn auto_without_claude_on_this_computer_stops_with_a_visible_reason() {
         Command::new("git")
             .arg("-C")
             .arg(&s.vault)
-            .args(["commit", "-qam", "Enable Pi"])
+            .args([
+                "-c",
+                "user.name=Kinana Test",
+                "-c",
+                "user.email=kinana-test@example.invalid",
+                "commit",
+                "-qam",
+                "Enable Pi"
+            ])
             .status()
             .unwrap()
             .success()

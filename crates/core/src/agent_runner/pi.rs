@@ -18,8 +18,8 @@
 //!   its own code (`AGENT_CONNECTION_FAILED`), not as a tool breach.
 use super::{
     AgentOutcome, ClassificationRequest, EmptyDirectory, Limits, OUTPUT_LIMIT, ProcessFailure,
-    excluded_directories, invalid_proposal, proposal_schema, remaining_timeout, run_probe,
-    run_program,
+    excluded_directories, invalid_proposal, proposal_schema, remaining_timeout, run_probe_with,
+    run_program_env,
 };
 use crate::{ClassificationProposal, Error, PiSettings, Result, vault::Vault};
 use serde_json::Value;
@@ -30,6 +30,7 @@ use std::{
 };
 
 mod manifest;
+pub mod sandbox;
 
 /// Pi versions whose source was reviewed for the gate above. Any other
 /// version is "not reviewed" and is never given a prompt.
@@ -1216,7 +1217,336 @@ pub(super) struct Gate {
     trusted_path: std::ffi::OsString,
     cwd: EmptyDirectory,
     auth_locks: Vec<PathBuf>,
+    /// Set for a confirmed unreviewed version: every Pi invocation of this
+    /// gate runs inside the macOS sandbox (0.7).
+    isolated: Option<Isolated>,
     _agent_path: crate::executables::AgentPath,
+}
+
+/// How one Pi invocation starts: the trusted script itself, or for an
+/// unreviewed version node running the script inside the sandbox, with the
+/// sandbox's environment on top of the usual one.
+pub(super) struct Launch {
+    pub(super) program: PathBuf,
+    pub(super) args: Vec<String>,
+    pub(super) env: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
+    // Keep a non-networked invocation's disposable temp alive until it exits.
+    _offline_tmp: Option<PiTemp>,
+}
+
+impl Gate {
+    /// `args` for Pi, started the way this gate allows. `proxy` is the port
+    /// of Kinana's proxy for the one run that may reach `provider`; an
+    /// isolated Pi keeps only that provider's key variables then.
+    pub(super) fn launch(
+        &self,
+        args: &[String],
+        proxy: Option<u16>,
+        provider: Option<&str>,
+    ) -> std::result::Result<Launch, Closed> {
+        let Some(isolated) = &self.isolated else {
+            return Ok(Launch {
+                program: self.executable.clone(),
+                args: args.to_vec(),
+                env: Vec::new(),
+                _offline_tmp: None,
+            });
+        };
+        let unusable = || {
+            closed(
+                "PI_SANDBOX_CHECK_FAILED",
+                "A path of this Pi run cannot be written into the macOS sandbox profile. Pi was not started and was sent no text.",
+            )
+        };
+        let mut paths = isolated.paths.clone();
+        // The version probe and model list receive the offline environment.
+        // Their writable directory must never be the provider run's directory.
+        let offline_tmp = if proxy.is_none() {
+            let parent = paths.tmp.parent().ok_or_else(unusable)?;
+            let tmp = PiTemp::create(parent)
+                .map_err(|detail| closed("PI_SANDBOX_CHECK_FAILED", detail))?;
+            paths.tmp.clone_from(&tmp.0);
+            Some(tmp)
+        } else {
+            None
+        };
+        let (program, prefix) = sandbox::command(&paths, proxy).ok_or_else(unusable)?;
+        let mut all = prefix
+            .into_iter()
+            .map(|arg| arg.into_string().ok())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(unusable)?;
+        all.push(isolated.script.to_str().ok_or_else(unusable)?.to_owned());
+        all.extend(args.iter().cloned());
+        Ok(Launch {
+            program,
+            args: all,
+            env: sandbox::environment(
+                std::env::vars_os().map(|(name, _)| name),
+                &paths.tmp,
+                proxy,
+                provider,
+            ),
+            _offline_tmp: offline_tmp,
+        })
+    }
+
+    /// Before each Pi invocation: a reviewed package still matches its pins
+    /// and version, an isolated one still hashes to what the user confirmed.
+    fn require_unchanged(&self) -> std::result::Result<(), Closed> {
+        if self.isolated.is_none() {
+            return require_same_package(&self.executable, &self.version);
+        }
+        match &self.isolated {
+            Some(isolated)
+                if package_digest(&isolated.paths.pi_root).as_deref()
+                    != Some(isolated.digest.as_str()) =>
+            {
+                Err(closed(
+                    "PI_CONFIRMATION_CHANGED",
+                    "Pi changed after the run was confirmed. Preview the selection and confirm again.",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What a confirmed unreviewed Pi runs with: the sandbox's paths, the
+/// script node runs, and what the package hashed to when the gate opened.
+pub(super) struct Isolated {
+    paths: sandbox::Paths,
+    script: PathBuf,
+    digest: String,
+    _tmp: PiTemp,
+}
+
+/// A private writable directory, removed when its run or offline launch ends.
+struct PiTemp(PathBuf);
+
+impl PiTemp {
+    fn create(parent: &Path) -> std::result::Result<Self, &'static str> {
+        use std::os::unix::fs::DirBuilderExt;
+        let parent =
+            std::fs::canonicalize(parent).map_err(|_| "its temp folder could not be resolved")?;
+        let nonce = super::random_nonce().map_err(|_| "a random name could not be made")?;
+        let path = parent.join(format!("pi-tmp-{nonce}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|_| "its temp folder could not be made")?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PiTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Where a passed sandbox self-check is remembered, beside the index.
+pub const SANDBOX_CHECK_FILE: &str = "pi-sandbox-check.json";
+
+/// An installed Pi package whose version was not reviewed, laid out like
+/// the reviewed ones (the trusted `pi` resolves to `dist/bundle/cli.js`).
+struct Unreviewed {
+    script: PathBuf,
+    root: PathBuf,
+    version: String,
+}
+
+fn unreviewed_package(executable: &Path) -> Option<Unreviewed> {
+    let script = std::fs::canonicalize(executable).ok()?;
+    for directory in script.ancestors().skip(1).take(5) {
+        let Ok(text) = std::fs::read_to_string(directory.join("package.json")) else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text).ok()?;
+        if value.get("name").and_then(Value::as_str) != Some(PACKAGE_NAME) {
+            continue;
+        }
+        let version = value.get("version").and_then(Value::as_str)?;
+        if REVIEWED_VERSIONS.contains(&version)
+            || unreviewed_version_message(version).is_none()
+            || script != directory.join(manifest::BIN)
+        {
+            return None;
+        }
+        let root = directory.to_path_buf();
+        let version = version.to_owned();
+        return Some(Unreviewed {
+            script,
+            root,
+            version,
+        });
+    }
+    None
+}
+
+/// BLAKE3 over `package.json` and every file under `dist/bundle`, by
+/// relative path; `None` if a link is found or a file cannot be read.
+fn package_digest(root: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(root.join(manifest::TREE)).follow_links(false) {
+        let entry = entry.ok()?;
+        if entry.file_type().is_symlink() {
+            return None;
+        }
+        if entry.file_type().is_file() {
+            files.push(entry.path().strip_prefix(root).ok()?.to_path_buf());
+        }
+    }
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for relative in std::iter::once(PathBuf::from("package.json")).chain(files) {
+        hasher.update(relative.to_str()?.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(blake3::hash(&std::fs::read(root.join(&relative)).ok()?).as_bytes());
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// The warning shown before an unreviewed Pi runs (proposal, section 6,
+/// condition 4): what the sandbox prevents and what it cannot.
+pub fn unreviewed_warning(version: &str) -> String {
+    format!(
+        "Pi {version} was not reviewed. It runs isolated: it cannot run commands, write, or read outside its own files. But it reads your Pi sign-in data and can send it to the provider's address."
+    )
+}
+
+/// The `host:443` targets the proxy may open for `provider` (the fixed
+/// table, condition 3). Debug builds and the desktop test build only: the
+/// tests' fake provider on 127.0.0.1 replaces the table through
+/// KINANA_TEST_PI_PROVIDER_TARGETS (`provider=host:port`); a signed release
+/// build never reads it.
+pub(crate) fn provider_targets(provider: &str) -> Option<Vec<(String, u16)>> {
+    #[cfg(any(debug_assertions, feature = "test-pi-manifest"))]
+    if let Some(value) = std::env::var_os("KINANA_TEST_PI_PROVIDER_TARGETS") {
+        let value = value.to_str()?.to_owned();
+        let (name, target) = value.split_once('=')?;
+        let (host, port) = target.rsplit_once(':')?;
+        let port = port.parse().ok()?;
+        return (name == provider).then(|| vec![(host.to_owned(), port)]);
+    }
+    sandbox::provider_hosts(provider)
+        .map(|hosts| hosts.iter().map(|host| ((*host).to_owned(), 443)).collect())
+}
+
+fn not_in_table(version: &str, provider: &str) -> Closed {
+    closed(
+        "PI_PROVIDER_NOT_IN_TABLE",
+        format!(
+            "Pi {version} is pending review, and the provider {} is not in Kinana's table of provider addresses, so it cannot run isolated. Pi was not started and was sent no text.",
+            crate::catalog::printable(provider)
+                .chars()
+                .take(64)
+                .collect::<String>()
+        ),
+    )
+}
+
+fn confirmation_required(version: &str) -> Closed {
+    closed(
+        "PI_UNREVIEWED_CONFIRMATION_REQUIRED",
+        format!(
+            "{} Confirm to run it isolated (CLI: --pi-unreviewed {version}). Pi was not started and was sent no text.",
+            unreviewed_warning(version)
+        ),
+    )
+}
+
+/// The four conditions for an unreviewed version (owner, 2026-11-29,
+/// question 1), checked before Pi is given anything: macOS and
+/// sandbox-exec, node started directly (not the `pi` script), the self-check
+/// with that node and this profile, then the user's confirmation of this
+/// exact version. The provider table is checked by the caller that knows
+/// the provider. Any condition missing keeps `refusal`, today's answer.
+fn isolate(
+    vault: &Vault,
+    unreviewed: Unreviewed,
+    accepted: Option<&str>,
+    agent_path: &crate::executables::AgentPath,
+    cwd: &Path,
+    refusal: Closed,
+) -> std::result::Result<Isolated, Closed> {
+    if !sandbox::available() {
+        return Err(refusal);
+    }
+    let Some(node) = agent_path
+        .private_directory()
+        .and_then(|directory| std::fs::canonicalize(directory.join("node")).ok())
+    else {
+        return Err(refusal);
+    };
+    let version = unreviewed.version.clone();
+    let (Some(tmp_root), Some(state)) = (cwd.parent(), vault.index_path.parent()) else {
+        return Err(refusal);
+    };
+    let checked = sandbox::self_check(
+        &node,
+        &unreviewed.root,
+        tmp_root,
+        &state.join(SANDBOX_CHECK_FILE),
+    );
+    // Debug builds and the desktop test build only: the tests make the
+    // check fail to prove the refusal comes back. It can only refuse more.
+    #[cfg(any(debug_assertions, feature = "test-pi-manifest"))]
+    let checked = if std::env::var_os("KINANA_TEST_PI_SANDBOX_CHECK_FAIL").is_some() {
+        Err("failed for the test".to_string())
+    } else {
+        checked
+    };
+    if let Err(detail) = checked {
+        return Err(closed(
+            "PI_SANDBOX_CHECK_FAILED",
+            format!(
+                "Pi {version} is pending review, and Kinana's check of the macOS sandbox failed ({detail}), so it cannot run isolated. Pi was not started and was sent no text."
+            ),
+        ));
+    }
+    if accepted != Some(version.as_str()) {
+        return Err(confirmation_required(&version));
+    }
+    let unusable = |what: &str| {
+        closed(
+            "PI_SANDBOX_CHECK_FAILED",
+            format!(
+                "Pi {version} cannot run isolated: {what}. Pi was not started and was sent no text."
+            ),
+        )
+    };
+    let digest = package_digest(&unreviewed.root)
+        .ok_or_else(|| unusable("its package files could not be read"))?;
+    let agent_dir = agent_directory(
+        std::env::var_os("PI_CODING_AGENT_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cwd,
+    )
+    .ok()
+    .and_then(|directory| sandbox::real(&directory))
+    .ok_or_else(|| unusable("Pi's agent folder could not be resolved"))?;
+    let guard = PiTemp::create(tmp_root).map_err(unusable)?;
+    let paths = sandbox::Paths {
+        node,
+        pi_root: sandbox::real(&unreviewed.root)
+            .ok_or_else(|| unusable("its package could not be resolved"))?,
+        agent_dir,
+        task_dir: sandbox::real(cwd)
+            .ok_or_else(|| unusable("its working folder could not be resolved"))?,
+        tmp: guard.0.clone(),
+    };
+    if sandbox::profile(&paths, true).is_none() {
+        return Err(unusable(
+            "a path cannot be written into the sandbox profile",
+        ));
+    }
+    Ok(Isolated {
+        paths,
+        script: unreviewed.script,
+        digest,
+        _tmp: guard,
+    })
 }
 
 /// Why the gate stayed closed: a fixed code, the CLI text, and the places
@@ -1316,9 +1646,30 @@ pub(crate) fn plan_model(
     vault: &Vault,
     existing: &[crate::SkillRecord],
     settings: &PiSettings,
+    unreviewed: Option<&str>,
 ) -> std::result::Result<ModelPlan, Closed> {
     let TrustedPi { executable, .. } = trusted_pi(vault, existing)?;
-    let version = reviewed_package(&executable)?;
+    let version = match reviewed_package(&executable) {
+        Ok(version) => version,
+        // 0.7: an unreviewed version on macOS, for a provider in Kinana's
+        // table, with this exact version confirmed. The gate checks the
+        // sandbox itself before Pi starts.
+        Err(refusal) => {
+            let Some(package) = unreviewed_package(&executable) else {
+                return Err(refusal);
+            };
+            if !sandbox::available() {
+                return Err(refusal);
+            }
+            if provider_targets(&settings.provider).is_none() {
+                return Err(not_in_table(&package.version, &settings.provider));
+            }
+            if unreviewed != Some(package.version.as_str()) {
+                return Err(confirmation_required(&package.version));
+            }
+            package.version
+        }
+    };
     let model = resolved_model(&version, settings).ok_or_else(|| {
         closed(
             "INVALID_PI_SETTINGS",
@@ -1347,6 +1698,7 @@ pub(super) fn open_gate(
     deadline: Instant,
     control: Option<&crate::classify::ClassifyControl>,
     expected_version: Option<&str>,
+    unreviewed: Option<&str>,
 ) -> std::result::Result<Gate, Closed> {
     let TrustedPi {
         plan,
@@ -1378,7 +1730,19 @@ pub(super) fn open_gate(
     };
     // The pinned files first: nothing of an unreviewed package runs, not
     // even its version probe (owner, 2026-11-18).
-    let package = reviewed_package(&executable)?;
+    // 0.7: an unreviewed version runs only isolated, after its conditions
+    // and the user's confirmation ([`isolate`]); otherwise today's refusal.
+    let (package, isolated) = match reviewed_package(&executable) {
+        Ok(package) => (package, None),
+        Err(refusal) => match unreviewed_package(&executable) {
+            Some(found) => {
+                let version = found.version.clone();
+                let isolated = isolate(vault, found, unreviewed, &agent_path, &cwd.path, refusal)?;
+                (version, Some(isolated))
+            }
+            None => return Err(refusal),
+        },
+    };
     if expected_version.is_some_and(|version| version != package) {
         return Err(closed(
             "PI_CONFIRMATION_CHANGED",
@@ -1423,20 +1787,55 @@ pub(super) fn open_gate(
         &cwd.path,
     )
     .unwrap_or_default();
-    let version = run_probe(
-        &executable,
-        &["--version".into()],
-        &cwd.path,
-        deadline,
-        &trusted_path,
-        control,
+    let probe = Gate {
+        version: package.clone(),
+        executable: executable.clone(),
+        trusted_path: trusted_path.clone(),
+        cwd,
+        auth_locks: Vec::new(),
+        isolated,
+        _agent_path: agent_path,
+    };
+    let version = probe.launch(&["--version".into()], None, None).ok().map_or(
+        Err(ProcessFailure::Spawn),
+        |launch| {
+            run_probe_with(
+                &launch.program,
+                &launch.args,
+                &probe.cwd.path,
+                deadline,
+                &trusted_path,
+                control,
+                &launch.env,
+            )
+        },
     );
+    let Gate {
+        cwd,
+        isolated,
+        _agent_path: agent_path,
+        ..
+    } = probe;
     let version = match version {
         Ok(output) if output.status.success() => String::from_utf8(output.stdout).ok(),
         _ => None,
     };
     // Both must agree: the installed package and what the program reports.
-    match version.as_deref().map(reviewed_version) {
+    // An isolated, unreviewed version must report exactly its package's
+    // version; a reviewed one must be in the reviewed list.
+    let reported = |stdout: &str| {
+        if isolated.is_some() {
+            let shown = stdout.trim();
+            if shown == package {
+                Ok(shown.to_owned())
+            } else {
+                Err(crate::catalog::printable(shown).chars().take(40).collect())
+            }
+        } else {
+            reviewed_version(stdout)
+        }
+    };
+    match version.as_deref().map(reported) {
         Some(Ok(reported)) if package == reported => {}
         Some(Ok(_)) => {
             return Err(closed(
@@ -1471,6 +1870,7 @@ pub(super) fn open_gate(
         trusted_path,
         cwd,
         auth_locks,
+        isolated,
         _agent_path: agent_path,
     })
 }
@@ -1625,10 +2025,10 @@ fn parse_model_list(version: &str, stdout: &str) -> Option<(Vec<PiProvider>, usi
 /// `pi --list-models` behind the same checks as a classification (trusted
 /// executable and PATH, pinned 1.5.2 package, no `APPEND_SYSTEM.md`, version
 /// probe). It sends no text and calls no model; Kinana reads no file of Pi's.
-pub fn list_models(vault: &Vault) -> Result<PiModelList> {
+pub fn list_models(vault: &Vault, unreviewed: Option<&str>) -> Result<PiModelList> {
     let existing = vault.records()?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    let gate = open_gate(vault, &existing, deadline, None, None)
+    let gate = open_gate(vault, &existing, deadline, None, None, unreviewed)
         .map_err(|c| Error::new(&c.code, c.message))?;
     let Some(timeout) = remaining_timeout(deadline, Duration::from_secs(45)) else {
         return Err(Error::new(
@@ -1636,14 +2036,22 @@ pub fn list_models(vault: &Vault) -> Result<PiModelList> {
             "Pi's model list timed out.",
         ));
     };
-    require_same_package(&gate.executable, &gate.version)
+    gate.require_unchanged()
         .map_err(|c| Error::new(&c.code, c.message))?;
-    let output = run_program(
-        &gate.executable,
-        &LIST_ARGUMENTS
-            .iter()
-            .map(|arg| (*arg).to_owned())
-            .collect::<Vec<_>>(),
+    // An isolated list has no network at all: `--offline`, and no proxy.
+    let launch = gate
+        .launch(
+            &LIST_ARGUMENTS
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>(),
+            None,
+            None,
+        )
+        .map_err(|c| Error::new(&c.code, c.message))?;
+    let output = run_program_env(
+        &launch.program,
+        &launch.args,
         &gate.cwd.path,
         Vec::new(),
         Limits {
@@ -1655,6 +2063,7 @@ pub fn list_models(vault: &Vault) -> Result<PiModelList> {
         &gate.trusted_path,
         None,
         &gate.auth_locks,
+        &launch.env,
     )
     .map_err(|failure| {
         Error::new(
@@ -1688,6 +2097,16 @@ pub fn list_models(vault: &Vault) -> Result<PiModelList> {
         providers,
         skipped_rows,
     })
+}
+
+/// Pi's output limit for one classification run (item 44, option 1, owner
+/// 2026-12-02). In `--mode json` Pi repeats the whole request three times
+/// (the user message's start and end, and `agent_end`'s list), so the limit
+/// is an allowance for the answer, as large as Claude's whole limit, plus
+/// three times the request. The request is known before Pi starts. Claude's
+/// limit stays [`OUTPUT_LIMIT`], and stderr stays bounded by it too.
+pub(super) fn output_limit(request: usize) -> usize {
+    OUTPUT_LIMIT.saturating_add(request.saturating_mul(3))
 }
 
 pub(super) fn classify_pi(
@@ -1725,8 +2144,18 @@ pub(super) fn classify_pi(
             ));
         }
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let gate = match open_gate(vault, existing, deadline, control, Some(&planned.version)) {
+    // What is left of the skill's budget after Claude under `auto` (item 22).
+    let deadline = request
+        .deadline
+        .unwrap_or_else(|| Instant::now() + super::skill_timeout());
+    let gate = match open_gate(
+        vault,
+        existing,
+        deadline,
+        control,
+        Some(&planned.version),
+        request.pi_unreviewed,
+    ) {
         Ok(gate) => gate,
         Err(closed) => {
             refused(&mut outcome, &closed.code, closed.message);
@@ -1734,7 +2163,31 @@ pub(super) fn classify_pi(
             return Ok(outcome);
         }
     };
-    let (executable, trusted_path, cwd, auth_locks) = (
+    // An isolated run reaches the provider only through Kinana's proxy, and
+    // the proxy only the provider's hosts in Kinana's table (condition 3).
+    let proxy = match &gate.isolated {
+        None => None,
+        Some(_) => {
+            let Some(targets) = provider_targets(&planned.model.provider) else {
+                let closed = not_in_table(&gate.version, &planned.model.provider);
+                refused(&mut outcome, &closed.code, closed.message);
+                return Ok(outcome);
+            };
+            match sandbox::Proxy::start(targets) {
+                Ok(proxy) => Some(proxy),
+                Err(_) => {
+                    refused(
+                        &mut outcome,
+                        "PI_SANDBOX_CHECK_FAILED",
+                        "Kinana's provider proxy could not be started. Pi was not started and was sent no text."
+                            .into(),
+                    );
+                    return Ok(outcome);
+                }
+            }
+        }
+    };
+    let (_executable, trusted_path, cwd, auth_locks) = (
         &gate.executable,
         &gate.trusted_path,
         &gate.cwd,
@@ -1765,7 +2218,7 @@ pub(super) fn classify_pi(
             );
             return Ok(outcome);
         }
-        let Some(timeout) = remaining_timeout(deadline, Duration::from_secs(120)) else {
+        let Some(timeout) = remaining_timeout(deadline, super::skill_timeout()) else {
             refused(
                 &mut outcome,
                 ProcessFailure::Timeout.code(),
@@ -1773,7 +2226,7 @@ pub(super) fn classify_pi(
             );
             return Ok(outcome);
         };
-        if let Err(closed) = require_same_package(executable, &planned.version) {
+        if let Err(closed) = gate.require_unchanged() {
             refused(&mut outcome, &closed.code, closed.message);
             return Ok(outcome);
         }
@@ -1785,21 +2238,33 @@ pub(super) fn classify_pi(
                 "Pi settings changed; preview and confirm the destination again",
             ));
         }
-        outcome.attempts = attempt;
-        let output = match run_program(
-            executable,
+        let launch = match gate.launch(
             &args,
+            proxy.as_ref().map(sandbox::Proxy::port),
+            Some(&planned.model.provider),
+        ) {
+            Ok(launch) => launch,
+            Err(closed) => {
+                refused(&mut outcome, &closed.code, closed.message);
+                return Ok(outcome);
+            }
+        };
+        outcome.attempts = attempt;
+        let output = match run_program_env(
+            &launch.program,
+            &launch.args,
             &cwd.path,
             prompt.as_bytes().to_vec(),
             Limits {
                 timeout,
-                output: OUTPUT_LIMIT,
+                output: output_limit(prompt.len()),
                 init_gate: false,
                 pi_gate: true,
             },
             trusted_path,
             control,
             auth_locks,
+            &launch.env,
         ) {
             Ok(output) => output,
             Err(ProcessFailure::Stop(code, message)) => {
@@ -1840,6 +2305,17 @@ pub(super) fn classify_pi(
                 outcome.stop = Some(known_stop(code, settings));
                 return Ok(outcome);
             }
+            // A known reason in Pi's answer counts as well; any proposal
+            // from a failed exit is still never used.
+            if opened_with_system(&output.stdout)
+                && let Err(error) = std::str::from_utf8(&output.stdout)
+                    .map_err(|_| invalid_proposal("stdout: UTF-8 is required"))
+                    .and_then(|text| parse_output(text, &allowed))
+                && KNOWN_STOPS.contains(&error.code.as_str())
+            {
+                outcome.stop = Some(known_stop(&error.code, settings));
+                return Ok(outcome);
+            }
             refused(
                 &mut outcome,
                 "AGENT_EXIT_FAILED",
@@ -1862,7 +2338,8 @@ pub(super) fn classify_pi(
             .map_err(|_| invalid_proposal("stdout: UTF-8 is required"))
             .and_then(|text| parse_output(&text, &allowed));
         match parsed {
-            Ok(proposal) => {
+            Ok(mut proposal) => {
+                super::resolve_overlaps(id, existing, &mut proposal);
                 outcome.proposal = Some(proposal);
                 outcome.classified_by = "pi".into();
                 outcome.reason_code = None;
@@ -1910,6 +2387,99 @@ pub(super) fn classify_pi(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn isolated_probe_and_connection_use_separate_temp_directories() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // Inspect the commands Kinana would launch. No sandbox, process,
+        // network listener, account or provider is needed.
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-pi-temp-test-{}",
+            super::super::random_nonce().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let _fixture = PiTemp(root.clone());
+        let vault = Vault::new(root.join("vault"), root.join("state/index"));
+        let cwd = EmptyDirectory::create(&vault, &[]).unwrap();
+        let tmp = cwd.path.parent().unwrap().join("pi-tmp-fixture");
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
+        let script = root.join("pi.js");
+        std::fs::write(&script, "fixture").unwrap();
+        let agent_path = crate::executables::agent_path(
+            &crate::executables::SearchPlan::current(),
+            &script,
+            None,
+            &[],
+        )
+        .unwrap();
+        let gate = Gate {
+            version: "fixture".into(),
+            executable: script.clone(),
+            trusted_path: agent_path.path.clone(),
+            isolated: Some(Isolated {
+                paths: sandbox::Paths {
+                    node: root.join("node"),
+                    pi_root: root.join("package"),
+                    agent_dir: root.join("agent"),
+                    task_dir: cwd.path.clone(),
+                    tmp: tmp.clone(),
+                },
+                script,
+                digest: String::new(),
+                _tmp: PiTemp(tmp),
+            }),
+            cwd,
+            auth_locks: Vec::new(),
+            _agent_path: agent_path,
+        };
+
+        let bound_tmp = |launch: &Launch| {
+            let defined = launch
+                .args
+                .windows(2)
+                .find_map(|arg| {
+                    (arg[0] == "-D")
+                        .then(|| arg[1].strip_prefix("TMP="))
+                        .flatten()
+                })
+                .expect("sandbox temp binding");
+            let path = Path::new(defined);
+            assert!(
+                launch
+                    .env
+                    .contains(&("TMPDIR".into(), Some(path.as_os_str().to_owned())))
+            );
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            path.to_owned()
+        };
+        let prepare = |args: &[String], proxy, provider| {
+            gate.launch(args, proxy, provider)
+                .unwrap_or_else(|error| panic!("{}", error.message))
+        };
+        let probe = prepare(&["--version".into()], None, None);
+        let probe_tmp = bound_tmp(&probe);
+        assert!(probe_tmp.is_dir());
+        drop(probe);
+        let run = prepare(&["-p".into()], Some(12345), Some("openai"));
+        let run_tmp = bound_tmp(&run);
+        assert_ne!(
+            probe_tmp, run_tmp,
+            "the version probe must have its own temp directory"
+        );
+        assert_eq!(probe_tmp.parent(), run_tmp.parent());
+        assert!(
+            !probe_tmp.exists(),
+            "dispose of probe temp before the provider phase"
+        );
+        assert!(std::fs::read_dir(&run_tmp).unwrap().next().is_none());
+        drop(run);
+        drop(gate);
+        assert!(!run_tmp.exists());
+    }
 
     /// The recording script runs Pi with exactly the gate's flags.
     #[test]

@@ -294,6 +294,52 @@ impl From<StoredAudit> for Audit {
                 finding.excerpt = None;
             }
         }
+        // The stored version is only a claim: each excerpt is tested again.
+        for finding in &mut stored.details {
+            if finding
+                .excerpt
+                .as_deref()
+                .is_some_and(|text| crate::audit::excerpt_withheld(text, &finding.rule))
+            {
+                finding.excerpt = None;
+            }
+            // Its forms too: a stored form is shown only when it is one the
+            // audit itself gives.
+            finding
+                .forms
+                .retain(|form| crate::audit::stored_form_shown(form));
+            // And its other stored text: a rule or reason code (fixed words
+            // the audit gives) that A1 withholds is read as empty, and so is
+            // a path holding a value A1 hides; never shown as stored.
+            for text in [&mut finding.rule, &mut finding.reason_code] {
+                if crate::audit::may_reveal_secret(text) {
+                    text.clear();
+                }
+            }
+            if crate::audit::stored_path_withheld(&finding.path.to_string_lossy()) {
+                finding.path = PathBuf::new();
+            }
+            // Its strength and level are words the audit gives; any other
+            // stored text is read as empty, like a withheld rule.
+            if !matches!(finding.strength.as_str(), "strong" | "weak") {
+                finding.strength.clear();
+            }
+            if !matches!(finding.level.as_str(), "risky" | "review") {
+                finding.level.clear();
+            }
+        }
+        // The audit's level likewise: any other stored text is read as a
+        // missing level is, "unscanned".
+        if !matches!(
+            stored.level.as_str(),
+            "clean" | "review" | "risky" | "unscanned"
+        ) {
+            stored.level = unscanned();
+        }
+        // The top-level reasons ("path: reason") likewise are dropped.
+        stored
+            .findings
+            .retain(|reason| !crate::audit::stored_path_withheld(reason));
         Self {
             rules_version: stored.rules_version,
             details: stored.details,
@@ -813,6 +859,15 @@ pub struct ClassifyOptions {
     /// ([`PiConfirmation::token`]). Without it `auto` stops before its first
     /// Pi call with `PI_CONFIRMATION_REQUIRED`.
     pub pi_confirmation: Option<String>,
+    /// 0.7: the unreviewed Pi version the user confirmed to run isolated
+    /// on macOS (`--pi-unreviewed <version>`). Without it such a version is
+    /// refused as before; with it the gate still checks every condition.
+    pub pi_unreviewed: Option<String>,
+    /// 02 (owner, 2026-12-02), desktop only: the user approved Pi for the
+    /// remaining skills of a stopped `auto` run («وافق وصنّف عبر Pi»). With
+    /// the matching [`ClassifyOptions::pi_confirmation`] those skills go to
+    /// Pi directly: Claude is not started in this run. The CLI never sets it.
+    pub pi_resume: bool,
 }
 impl Default for ClassifyOptions {
     fn default() -> Self {
@@ -830,6 +885,8 @@ impl Default for ClassifyOptions {
             claude_effort: None,
             claude_events: false,
             pi_confirmation: None,
+            pi_unreviewed: None,
+            pi_resume: false,
         }
     }
 }
@@ -982,6 +1039,17 @@ pub struct TokenEstimate {
     /// contract omits this field; its direct Pi runs have no desktop preview.
     #[serde(default, skip_serializing)]
     pub direct_pi: Option<PiConfirmation>,
+    /// 03 (owner, 2026-12-02), desktop preview only like `direct_pi`: one
+    /// digest of every request a Claude or `auto` run would send, so an
+    /// edit that keeps the estimated cost still changes the confirmation.
+    /// The CLI Estimate contract omits it.
+    #[serde(default, skip_serializing)]
+    pub prompt_digest: Option<String>,
+    /// 03, desktop preview only: whether descriptions are approved after
+    /// the run (`auto_approve_descriptions`), as the preview read it. A
+    /// start under another setting is refused and previewed again.
+    #[serde(default, skip_serializing)]
+    pub auto_approve: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildItem {

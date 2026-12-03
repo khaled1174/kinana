@@ -10,14 +10,14 @@ type Identity = (u64, [u8; 16]);
 type Identity = ();
 
 #[cfg(unix)]
-fn identity(path: &Path) -> io::Result<Identity> {
+pub(crate) fn identity(path: &Path) -> io::Result<Identity> {
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(path)?;
     Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn identity(path: &Path) -> io::Result<Identity> {
+pub(crate) fn identity(path: &Path) -> io::Result<Identity> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     #[repr(C)]
     struct FileIdInfo {
@@ -57,7 +57,7 @@ fn identity(path: &Path) -> io::Result<Identity> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity(_path: &Path) -> io::Result<Identity> {
+pub(crate) fn identity(_path: &Path) -> io::Result<Identity> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -73,14 +73,26 @@ impl<'a> Directory<'a> {
     }
 
     pub(crate) fn matches(&self, root: &Path) -> Result<bool> {
-        self.compare(root, false)
+        self.compare(root, false, false)
     }
 
     pub(crate) fn within(&self, root: &Path) -> Result<bool> {
-        self.compare(root, true)
+        self.compare(root, true, false)
     }
 
-    fn compare(&self, root: &Path, descendants: bool) -> Result<bool> {
+    /// Membership in a recorded import source. A source that cannot be
+    /// inspected (for example permission denied) keeps only the name
+    /// comparison, so it cannot block activation for unrelated projects.
+    pub(crate) fn within_source(&self, source: &Path) -> Result<bool> {
+        self.compare(source, true, true)
+    }
+
+    fn compare(
+        &self,
+        root: &Path,
+        descendants: bool,
+        name_only_if_unreadable: bool,
+    ) -> Result<bool> {
         if self.path == root || (descendants && self.path.starts_with(root)) {
             return Ok(true);
         }
@@ -88,10 +100,11 @@ impl<'a> Directory<'a> {
             Ok(id) if descendants => Ok(self.ancestors.contains(&id)),
             Ok(id) => Ok(self.ancestors.first() == Some(&id)),
             Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
+                if name_only_if_unreadable
+                    || matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
             {
                 Ok(false)
             }

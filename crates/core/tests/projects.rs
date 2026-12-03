@@ -431,3 +431,148 @@ fn former_source_with_a_non_directory_ancestor_allows_an_unrelated_project() {
     );
     assert_eq!(tree(&f.root), before);
 }
+
+/// X1: a recorded source that cannot be inspected (its parent is chmod 000)
+/// falls back to the name comparison and does not block an unrelated project.
+#[cfg(unix)]
+#[test]
+fn unreadable_former_source_allows_an_unrelated_project() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let f = Fixture::new();
+    let parent = f.root.join("locked");
+    let source = parent.join("other-skill");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: other-skill\ndescription: Another reference\n---\nOther.",
+    )
+    .unwrap();
+    import::add(
+        &f.vault,
+        source.to_str().unwrap(),
+        &f.root.join("scratch"),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Restore(parent.clone());
+    if fs::metadata(&source).is_ok() {
+        eprintln!("skipped: permissions are not enforced (running as root)");
+        return;
+    }
+    let preview = projects::preview(&f.vault, &f.root, &f.request("claude", "copy"));
+    assert!(
+        preview.as_ref().is_ok_and(|p| p.changed),
+        "{:?}",
+        preview.err()
+    );
+    let opts = kinana_core::ActivateOptions {
+        project: f.project.clone(),
+        home: f.root.join("home"),
+        selections: vec!["test-reference".into()],
+        agent: "claude".into(),
+        mode: "copy".into(),
+        include_secondary: vec![],
+        dry_run: true,
+    };
+    let activation = kinana_core::activate::activate(&f.vault, &opts);
+    assert!(activation.is_ok(), "{:?}", activation.err());
+    // A project named inside the unreadable source is still refused by name.
+    let inside = Request::Use {
+        project: source.clone(),
+        selections: vec!["test-reference".into()],
+        agent: "claude".into(),
+        mode: "copy".into(),
+        include_secondary: vec![],
+    };
+    assert!(projects::preview(&f.vault, &f.root, &inside).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn one_project_that_cannot_be_inspected_does_not_hide_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let f = Fixture::new();
+    let healthy = f.root.join("healthy");
+    fs::create_dir_all(healthy.join(".claude/skills")).unwrap();
+    let closed = f.project.join(".claude");
+    fs::create_dir_all(closed.join("skills")).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Restore(closed.clone());
+    let listed = projects::list(&f.vault, &[healthy.clone(), f.project.clone()])
+        .expect("a project that cannot be inspected must not fail the whole list");
+    assert_eq!(listed.len(), 2);
+    let healthy = listed.iter().find(|p| p.path == healthy).unwrap();
+    assert!(healthy.warnings.is_empty(), "{:?}", healthy.warnings);
+    let closed = listed.iter().find(|p| p.path == f.project).unwrap();
+    assert!(!closed.warnings.is_empty());
+}
+
+/// 46 (cross-review): an item inside a project's agent skill folder whose
+/// metadata cannot be read (the folder can be listed but not searched,
+/// mode 0444) is a warning on that project; the project's other folders and
+/// the other projects are still listed.
+#[cfg(unix)]
+#[test]
+fn project_item_whose_metadata_cannot_be_read_is_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let f = Fixture::new();
+    let healthy = f.root.join("healthy");
+    fs::create_dir_all(healthy.join(".claude/skills")).unwrap();
+    let listed_only = f.project.join(".claude/skills");
+    fs::create_dir_all(listed_only.join("hidden-item")).unwrap();
+    let local = f.project.join(".cursor/skills/cursor-local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(
+        local.join("SKILL.md"),
+        "---\nname: cursor-local\ndescription: A local cursor skill\n---\nLocal.\n",
+    )
+    .unwrap();
+    fs::set_permissions(&listed_only, fs::Permissions::from_mode(0o444)).unwrap();
+    let _restore = Restore(listed_only.clone());
+    if fs::symlink_metadata(listed_only.join("hidden-item")).is_ok() {
+        eprintln!("skipped: permissions are not enforced (running as root)");
+        return;
+    }
+    assert!(fs::read_dir(&listed_only).is_ok());
+    let listed = projects::list(&f.vault, &[healthy.clone(), f.project.clone()])
+        .expect("an item whose metadata cannot be read must not fail the whole list");
+    assert_eq!(listed.len(), 2);
+    let healthy = listed.iter().find(|p| p.path == healthy).unwrap();
+    assert!(healthy.warnings.is_empty(), "{:?}", healthy.warnings);
+    let project = listed.iter().find(|p| p.path == f.project).unwrap();
+    assert!(
+        project
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("permission denied")),
+        "{:?}",
+        project.warnings
+    );
+    assert!(
+        project
+            .local
+            .iter()
+            .any(|l| l.agent == "cursor" && l.entry.path == local),
+        "the project's other folders were not inspected: {:?}",
+        project.local
+    );
+}

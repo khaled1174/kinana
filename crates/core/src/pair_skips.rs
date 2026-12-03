@@ -101,6 +101,7 @@ pub fn restore(vault: &Vault, left: &str, right: &str) -> Result<()> {
 
 fn update(vault: &Vault, change: impl FnOnce(&mut BTreeMap<String, Record>)) -> Result<()> {
     let path = location(vault)?;
+    let _writing = local_state::writing(vault, FILE_PREFIX)?;
     let prior = local_state::read(&path)?;
     let mut records = match &prior {
         Some(snapshot) => decode(snapshot)?,

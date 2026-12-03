@@ -6,7 +6,10 @@
 use crate::{Audit, AuditFinding, Error, Result, hash};
 mod environment;
 mod evidence;
-pub(crate) use evidence::may_reveal_secret;
+pub(crate) use evidence::{
+    excerpt_withheld, may_reveal_secret, simple_user_name, stored_path_withheld,
+};
+pub(crate) use forms::stored_form_shown;
 mod forms;
 mod packages;
 mod precision;
@@ -97,8 +100,13 @@ impl Findings {
 
 /// Version of the audit rules; stored audits with a lower version were made by
 /// older rules and are re-audited only after an explicit preview and confirmation.
-pub const RULES_VERSION: u32 = 5;
-pub(crate) const REDACTED_EXCERPTS_VERSION: u32 = 5;
+/// 6: A1 also withholds `--pass`, `--cookie`/`-b`, `Cookie:` and "password is
+/// X" values (0.7 item 16), and token shapes and URL forms (N2; owner
+/// 2026-12-02).
+pub const RULES_VERSION: u32 = 6;
+/// Stored excerpts of an audit below this version are withheld on read (SPEC
+/// §8: an audit by older rules shows no excerpt until it is re-audited).
+pub(crate) const REDACTED_EXCERPTS_VERSION: u32 = 6;
 
 /// A stored audit level next to the level the current rules give.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

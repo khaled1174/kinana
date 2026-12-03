@@ -55,6 +55,58 @@ fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| Error::new("HOME_NOT_FOUND", "Cannot resolve the user's home directory"))
 }
 
+/// Whether a command builds this version's index before it runs, where an
+/// upgrade left none (and `--dry-run` is not given). Only commands that write
+/// build it. A command that writes nothing does not (owner, 2026-11-28 for
+/// `report` and `health`, 2026-11-30 for the rest): the read commands,
+/// `doctor` in its forms that do not write, `outdated`, and every preview a
+/// mutating command shows before its confirmation. Where such a command reads
+/// the index (`search`, `list --query`, `show`, `doctor`, the `adopt`
+/// preview), it answers from an in-memory copy of the rows that build would
+/// write (`kinana_core::index::IndexRead::AsBuilt`). `scan` keeps building it
+/// (owner, 2026-11-30). A preview whose confirmation binds the index file
+/// itself (`update`, `refresh-audit`) cannot answer for a file that does not
+/// exist yet; it answers as its `--dry-run` form always has.
+fn builds_index(command: &Commands) -> bool {
+    match command {
+        Commands::Report { .. }
+        | Commands::Health { .. }
+        | Commands::List { .. }
+        | Commands::Search { .. }
+        | Commands::Show { .. }
+        | Commands::Suggest { .. }
+        | Commands::Status { .. }
+        | Commands::Groups
+        | Commands::Outdated
+        | Commands::Bundle {
+            command: BundleCommands::List | BundleCommands::Show { .. },
+        } => false,
+        // Plain `doctor` and the `--repair` preview; `--rebuild-index` and
+        // `--repair --confirm` write.
+        Commands::Doctor {
+            rebuild_index,
+            repair,
+            confirm,
+        } => *rebuild_index || (*repair && confirm.is_some()),
+        // The description difference, and the batch preview.
+        Commands::Review {
+            ids,
+            accept,
+            reject,
+            original,
+            confirm,
+        } => {
+            !((!accept && !reject && !original) || (*accept && confirm.is_none() && ids.len() > 1))
+        }
+        Commands::RefreshAudit { confirm } | Commands::Update { confirm, .. } => confirm.is_some(),
+        Commands::Adopt { yes, .. } => *yes,
+        // Several skills without --yes stop at CLASSIFY_CONFIRMATION_REQUIRED
+        // before any call or write. One skill, or --pending, may run.
+        Commands::Classify { ids, all, yes, .. } => *yes || !(*all || ids.len() > 1),
+        _ => true,
+    }
+}
+
 fn run(args: &Args) -> Result<u8> {
     let home = home_dir()?;
     if let Commands::Migrate {
@@ -180,15 +232,50 @@ fn run(args: &Args) -> Result<u8> {
         kinana_core::state::require_writable(&vault.index_path)?;
     }
     // After an upgrade from the 0.1.0 beta this version's index does not exist
-    // yet; that version's file is left as it is. A preview writes nothing, so
-    // only other commands build it. `report` and `health` never build it
-    // either (owner, 2026-11-28, independent review §1): neither reads the
-    // index for its answer, and a refusal or a read must not write.
-    let builds_index = !matches!(
-        args.command,
-        Commands::Report { .. } | Commands::Health { .. }
-    );
+    // yet; that version's file is left as it is. Only a command that writes
+    // builds it first (`builds_index`); `--dry-run` writes nothing, so it
+    // never builds it either. The full table of commands is in
+    // docs/0.7-read-commands.md.
+    let builds_index = builds_index(&args.command);
     if !args.dry_run && builds_index {
+        // The A2 gate refuses a risky activation before any write, the
+        // index build included (docs/0.7-read-commands.md).
+        match &args.command {
+            Commands::Use {
+                selections,
+                project,
+                agent,
+                mode,
+                include_secondary,
+                ..
+            } => kinana_core::activate::refuse_risk_before_index(
+                &vault,
+                &kinana_core::ActivateOptions {
+                    selections: selections.clone(),
+                    project: project.clone(),
+                    home: home.clone(),
+                    agent: agent.clone(),
+                    mode: mode.clone(),
+                    include_secondary: include_secondary.clone(),
+                    dry_run: false,
+                },
+            )?,
+            Commands::Adopt {
+                project,
+                agent,
+                yes: true,
+            } => kinana_core::adopt::refuse_risk_before_index(
+                &vault,
+                &kinana_core::AdoptOptions {
+                    project: project.clone(),
+                    home: home.clone(),
+                    agent: agent.clone(),
+                    dry_run: false,
+                    confirmed: true,
+                },
+            )?,
+            _ => {}
+        }
         prepare_index(&vault);
     }
     match &args.command {
@@ -271,7 +358,9 @@ fn run(args: &Args) -> Result<u8> {
                 output::emit(&report, args.json, &import_text(&report))?;
                 return Ok(0);
             }
-            // A scan is read-only, including the index. Missing vault means an empty catalog.
+            // The scan itself reads only; the index was built before it, as
+            // for a writing command (owner, 2026-11-30). Missing vault means
+            // an empty catalog.
             let known = if vault.root.join("box.toml").exists() {
                 vault.records()?
             } else {
@@ -474,7 +563,9 @@ fn run(args: &Args) -> Result<u8> {
             agent,
             yes,
         } => {
-            let report = kinana_core::adopt::adopt(
+            // The unconfirmed preview answers as after the build it no
+            // longer runs; `--dry-run` and `--yes` read the file on disk.
+            let report = kinana_core::adopt::adopt_with(
                 &vault,
                 &kinana_core::AdoptOptions {
                     project: project.clone(),
@@ -483,6 +574,7 @@ fn run(args: &Args) -> Result<u8> {
                     dry_run: args.dry_run,
                     confirmed: *yes,
                 },
+                kinana_core::index::IndexRead::AsBuilt,
             )?;
             let mut text = String::new();
             for candidate in &report.candidates {
@@ -631,6 +723,7 @@ fn run(args: &Args) -> Result<u8> {
             yes,
             full,
             confirm,
+            pi_unreviewed,
         } => {
             let report = kinana_core::classify::classify(
                 &vault,
@@ -646,6 +739,8 @@ fn run(args: &Args) -> Result<u8> {
                     claude_effort: effort.clone(),
                     claude_events: *claude_events,
                     pi_confirmation: confirm.clone(),
+                    pi_unreviewed: pi_unreviewed.clone(),
+                    pi_resume: false,
                 },
             )?;
             let mut text = format!(
@@ -1053,7 +1148,13 @@ fn run(args: &Args) -> Result<u8> {
             return Ok(0);
         }
         Commands::Doctor { rebuild_index, .. } => {
-            let report = doctor::run(&vault, &home, *rebuild_index, args.dry_run)?;
+            // Plain `doctor` no longer builds the index: it answers as after
+            // that build. `--dry-run` reads the file on disk, as before.
+            let report = if *rebuild_index || args.dry_run {
+                doctor::run(&vault, &home, *rebuild_index, args.dry_run)?
+            } else {
+                doctor::check_with(&vault, &home, kinana_core::index::IndexRead::AsBuilt)?
+            };
             let mut text = report
                 .checks
                 .iter()

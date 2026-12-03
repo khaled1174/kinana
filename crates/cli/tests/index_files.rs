@@ -77,13 +77,34 @@ fn the_first_command_after_the_upgrade_builds_this_versions_index_from_the_vault
     let vault = snapshot(&s.vault);
     let commit = head(&s.vault);
 
+    // A read command answers without building (owner, 2026-11-30); see
+    // `read_commands.rs` for every read command and state of the index.
     let found = json(&s, &["search", "contracts"], 0);
     assert_eq!(found["items"].as_array().unwrap().len(), 1);
     assert_eq!(found["items"][0]["id"], "api");
+    assert!(!index.exists());
+
+    // The first command that is neither a preview nor a read builds it.
+    let project = s.root.join("project");
+    fs::create_dir(&project).unwrap();
+    json(
+        &s,
+        &[
+            "use",
+            "forms",
+            "--project",
+            project.to_str().unwrap(),
+            "--agent",
+            "claude",
+        ],
+        0,
+    );
     assert_eq!(version(&index), 2);
     assert_eq!(fs::read(&beta).unwrap(), beta_bytes);
+    assert_eq!(json(&s, &["search", "contracts"], 0), found);
 
-    // Only this version's cache appeared: vault files and Git are as they were.
+    // Only this version's cache and the project registry of `use` appeared:
+    // vault files and Git are as they were.
     assert_eq!(snapshot(&s.vault), vault);
     assert_eq!(head(&s.vault), commit);
     let status = Command::new("git")
@@ -98,29 +119,40 @@ fn the_first_command_after_the_upgrade_builds_this_versions_index_from_the_vault
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["index-v2.db", "index.db"]);
+    assert_eq!(names, ["index-v2.db", "index.db", "projects.toml"]);
     assert!(json(&s, &["doctor"], 0)["healthy"].as_bool().unwrap());
 }
 
 #[test]
 fn a_preview_builds_nothing_and_the_next_command_does() {
     let s = Sandbox::new();
-    upgraded_from_the_beta(&s);
+    let (_, index) = upgraded_from_the_beta(&s);
     let before = snapshot(&s.root);
+    let report = json(&s, &["remove", "api", "--dry-run"], 1);
+    assert_eq!(report["error"]["code"], "INDEX_MISSING");
+    assert_eq!(snapshot(&s.root), before);
+    // A search answers before the build, preview or not, and builds nothing
+    // (owner, 2026-11-30); nor does reading the catalog.
     for arguments in [
         vec!["search", "contracts", "--dry-run"],
-        vec!["remove", "api", "--dry-run"],
+        vec!["search", "contracts"],
+        vec!["list"],
     ] {
-        let report = json(&s, &arguments, 1);
-        assert_eq!(report["error"]["code"], "INDEX_MISSING", "{arguments:?}");
+        let report = json(&s, &arguments, 0);
+        if arguments[0] == "search" {
+            assert_eq!(report["items"][0]["id"], "api", "{arguments:?}");
+        } else {
+            assert_eq!(report.as_array().unwrap().len(), 2);
+        }
         assert_eq!(snapshot(&s.root), before, "{arguments:?}");
     }
-    // Reading the catalog needs no index; not being a preview, it builds one.
-    assert_eq!(json(&s, &["list"], 0).as_array().unwrap().len(), 2);
-    assert_eq!(
-        json(&s, &["search", "contracts", "--dry-run"], 0)["items"][0]["id"],
-        "api"
-    );
+    // Nor does `doctor` (owner, 2026-11-30): it answers as after the build.
+    assert!(json(&s, &["doctor"], 0)["healthy"].as_bool().unwrap());
+    assert_eq!(snapshot(&s.root), before);
+    // `scan` still builds it (owner, 2026-11-30).
+    let api = s.root.join("source-api");
+    json(&s, &["scan", api.to_str().unwrap()], 0);
+    assert_eq!(version(&index), 2);
     assert_eq!(
         json(&s, &["remove", "api", "--dry-run"], 0)["changed"],
         true
@@ -199,17 +231,32 @@ fn commands_that_start_together_after_the_upgrade_all_get_an_index() {
     let s = Sandbox::new();
     let (beta, index) = upgraded_from_the_beta(&s);
     let beta_bytes = fs::read(&beta).unwrap();
+    // Searches answer without building; `scan`s, which still build it
+    // (owner, 2026-11-30) and take no lease of their own, build it together.
+    let api = s.root.join("source-api");
     let children = (0..6)
-        .map(|_| spawn(&s, &["search", "contracts", "--json"]))
+        .map(|n| {
+            if n % 2 == 0 {
+                spawn(&s, &["search", "contracts", "--json"])
+            } else {
+                spawn(&s, &["scan", api.to_str().unwrap(), "--json"])
+            }
+        })
         .collect::<Vec<_>>();
-    for child in children {
+    for (n, child) in children.into_iter().enumerate() {
         let output = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(output.status.success(), "{text}");
-        let found: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(found["items"][0]["id"], "api");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        if n % 2 == 0 {
+            assert_eq!(report["items"][0]["id"], "api");
+        } else {
+            assert_eq!(report["counts"]["duplicate"], 1, "{report}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
     }
     assert_eq!(version(&index), 2);
+    assert!(json(&s, &["doctor"], 0)["healthy"].as_bool().unwrap());
     assert_eq!(fs::read(&beta).unwrap(), beta_bytes);
 }
 
@@ -220,12 +267,27 @@ fn a_first_build_that_cannot_run_is_reported_and_not_hidden() {
     // Another writer holds the lease for as long as the command waits.
     let _guard = kinana_core::state::write_guard(&index, false).unwrap();
     let before = snapshot(&s.root);
+    // A search builds nothing, so it neither waits nor warns.
     let output = spawn(&s, &["search", "contracts", "--json"])
         .wait_with_output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["error"]["code"], "INDEX_MISSING");
+    assert_eq!(report["items"][0]["id"], "api");
+    assert!(output.stderr.is_empty());
+    assert_eq!(snapshot(&s.root), before);
+    // Nor does `doctor` (owner, 2026-11-30): it answers as after the build.
+    let output = spawn(&s, &["doctor", "--json"]).wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["healthy"].as_bool().unwrap(), "{report}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(snapshot(&s.root), before);
+    // `scan` tries to build it and says why it could not, then answers.
+    let api = s.root.join("source-api");
+    let output = spawn(&s, &["scan", api.to_str().unwrap(), "--json"])
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
     let warning = String::from_utf8_lossy(&output.stderr);
     assert!(warning.starts_with("Warning: "), "{warning}");
     assert!(warning.contains("STATE_BUSY"), "{warning}");

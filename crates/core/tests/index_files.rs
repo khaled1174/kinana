@@ -189,7 +189,11 @@ fn this_versions_index_is_built_from_the_vault_beside_an_untouched_beta_index() 
     assert_eq!(fs::read(f.beta_index()).unwrap(), beta);
 
     // Another vault that shared the beta's file gets its rows on first use.
-    assert_eq!(ids(&second, "launch").unwrap_err().code, "INDEX_STALE");
+    // Before that, a search answers from an in-memory copy of the rows the
+    // build would write, and writes nothing (owner, 2026-11-30).
+    let first_built = fs::read(&first.index_path).unwrap();
+    assert_eq!(ids(&second, "launch").unwrap(), ["beta"]);
+    assert_eq!(fs::read(&first.index_path).unwrap(), first_built);
     assert!(index::ensure_built(&second).unwrap());
     assert_eq!(ids(&second, "launch").unwrap(), ["beta"]);
     assert_eq!(ids(&first, "closing").unwrap(), ["alpha"]);

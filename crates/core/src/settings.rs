@@ -534,34 +534,51 @@ fn config_bytes(vault: &Vault, config: &BoxConfig) -> Result<Vec<u8>> {
     Ok(toml::to_string_pretty(&document)?.into_bytes())
 }
 pub(crate) fn remote_contains_credentials(raw: &str) -> bool {
-    let raw = raw.trim();
-    if raw.contains('?') {
-        return true;
-    }
-    if let Some((scheme, location)) = raw.split_once("://") {
-        let authority = location.split(['/', '?', '#']).next().unwrap_or("");
-        return authority.rsplit_once('@').is_some_and(|(userinfo, _)| {
-            userinfo.contains(':') || scheme.eq_ignore_ascii_case("https")
-        }) || url::Url::parse(raw).is_ok_and(|url| url.password().is_some())
-            || location
-                .split_once('@')
-                .is_some_and(|(before, _)| password_before_at(before));
-    }
-    // In scp syntax the path can contain '@' (host:path@x), so a password is
-    // a ':' before the first '@' followed by the host:path separator after it.
-    // The password itself may contain '/'.
-    !Path::new(raw).is_absolute()
-        && raw
-            .split_once('@')
-            .is_some_and(|(userinfo, host_path)| userinfo.contains(':') && host_path.contains(':'))
+    raw.trim().contains('?') || url_contains_credentials(raw)
 }
 
-/// `user:secret` before the first '@' of a URL's location, where the secret
-/// may contain '/'. `host:port/path@x` is a port and an '@' in the path.
-fn password_before_at(before: &str) -> bool {
+/// URL credentials in `raw`, shared by backup remotes and stored audit paths
+/// (A1 withholds the same in excerpts). X3 (owner, 2026-12-02): userinfo is
+/// accepted only as a plain user name (`audit::simple_user_name`: 1-39 of
+/// `[A-Za-z0-9._-]`, no ':', no known token prefix). Everything before the
+/// first '@' of a URL's location is its userinfo, so a token holding '/',
+/// '?' or '#' is refused too; only `host:port/path@x` is a port and an '@'
+/// in the path. In scp form `user@host:path` the user is before the first
+/// '@' and may hold '/'.
+pub(crate) fn url_contains_credentials(raw: &str) -> bool {
+    let raw = raw.trim();
+    let plain = crate::audit::simple_user_name;
+    if let Some((_, location)) = raw.split_once("://") {
+        let authority = location.split(['/', '?', '#']).next().unwrap_or("");
+        return authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| !plain(userinfo))
+            || location
+                .split_once('@')
+                .is_some_and(|(before, _)| !port_then_path(before) && !plain(before))
+            || url::Url::parse(raw).is_ok_and(|url| url.password().is_some());
+    }
+    // In scp syntax the path can contain '@' (host:path@x): the user is the
+    // part before the first '@', then a host name and the ':' separator
+    // (`node_modules/@scope/x.js: reason` is a path, not an address).
+    !Path::new(raw).is_absolute()
+        && raw.split_once('@').is_some_and(|(user, host_path)| {
+            // A password (`user:secret@host:path`) is refused as before.
+            (user.contains(':') && host_path.contains(':'))
+                || (host_path.split_once(':').is_some_and(|(host, _)| {
+                    !host.is_empty()
+                        && host
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                }) && !plain(user))
+        })
+}
+
+/// `host:port/path`: what comes before an '@' in the path after a port.
+fn port_then_path(before: &str) -> bool {
     before.split_once(':').is_some_and(|(_, rest)| {
         let port = rest.split('/').next().unwrap_or("");
-        !(rest.contains('/') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        rest.contains('/') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
     })
 }
 
@@ -691,10 +708,14 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
                 .push(change(vault.root.join(".git/config"), "CONFIGURE_REMOTE"));
             plan.diagnostic_codes
                 .push("REMOTE_LOCAL_CONFIG_ONLY".into());
+            // Recorded locations (meta) and scan roots (box.toml) are
+            // absolute local paths, now or in an earlier commit.
             if vault
                 .records()?
                 .iter()
                 .any(|r| !r.source.found_in.is_empty())
+                || !vault.config()?.scan_paths.is_empty()
+                || gitlog::history_records_locations(&vault.root)?
             {
                 plan.diagnostic_codes
                     .push("REMOTE_HISTORY_CONTAINS_LOCAL_PATHS".into());
@@ -758,6 +779,27 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
             Err(e) => return Err(e.into()),
         }
     }
+    if matches!(action, Action::Initialize { .. }) {
+        // Bind the volume the vault would be created on: the identity of
+        // the nearest existing ancestor. A replaced or unmounted target
+        // directory changes it even when the same files are missing.
+        let mut existing = target.root.as_path();
+        loop {
+            match crate::directory_guard::identity(existing) {
+                Ok(identity) => {
+                    hash.update(existing.as_os_str().as_encoded_bytes());
+                    hash.update(format!("{identity:?}").as_bytes());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match existing.parent() {
+                    Some(parent) => existing = parent,
+                    None => break,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     if matches!(action, Action::RefreshAudit) {
         for r in vault.records()? {
             hash.update(
@@ -800,6 +842,36 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         a.len() == b.len() && a.modified().ok() == b.modified().ok()
     }
 }
+/// Settings bytes go to a new file that only the owner can read (0600) from
+/// its creation; the target's own permissions apply after the write. Any
+/// failure removes the file (review 18).
+fn write_temporary(
+    temporary: &Path,
+    permissions: Option<fs::Permissions>,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temporary)?;
+    let written = (|| {
+        write(&mut file)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
 impl SettingsWrite {
     fn publish(path: PathBuf, after: Vec<u8>) -> Result<Self> {
         let path = index::validate_path(&path)?;
@@ -818,16 +890,11 @@ impl SettingsWrite {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(&after)?;
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            file.set_permissions(meta.permissions())?;
-        }
-        file.sync_all()?;
-        drop(file);
+        write_temporary(
+            &temporary,
+            fs::symlink_metadata(&path).ok().map(|meta| meta.permissions()),
+            |file| file.write_all(&after),
+        )?;
         let result = (|| -> Result<()> {
             if before
                 .as_ref()
@@ -875,13 +942,11 @@ impl Drop for SettingsWrite {
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     ));
                     let restore = (|| -> Result<()> {
-                        let mut file = OpenOptions::new()
-                            .create_new(true)
-                            .write(true)
-                            .open(&temporary)?;
-                        file.write_all(bytes)?;
-                        file.set_permissions(self.identity.permissions())?;
-                        drop(file);
+                        write_temporary(
+                            &temporary,
+                            Some(self.identity.permissions()),
+                            |file| file.write_all(bytes),
+                        )?;
                         if self.owned() {
                             fs::rename(&temporary, &self.path)?;
                         }
@@ -1091,4 +1156,43 @@ pub struct Applied {
     pub vault: PathBuf,
     pub committed: bool,
     pub changed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 18: the temporary settings file is private before its first
+    /// byte, and a failed write leaves nothing behind.
+    #[cfg(unix)]
+    #[test]
+    fn settings_temporary_is_private_before_writing_and_removed_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "kinana-settings-temporary-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let temporary = directory.join("written");
+        let mut mode = None;
+        write_temporary(&temporary, Some(fs::Permissions::from_mode(0o644)), |file| {
+            mode = Some(file.metadata()?.permissions().mode() & 0o777);
+            file.write_all(b"vault = 1")
+        })
+        .unwrap();
+        assert_eq!(mode, Some(0o600), "mode when the first byte was written");
+        assert_eq!(
+            fs::metadata(&temporary).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "the target's permissions apply after the write"
+        );
+        let failed = directory.join("failed");
+        let error = write_temporary(&failed, None, |_| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(error.is_err());
+        assert!(!failed.exists(), "a failed write left its temporary file");
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

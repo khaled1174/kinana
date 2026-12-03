@@ -6,7 +6,8 @@ use std::{
 };
 
 pub struct Desktop {
-    startup_error: Option<Error>,
+    home: PathBuf,
+    startup_error: Mutex<Option<Error>>,
     vault: Arc<Mutex<Vault>>,
     settings: Mutex<Option<Arc<SettingsJob>>>,
     scan: Mutex<Option<Arc<ScanJob>>>,
@@ -24,10 +25,10 @@ impl Desktop {
             let _ = core::state::ensure_lease_file(home);
         }
         Self {
-            startup_error: core::state::index_path(home).err(),
+            home: home.into(),
+            startup_error: Mutex::new(core::state::index_path(home).err()),
             vault: Arc::new(Mutex::new(Vault::new(
-                core::settings::preferred_vault(home)
-                    .unwrap_or_else(|_| core::settings::default_vault(home)),
+                launch_root(home),
                 core::state::index_path(home)
                     .unwrap_or_else(|_| home.join(".kinana").join(core::index::FILE_NAME)),
             ))),
@@ -40,12 +41,44 @@ impl Desktop {
         }
     }
     fn vault(&self) -> Result<Vault, Error> {
-        if let Some(error) = &self.startup_error {
-            return Err(error.clone());
+        // The state error read at launch is read again until its cause is
+        // gone (for example a migration recovered from the CLI), instead of
+        // failing every command until a restart (review 29).
+        //
+        // Desktop::new chose the root while that error was set, and the same
+        // cause can make preferred_vault fail, so the root may be the default
+        // vault instead of the user's. Root and index path are resolved again
+        // together, as a fresh launch and bootstrap do. If the saved choice
+        // still cannot be read the error stays: no command runs on a vault
+        // the user may not have chosen (cross-review of 29).
+        let mut startup_error = self.startup_error.lock().map_err(|_| busy())?;
+        if startup_error.is_some() {
+            let resolved = core::state::index_path(&self.home).and_then(|index_path| {
+                Ok(Vault::new(
+                    core::settings::preferred_vault(&self.home)?,
+                    index_path,
+                ))
+            });
+            match resolved {
+                Ok(vault) => {
+                    *self.vault.lock().map_err(|_| busy())? = vault;
+                    *startup_error = None;
+                }
+                Err(error) => {
+                    *startup_error = Some(error.clone());
+                    return Err(error);
+                }
+            }
         }
+        drop(startup_error);
         let v = self.vault.lock().map_err(|_| busy())?;
         Ok(Vault::new(v.root.clone(), v.index_path.clone()))
     }
+}
+/// The vault a launch works on: the saved choice, else the default (the
+/// same rule as `inspect`, which bootstrap reports to the window).
+fn launch_root(home: &Path) -> PathBuf {
+    core::settings::preferred_vault(home).unwrap_or_else(|_| core::settings::default_vault(home))
 }
 fn busy() -> Error {
     Error::new("BUSY", "Another operation is using the vault")
@@ -148,26 +181,56 @@ pub async fn catalog(
     })
     .await
 }
+fn vault_switch_allowed(state: &Desktop) -> Result<(), Error> {
+    if state.import.lock().map_err(|_| busy())?.is_some() {
+        return Err(busy());
+    }
+    // A finished classification, project job or source check left in its
+    // slot (its dialog closed first) is free, as for a new job (review 28);
+    // only a running one refuses the switch (cross-review of 28 and 43).
+    if !classification_slot_available(state.classification.lock().map_err(|_| busy())?.as_deref())?
+    {
+        return Err(busy());
+    }
+    if !project_slot_available(state.project.lock().map_err(|_| busy())?.as_deref())? {
+        return Err(busy());
+    }
+    if !source_slot_available(state.sources.lock().map_err(|_| busy())?.as_deref())? {
+        return Err(busy());
+    }
+    // A running settings save sets the active vault when it finishes, and a
+    // running scan import writes into the vault it started with (review 43).
+    // A finished scan stays in its slot by design and does not block.
+    if let Some(job) = state.settings.lock().map_err(|_| busy())?.as_ref()
+        && !job.result.lock().map_err(|_| busy())?.done
+    {
+        return Err(busy());
+    }
+    if let Some(job) = state.scan.lock().map_err(|_| busy())?.as_ref()
+        && !job.result.lock().map_err(|_| busy())?.done
+    {
+        return Err(busy());
+    }
+    Ok(())
+}
 #[tauri::command]
 pub async fn connect_vault(
     state: tauri::State<'_, Desktop>,
     path: PathBuf,
 ) -> Result<serde_json::Value, Error> {
-    if state.import.lock().map_err(|_| busy())?.is_some()
-        || state.classification.lock().map_err(|_| busy())?.is_some()
-    {
-        return Err(busy());
-    }
-    if state.project.lock().map_err(|_| busy())?.is_some() {
-        return Err(busy());
-    }
-    if state.sources.lock().map_err(|_| busy())?.is_some() {
-        return Err(busy());
-    }
-    let v = Vault::new(path, core::state::index_path(&home()?)?);
+    connect(&state, path)
+}
+fn connect(state: &Desktop, path: PathBuf) -> Result<serde_json::Value, Error> {
+    vault_switch_allowed(state)?;
+    // The vault the user connects replaces the root a launch error may have
+    // left; the error is cleared with it, or the next command would resolve
+    // the root again and leave this vault (cross-review of 29).
+    let mut startup_error = state.startup_error.lock().map_err(|_| busy())?;
+    let v = Vault::new(path, core::state::index_path(&state.home)?);
     let _ = core::index::ensure_built(&v);
     let report = core::catalog::list(&v, &CatalogFilter::default())?;
     *state.vault.lock().map_err(|_| busy())? = v;
+    *startup_error = None;
     core::diagnostics::catalog(&report)
 }
 #[tauri::command]
@@ -270,6 +333,64 @@ pub async fn confirm_health_off(
     let v = state.vault()?;
     work(move || core::skill_health::confirm_health_off(&v, &project, &agent, &confirmation)).await
 }
+/// 0.7 level 1, option B: whether Kinana's line in the project's
+/// `CLAUDE.local.md` is offered for this agent, and what is recorded.
+#[tauri::command]
+pub async fn health_line_status(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+) -> Result<core::skill_health_line::LineStatus, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health_line::status(&v, &project, &agent)).await
+}
+/// What writing the line would do, for the consent dialog, and its token.
+/// The line is written from the app only: no CLI command writes it.
+#[tauri::command]
+pub async fn preview_health_line(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+) -> Result<core::skill_health_line::WritePreview, Error> {
+    let v = state.vault()?;
+    let home = home()?;
+    work(move || core::skill_health_line::preview_write(&v, &home, &project, &agent)).await
+}
+/// Write the line, if the file and the record still match the preview.
+#[tauri::command]
+pub async fn confirm_health_line(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+    confirmation: String,
+) -> Result<core::skill_health_line::LineReport, Error> {
+    let v = state.vault()?;
+    let home = home()?;
+    work(move || core::skill_health_line::confirm_write(&v, &home, &project, &agent, &confirmation))
+        .await
+}
+/// What removing Kinana's line would do, and its token.
+#[tauri::command]
+pub async fn preview_health_line_removal(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+) -> Result<core::skill_health_line::RemovePreview, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health_line::preview_remove(&v, &project, &agent)).await
+}
+/// Remove exactly the bytes Kinana inserted, if they still match the record
+/// and the file still matches the preview.
+#[tauri::command]
+pub async fn confirm_health_line_removal(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+    agent: String,
+    confirmation: String,
+) -> Result<core::skill_health_line::LineReport, Error> {
+    let v = state.vault()?;
+    work(move || core::skill_health_line::confirm_remove(&v, &project, &agent, &confirmation)).await
+}
 #[tauri::command]
 pub async fn category_skill(
     state: tauri::State<'_, Desktop>,
@@ -284,6 +405,7 @@ pub async fn review_skill(
     state: tauri::State<'_, Desktop>,
     id: String,
     decision: String,
+    shown: Option<String>,
 ) -> Result<core::ReviewReport, Error> {
     let v = state.vault()?;
     let decision = match decision.as_str() {
@@ -297,7 +419,8 @@ pub async fn review_skill(
             ));
         }
     };
-    work(move || core::review::review(&v, &id, decision, false)).await
+    // An accept is bound to the pending text the panel showed (review 0.7, 05).
+    work(move || core::review::review_shown(&v, &id, decision, false, shown.as_deref())).await
 }
 /// Every pending description, read only, for the batch review list.
 #[tauri::command]
@@ -341,25 +464,21 @@ pub async fn undo_auto_approval(
     commit: String,
 ) -> Result<core::UndoReport, Error> {
     let v = state.vault()?;
-    work(move || {
-        if v.undo(true)?.reverted_commit != commit {
-            return Err(core::Error::decision(
-                "AUTO_APPROVAL_NOT_LATEST",
-                "The vault changed after the automatic approval; undo it from the vault history instead",
-            ));
-        }
-        v.undo(false)
-    })
-    .await
+    // One call bound to the commit: a commit landing after a separate
+    // check could otherwise be reverted in its place (review 0.7, 06).
+    work(move || v.undo_expecting(false, Some(&commit))).await
 }
 /// Pi's providers and models from Pi itself (`pi --list-models`) behind the
 /// classification checks; read only, no text sent (0.3, r5).
 #[tauri::command]
 pub async fn pi_models(
     state: tauri::State<'_, Desktop>,
+    unreviewed: Option<String>,
 ) -> Result<core::agent_runner::pi::PiModelList, Error> {
     let v = state.vault()?;
-    work(move || core::agent_runner::pi::list_models(&v)).await
+    // 0.7: an unreviewed Pi lists its models only isolated (no network),
+    // after the user confirmed that exact version in the Pi section.
+    work(move || core::agent_runner::pi::list_models(&v, unreviewed.as_deref())).await
 }
 
 fn classify_options(
@@ -404,6 +523,7 @@ fn chosen_agent(v: &Vault, choice: Option<String>, batch_choice: bool) -> Result
         )),
     }
 }
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn preview_classify(
     state: tauri::State<'_, Desktop>,
@@ -413,14 +533,14 @@ pub async fn preview_classify(
     ids: Option<Vec<String>>,
     agent: Option<String>,
     batch_choice: Option<bool>,
+    pi_unreviewed: Option<String>,
 ) -> Result<serde_json::Value, Error> {
     let v = state.vault()?;
     let agent = chosen_agent(&v, agent, batch_choice.unwrap_or(false))?;
     work(move || {
-        let report = core::classify::classify(
-            &v,
-            &classify_options(id, all, pending, ids, agent.clone(), true),
-        )?;
+        let mut options = classify_options(id, all, pending, ids, agent.clone(), true);
+        options.pi_unreviewed = pi_unreviewed;
+        let report = core::classify::classify(&v, &options)?;
         core::diagnostics::classification_preview(&report, &agent)
     })
     .await
@@ -443,6 +563,54 @@ pub struct ClassificationStatus {
     committing: bool,
     progress: core::classify::ClassifyProgress,
 }
+/// A finished classification only waits for its dialog to read and clear
+/// it (cancel_classify). If that dialog closed before its start returned,
+/// the job stayed; it may be replaced, as a project job (review 28). A
+/// running one keeps the slot.
+fn classification_slot_available(previous: Option<&ClassificationJob>) -> Result<bool, Error> {
+    match previous {
+        Some(job) => Ok(job.state.lock().map_err(|_| busy())?.done),
+        None => Ok(true),
+    }
+}
+/// The classification slot for a new start, held locked; busy while a
+/// classification runs (start_classify; the test calls it as connect's).
+fn classification_slot(
+    state: &Desktop,
+) -> Result<std::sync::MutexGuard<'_, Option<Arc<ClassificationJob>>>, Error> {
+    let current = state.classification.lock().map_err(|_| busy())?;
+    if !classification_slot_available(current.as_deref())? {
+        return Err(busy());
+    }
+    Ok(current)
+}
+/// The options of a confirmed start from the window.
+#[allow(clippy::too_many_arguments)]
+fn start_options(
+    id: Option<String>,
+    all: Option<bool>,
+    pending: Option<bool>,
+    ids: Option<Vec<String>>,
+    agent: String,
+    confirmed: bool,
+    pi_confirmation: Option<String>,
+    pi_unreviewed: Option<String>,
+) -> core::ClassifyOptions {
+    let mut options = classify_options(id, all, pending, ids, agent, false);
+    options.confirmed = confirmed;
+    // 02 (owner, 2026-12-02): the window sends a Pi confirmation only from
+    // its approval box («وافق وصنّف عبر Pi»), so this start is the resume
+    // the user approved for Pi: core sends the remaining skills to Pi
+    // directly, without starting Claude.
+    options.pi_resume = pi_confirmation.is_some();
+    // The Pi confirmation the user accepted in the window (0.3); core
+    // refuses one for other settings or skills before any call.
+    options.pi_confirmation = pi_confirmation;
+    // 0.7: the unreviewed Pi version the user confirmed in the window
+    // after its warning; core still checks every condition first.
+    options.pi_unreviewed = pi_unreviewed;
+    options
+}
 // The window's named invoke arguments are the IPC contract.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
@@ -457,11 +625,9 @@ pub fn start_classify(
     agent: Option<String>,
     batch_choice: Option<bool>,
     pi_confirmation: Option<String>,
+    pi_unreviewed: Option<String>,
 ) -> Result<(), Error> {
-    let mut current = state.classification.lock().map_err(|_| busy())?;
-    if current.is_some() {
-        return Err(busy());
-    }
+    let mut current = classification_slot(&state)?;
     let v = state.vault()?;
     let agent = chosen_agent(&v, agent, batch_choice.unwrap_or(false))?;
     let job = Arc::new(ClassificationJob {
@@ -470,11 +636,16 @@ pub fn start_classify(
     });
     *current = Some(job.clone());
     tauri::async_runtime::spawn_blocking(move || {
-        let mut options = classify_options(id, all, pending, ids, agent, false);
-        options.confirmed = confirmed;
-        // The Pi confirmation the user accepted in the window (0.3); core
-        // refuses one for other settings or skills before any call.
-        options.pi_confirmation = pi_confirmation;
+        let options = start_options(
+            id,
+            all,
+            pending,
+            ids,
+            agent,
+            confirmed,
+            pi_confirmation,
+            pi_unreviewed,
+        );
         let result = core::classify::classify_confirmed(&v, &options, &estimate, &job.control);
         let mut s = job.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
@@ -536,10 +707,32 @@ pub async fn reveal_skill_folder(
     let v = state.vault()?;
     work(move || {
         let directory = core::catalog::skill_directory(&v, &id)?;
-        tauri_plugin_opener::reveal_item_in_dir(directory)
-            .map_err(|e| Error::new("REVEAL_FAILED", e.to_string()))
+        reveal(&id, directory)
     })
     .await
+}
+#[cfg(not(feature = "e2e"))]
+fn reveal(_id: &str, directory: PathBuf) -> Result<(), Error> {
+    tauri_plugin_opener::reveal_item_in_dir(directory)
+        .map_err(|e| Error::new("REVEAL_FAILED", e.to_string()))
+}
+/// .e2e builds only (owner decision 2026-11-30): Finder is never opened, so
+/// the focus watcher stays as it is. The folder that would have been shown is
+/// appended to the runner's log, and the test checks it. Without the log the
+/// request fails. Release builds do not compile this.
+#[cfg(feature = "e2e")]
+fn reveal(id: &str, directory: PathBuf) -> Result<(), Error> {
+    use std::io::Write;
+    let failed = |e: String| Error::new("REVEAL_FAILED", e);
+    let log = std::env::var_os("KINANA_E2E_REVEAL_LOG")
+        .ok_or_else(|| failed("KINANA_E2E_REVEAL_LOG is not set".into()))?;
+    let line = serde_json::json!({"id": id, "path": directory}).to_string();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut file| writeln!(file, "{line}"))
+        .map_err(|e| failed(e.to_string()))
 }
 #[tauri::command]
 pub async fn vault_bundles(
@@ -694,12 +887,18 @@ pub struct ImportStatus {
     report: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
 }
-#[tauri::command]
-pub fn prepare_import(state: tauri::State<'_, Desktop>, input: String) -> Result<(), Error> {
-    let mut current = state.import.lock().map_err(|_| busy())?;
+fn claim_import(
+    current: &mut Option<Arc<ImportJob>>,
+    vault: Vault,
+    input: String,
+    home: &Path,
+) -> Result<(Arc<ImportJob>, PathBuf), Error> {
     if current.is_some() {
         return Err(busy());
     }
+    // Before the slot is taken: a failure here must not leave a job with no
+    // worker, which kept every retry BUSY (review 42).
+    let import_directory = core::state::directory(home)?.join("imports");
     let job = Arc::new(ImportJob {
         control: Default::default(),
         state: Mutex::new(ImportState {
@@ -708,12 +907,17 @@ pub fn prepare_import(state: tauri::State<'_, Desktop>, input: String) -> Result
             error: None,
             done: false,
         }),
-        vault: state.vault()?,
+        vault,
         input,
     });
     *current = Some(job.clone());
-    let h = home()?;
-    let import_directory = core::state::directory(&h)?.join("imports");
+    Ok((job, import_directory))
+}
+#[tauri::command]
+pub fn prepare_import(state: tauri::State<'_, Desktop>, input: String) -> Result<(), Error> {
+    let mut current = state.import.lock().map_err(|_| busy())?;
+    let vault = state.vault()?;
+    let (job, import_directory) = claim_import(&mut current, vault, input, &home()?)?;
     tauri::async_runtime::spawn_blocking(move || {
         let result =
             core::import::prepare_source(&job.vault, &job.input, &import_directory, &job.control)
@@ -858,6 +1062,164 @@ mod tests {
         assert!(actual.audit_rules.is_none());
         assert!(!home.exists(), "read-only bootstrap created files");
     }
+
+    /// Review 29: the state error read at launch (here an unfinished
+    /// migration) was cached and returned by every command until restart,
+    /// even after its cause was gone.
+    #[test]
+    fn startup_state_error_clears_when_its_cause_is_gone() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-startup-error-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let marker = home.join(".kinana-migrating.json");
+        std::fs::write(&marker, "{}").unwrap();
+        let desktop = Desktop::new(&home);
+        let Err(error) = desktop.vault() else {
+            panic!("an unfinished migration was ignored");
+        };
+        assert_eq!(error.code, "MIGRATION_INCOMPLETE");
+        std::fs::remove_file(&marker).unwrap();
+        let vault = desktop
+            .vault()
+            .expect("the error stayed after its cause was gone");
+        assert_eq!(vault.index_path, core::state::index_path(&home).unwrap());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// Cross-review of 29: Desktop::new fell back to the default vault
+    /// because preferred_vault failed on the same unfinished migration, and
+    /// clearing the error kept that root: the window showed the chosen vault
+    /// while commands ran on ~/KinanaVault.
+    #[test]
+    fn cleared_startup_error_works_on_the_vault_bootstrap_reports() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-startup-root-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(home.join(".kinana")).unwrap();
+        let chosen = home.join("Chosen Vault");
+        std::fs::write(
+            home.join(".kinana/desktop.toml"),
+            format!("version = 1\nvault = {:?}\n", chosen.to_str().unwrap()),
+        )
+        .unwrap();
+        let marker = home.join(".kinana-migrating.json");
+        std::fs::write(&marker, "{}").unwrap();
+        let desktop = Desktop::new(&home);
+        assert!(desktop.vault().is_err());
+        std::fs::remove_file(&marker).unwrap();
+        let reported = inspect(&home);
+        let vault = desktop.vault().expect("error cleared");
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(reported.startup_error.is_none());
+        assert_eq!(reported.vault, chosen);
+        assert_eq!(
+            vault.root, reported.vault,
+            "after recovery the commands work on another vault than bootstrap reports"
+        );
+        assert_eq!(
+            vault.index_path,
+            home.join(".kinana").join(core::index::FILE_NAME)
+        );
+    }
+
+    /// Cross-review of 29: while the saved choice cannot be read, the error
+    /// stays instead of running on the default vault.
+    #[test]
+    fn unreadable_vault_choice_keeps_the_startup_error() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-startup-choice-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(home.join(".kinana")).unwrap();
+        let preferences = home.join(".kinana/desktop.toml");
+        std::fs::write(&preferences, "version = 2\nvault = \"/elsewhere\"\n").unwrap();
+        let marker = home.join(".kinana-migrating.json");
+        std::fs::write(&marker, "{}").unwrap();
+        let desktop = Desktop::new(&home);
+        std::fs::remove_file(&marker).unwrap();
+        let refused = desktop.vault().map(|v| v.root);
+        let chosen = home.join("Chosen Vault");
+        std::fs::write(
+            &preferences,
+            format!("version = 1\nvault = {:?}\n", chosen.to_str().unwrap()),
+        )
+        .unwrap();
+        let recovered = desktop.vault().map(|v| v.root);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(
+            refused
+                .expect_err("ran on a vault the user did not choose")
+                .code,
+            "INVALID_DESKTOP_PREFERENCES"
+        );
+        assert_eq!(recovered.expect("the choice is readable again"), chosen);
+    }
+
+    /// Cross-review of 29: a vault connected after the cause is gone clears
+    /// the launch error; otherwise the next command resolved the root again
+    /// and left the connected vault.
+    #[test]
+    fn connected_vault_survives_a_cleared_startup_error() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-startup-connect-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(home.join(".kinana")).unwrap();
+        let chosen = home.join("Chosen Vault");
+        std::fs::write(
+            home.join(".kinana/desktop.toml"),
+            format!("version = 1\nvault = {:?}\n", chosen.to_str().unwrap()),
+        )
+        .unwrap();
+        let marker = home.join(".kinana-migrating.json");
+        std::fs::write(&marker, "{}").unwrap();
+        let desktop = Desktop::new(&home);
+        std::fs::remove_file(&marker).unwrap();
+        let other = home.join("Other Vault");
+        Vault::new(other.clone(), core::state::index_path(&home).unwrap())
+            .init(false)
+            .unwrap();
+        let connected = connect(&desktop, other.clone()).map(|_| ());
+        let root = desktop.vault().map(|v| v.root);
+        std::fs::remove_dir_all(&home).unwrap();
+        connected.expect("connect");
+        assert_eq!(
+            root.expect("vault"),
+            other,
+            "the next command left the connected vault"
+        );
+    }
+
+    /// Review 42: a state directory that cannot be read (here an unfinished
+    /// migration) failed prepare_import after the job took the import slot,
+    /// so a retry after the cause was fixed returned BUSY.
+    #[test]
+    fn failed_import_setup_leaves_the_import_slot_free() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-import-claim-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let marker = home.join(".kinana-migrating.json");
+        std::fs::write(&marker, "{}").unwrap();
+        let vault = || Vault::new(home.join("KinanaVault"), home.join("index.sqlite"));
+        let mut slot = None;
+        let Err(error) = claim_import(&mut slot, vault(), "x".into(), &home) else {
+            panic!("an unfinished migration was accepted");
+        };
+        assert_eq!(error.code, "MIGRATION_INCOMPLETE");
+        assert!(slot.is_none(), "a failed setup kept the import slot");
+        std::fs::remove_file(&marker).unwrap();
+        let Ok((_, directory)) = claim_import(&mut slot, vault(), "x".into(), &home) else {
+            panic!("the retry after the fix was refused");
+        };
+        assert!(slot.is_some());
+        assert!(directory.ends_with("imports"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 }
 
 #[tauri::command]
@@ -914,6 +1276,15 @@ pub struct ProjectProgress {
     report: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
 }
+/// A finished job only waits for its dialog to read and clear it
+/// (cancel_project). If that dialog closed before its start returned, the
+/// job stayed; it may be replaced (review 28). A running job keeps the slot.
+fn project_slot_available(previous: Option<&ProjectJob>) -> Result<bool, Error> {
+    match previous {
+        Some(job) => Ok(job.result.lock().map_err(|_| busy())?.done),
+        None => Ok(true),
+    }
+}
 #[tauri::command]
 pub fn start_project(
     state: tauri::State<'_, Desktop>,
@@ -923,7 +1294,7 @@ pub fn start_project(
     acknowledge_risk: Option<bool>,
 ) -> Result<(), Error> {
     let mut current = state.project.lock().map_err(|_| busy())?;
-    if current.is_some() {
+    if !project_slot_available(current.as_deref())? {
         return Err(busy());
     }
     let v = state.vault()?;
@@ -1086,7 +1457,13 @@ pub fn start_settings(
     confirmed: bool,
 ) -> Result<(), Error> {
     let mut current = state.settings.lock().map_err(|_| busy())?;
-    if current.is_some() {
+    // A job still running keeps the vault busy. A finished one only waits
+    // for its window to read and clear it (cancel_settings); if that window
+    // closed first, the job stayed and refused every later save with BUSY
+    // until the app restarted (0.7 .e2e, 2026-11-30). It may be replaced.
+    if let Some(job) = current.as_ref()
+        && !job.result.lock().map_err(|_| busy())?.done
+    {
         return Err(busy());
     }
     let v = state.vault()?;
@@ -1518,6 +1895,168 @@ mod source_job_tests {
 }
 
 #[cfg(test)]
+mod vault_switch_tests {
+    use super::*;
+    /// XR round 2 (28+43): a finished classification that its dialog never
+    /// cleared (closed while start was awaited) still refuses a vault switch.
+    #[test]
+    fn xr2_finished_uncleared_classification_blocks_vault_switch() {
+        let home =
+            std::env::temp_dir().join(format!("kinana-desktop-switch-xr2-{}", std::process::id()));
+        let desktop = Desktop::new(&home);
+        let job = Arc::new(ClassificationJob {
+            control: Default::default(),
+            state: Mutex::new(Default::default()),
+        });
+        *desktop.classification.lock().unwrap() = Some(job.clone());
+        assert!(
+            vault_switch_allowed(&desktop).is_err(),
+            "a running classification must still refuse a vault switch"
+        );
+        assert!(!classification_slot_available(Some(&job)).unwrap());
+        job.state.lock().unwrap().done = true;
+        assert!(classification_slot_available(Some(&job)).unwrap());
+        assert!(
+            vault_switch_allowed(&desktop).is_ok(),
+            "a finished, abandoned classification still blocks connect_vault"
+        );
+    }
+    /// XR round 3 (28+43): start_classify's own slot check. A running
+    /// classification refuses a new start; a finished one its dialog never
+    /// cleared frees the slot.
+    #[test]
+    fn xr3_finished_uncleared_classification_frees_start_classify() {
+        let home =
+            std::env::temp_dir().join(format!("kinana-desktop-start-xr3-{}", std::process::id()));
+        let desktop = Desktop::new(&home);
+        let job = Arc::new(ClassificationJob {
+            control: Default::default(),
+            state: Mutex::new(Default::default()),
+        });
+        *desktop.classification.lock().unwrap() = Some(job.clone());
+        assert!(
+            classification_slot(&desktop).is_err(),
+            "a running classification must still refuse a new start"
+        );
+        job.state.lock().unwrap().done = true;
+        assert!(
+            classification_slot(&desktop).is_ok(),
+            "a finished, abandoned classification still blocks start_classify"
+        );
+    }
+    /// Cross-review of 28 and 43: a finished project job or source check
+    /// that its dialog never cleared (the 28 case) refused every vault
+    /// switch until restart; a running one must still refuse it.
+    #[test]
+    fn a_finished_project_job_or_source_check_allows_a_vault_switch() {
+        let home = std::env::temp_dir().join(format!(
+            "kinana-desktop-switch-finished-{}",
+            std::process::id()
+        ));
+        let desktop = Desktop::new(&home);
+        let project = Arc::new(ProjectJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+        });
+        *desktop.project.lock().unwrap() = Some(project.clone());
+        let refused = vault_switch_allowed(&desktop).expect_err("switch during a project job");
+        assert_eq!(refused.code, "BUSY");
+        project.result.lock().unwrap().done = true;
+        assert!(
+            vault_switch_allowed(&desktop).is_ok(),
+            "a finished, abandoned project job still blocks connect_vault"
+        );
+
+        let sources = Arc::new(SourceJob {
+            id: "check".into(),
+            result: Mutex::new(Default::default()),
+            control: Default::default(),
+        });
+        *desktop.sources.lock().unwrap() = Some(sources.clone());
+        let refused = vault_switch_allowed(&desktop).expect_err("switch during a source check");
+        assert_eq!(refused.code, "BUSY");
+        sources.result.lock().unwrap().done = true;
+        assert!(
+            vault_switch_allowed(&desktop).is_ok(),
+            "a finished, abandoned source check still blocks connect_vault"
+        );
+        assert!(!home.exists());
+    }
+
+    /// connect_vault asks the switch guard first: a running project job
+    /// refuses the switch before the new vault is read or set.
+    #[test]
+    fn connect_refuses_a_switch_during_a_running_project_job() {
+        let home = std::env::temp_dir().join(format!(
+            "kinana-desktop-switch-connect-{}",
+            std::process::id()
+        ));
+        let desktop = Desktop::new(&home);
+        let before = desktop.vault.lock().unwrap().root.clone();
+        *desktop.project.lock().unwrap() = Some(Arc::new(ProjectJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+        }));
+        let refused = connect(&desktop, home.join("Other Vault")).expect_err("switch accepted");
+        assert_eq!(refused.code, "BUSY");
+        assert_eq!(desktop.vault.lock().unwrap().root, before);
+        assert!(!home.exists());
+    }
+    /// Review 43: a running settings save sets the active vault when it
+    /// finishes, and a running scan import writes into the vault it started
+    /// with; switching the vault meanwhile must be refused with BUSY.
+    #[test]
+    fn a_running_settings_save_or_scan_refuses_a_vault_switch() {
+        let home =
+            std::env::temp_dir().join(format!("kinana-desktop-switch-{}", std::process::id()));
+        let desktop = Desktop::new(&home);
+        assert!(vault_switch_allowed(&desktop).is_ok());
+
+        let settings = Arc::new(SettingsJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+        });
+        *desktop.settings.lock().unwrap() = Some(settings.clone());
+        let refused = vault_switch_allowed(&desktop).expect_err("switch during a save");
+        assert_eq!(refused.code, "BUSY");
+        settings.result.lock().unwrap().done = true;
+        assert!(vault_switch_allowed(&desktop).is_ok());
+
+        let scan = Arc::new(ScanJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+            vault: Vault::new(home.join("KinanaVault"), home.join("index.sqlite")),
+            roots: vec![],
+        });
+        *desktop.scan.lock().unwrap() = Some(scan.clone());
+        let refused = vault_switch_allowed(&desktop).expect_err("switch during a scan");
+        assert_eq!(refused.code, "BUSY");
+        // A finished scan stays in its slot by design; it does not block.
+        scan.result.lock().unwrap().done = true;
+        assert!(vault_switch_allowed(&desktop).is_ok());
+        assert!(!home.exists());
+    }
+}
+
+#[cfg(test)]
+mod project_job_tests {
+    use super::*;
+    /// Review 28: a dialog closed before its start returned never cleared the
+    /// finished job, and every later project action was BUSY until restart.
+    #[test]
+    fn abandoned_completed_project_job_allows_a_new_job_but_active_job_stays_busy() {
+        let job = ProjectJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+        };
+        assert!(project_slot_available(None).unwrap());
+        assert!(!project_slot_available(Some(&job)).unwrap());
+        job.result.lock().unwrap().done = true;
+        assert!(project_slot_available(Some(&job)).unwrap());
+    }
+}
+
+#[cfg(test)]
 mod classify_follow_up_tests {
     use super::classify_options;
 
@@ -1543,5 +2082,38 @@ mod classify_follow_up_tests {
         assert!(pending.pending);
         assert!(!pending.all);
         assert!(pending.ids.is_empty());
+    }
+
+    /// 02 (owner, 2026-12-02): the window sends a Pi confirmation only from
+    /// its approval box, so a start with one is the resume approved for Pi,
+    /// which core runs through Pi alone. Without one nothing changes.
+    #[test]
+    fn a_start_with_the_approved_pi_confirmation_resumes_through_pi() {
+        let resume = super::start_options(
+            None,
+            None,
+            None,
+            Some(vec!["e".into()]),
+            "auto".into(),
+            true,
+            Some("pc3.x".into()),
+            None,
+        );
+        assert!(resume.pi_resume);
+        assert_eq!(resume.pi_confirmation.as_deref(), Some("pc3.x"));
+        assert_eq!(resume.ids, ["e"]);
+        assert!(resume.confirmed && !resume.dry_run);
+        let plain = super::start_options(
+            None,
+            Some(true),
+            None,
+            None,
+            "auto".into(),
+            true,
+            None,
+            Some("1.8.0".into()),
+        );
+        assert!(!plain.pi_resume);
+        assert_eq!(plain.pi_unreviewed.as_deref(), Some("1.8.0"));
     }
 }

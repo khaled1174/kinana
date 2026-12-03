@@ -90,5 +90,7 @@ pub(crate) fn estimate(
         calibration: (!uncalibrated).then_some(calibration),
         claude: Default::default(),
         direct_pi: None,
+        prompt_digest: None,
+        auto_approve: None,
     })
 }

@@ -1247,3 +1247,43 @@ fn finder_environment_child() {
     .unwrap_err();
     assert_eq!(error.code, "VAULT_PATH_RELATIVE");
 }
+
+/// Cross-review of 17: other places where agent output is repeated in an
+/// error, outside the init tool list and the reset time the fix covers.
+#[test]
+fn agent_output_that_a1_withholds_is_not_repeated_in_proposal_errors() {
+    let secret = "Fixture_value_1234";
+    let marker = format!("password={secret}");
+    let encoded = serde_json::to_string(&proposal()).unwrap();
+    let cases = [
+        // an out-of-list stack value
+        ("stack value", encoded.replace("\"stack\":[\"react\"]", &format!("\"stack\":[\"{marker}\"]"))),
+        // an unknown proposal field name
+        ("unknown key", encoded.replacen('{', &format!("{{\"{marker}\":\"x\","), 1)),
+        // a tool_use with another name in a result stream
+        ("tool_use name", format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"{marker}\",\"input\":{{}}}}]}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+        )),
+        // a key in the path of another tool_use
+        ("key in a tool path", format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"{marker}\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{{}}}}}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+        )),
+        // a duplicated key in a stream event
+        ("duplicate key in an event", format!(
+            "{{\"type\":\"assistant\",\"{marker}\":1,\"{marker}\":2}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+        )),
+        // a duplicated key in the result text
+        ("duplicate key in result text", format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{}}}",
+            serde_json::to_string(&format!("{{\"{marker}\":1,\"{marker}\":2}}")).unwrap()
+        )),
+    ];
+    let mut leaked = Vec::new();
+    for (what, text) in cases {
+        let error = parse_proposal(&text, &lists().allowed()).expect_err(what);
+        if error.message.contains(secret) {
+            leaked.push(format!("{what}: {}", error.message));
+        }
+    }
+    assert!(leaked.is_empty(), "A1 would withhold these, the error repeats them:\n{}", leaked.join("\n"));
+}

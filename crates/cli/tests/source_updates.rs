@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use support::{Sandbox, snapshot};
+use support::{Sandbox, as_left_by_the_beta, snapshot};
 struct Fixture {
     s: Sandbox,
     repo: PathBuf,
@@ -72,21 +72,28 @@ os.execv('/usr/bin/git',['git']+args)
         f
     }
     fn output(&self, args: &[&str]) -> std::process::Output {
+        self.command(&self.s.vault)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    /// Kinana on `vault`, with the fixture's git and HOME, and no --json.
+    fn command(&self, vault: &Path) -> Command {
         let path = std::env::join_paths(
             std::iter::once(self.bin.clone())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_kinana"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kinana"));
+        command
             .env("HOME", &self.s.home)
             .env("USERPROFILE", &self.s.home)
             .env("PATH", path)
             .env("SOURCE_FIXTURE_REPO", &self.repo)
             .env("SOURCE_FETCH_LOG", &self.log)
-            .args(["--vault", self.s.vault.to_str().unwrap(), "--json"])
-            .args(args)
-            .output()
-            .unwrap()
+            .args(["--vault", vault.to_str().unwrap()]);
+        command
     }
     fn run(&self, args: &[&str], exit: i32) -> Value {
         let out = self.output(args);
@@ -817,6 +824,178 @@ fn confirmation_binds_ignored_manifest_bytes_even_when_size_inode_and_mtime_are_
     assert_eq!(snapshot(&f.s.vault), before);
 }
 
+/// The index files in the state directory: this version's, the beta's, and
+/// anything a build stages beside them. Path, size, modification time and
+/// content.
+fn index_files(state: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>, Vec<u8>)> {
+    let mut entries = fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("index")
+        })
+        .map(|path| {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let bytes = if metadata.is_file() {
+                fs::read(&path).unwrap()
+            } else {
+                vec![]
+            };
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                metadata.len(),
+                metadata.modified().ok(),
+                bytes,
+            )
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
+/// Owner, 2026-11-30 (0.7 item 4b): `outdated` and the unconfirmed `update`
+/// preview do not build or write the index, in the four states of
+/// crates/cli/tests/read_commands.rs. `outdated` never reads it and answers
+/// the same in all four. The `update` preview binds the index file in its
+/// token (`u1.`), so before the first build it answers as `update --dry-run`
+/// always has: `INDEX_MISSING`. With another vault's index it previews; its
+/// token binds that file as it is now. (Both fetch: the scratch clone and
+/// the fixture's network log are not the index and are not checked here.)
+#[test]
+fn outdated_and_the_update_preview_do_not_build_the_index() {
+    let f = Fixture::new();
+    f.advance("Read new spacing guidance.");
+    let state = f.s.home.join(".kinana");
+    let index = state.join("index-v2.db");
+    let beta = state.join("index.db");
+    let violations = std::cell::RefCell::new(Vec::<String>::new());
+    let run = |label: &str| -> Vec<std::process::Output> {
+        let mut outputs = vec![];
+        for args in [vec!["outdated"], vec!["update", "alpha"]] {
+            for json in [false, true] {
+                let saved = [&index, &beta].map(|path| (path.clone(), fs::read(path).ok()));
+                let before = index_files(&state);
+                let mut command = f.command(&f.s.vault);
+                if json {
+                    command.arg("--json");
+                }
+                let output = command.args(&args).output().unwrap();
+                if index_files(&state) != before {
+                    violations.borrow_mut().push(format!(
+                        "{label}: `{}` (json {json}) wrote the index",
+                        args.join(" ")
+                    ));
+                    // Back to the state under test for the next command.
+                    for (path, bytes) in saved {
+                        match bytes {
+                            Some(bytes) => fs::write(&path, bytes).unwrap(),
+                            None => fs::remove_file(&path).unwrap(),
+                        }
+                    }
+                }
+                outputs.push(output);
+            }
+        }
+        outputs
+    };
+    let code = |output: &std::process::Output| {
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // outputs: [outdated, outdated --json, update, update --json]
+    let current = run("index current");
+    as_left_by_the_beta(&state);
+    let upgraded = run("only the beta's index");
+    let upgraded_built = index.exists();
+    let other = f.s.root.join("other-vault");
+    let source = f.s.root.join("other-source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: other\ndescription: Another vault\n---\nText.\n",
+    )
+    .unwrap();
+    for args in [vec!["init"], vec!["add", source.to_str().unwrap()]] {
+        let output = f.command(&other).args(&args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(index.exists() && beta.exists());
+    let shared = run("no rows for this vault");
+    fs::remove_file(&index).unwrap();
+    fs::remove_file(&beta).unwrap();
+    let missing = run("no index");
+    let violations = violations.into_inner();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+    assert!(!upgraded_built);
+
+    assert_eq!(current[0].status.code(), Some(0));
+    assert_eq!(current[2].status.code(), Some(2));
+    let preview = serde_json::from_slice::<Value>(&current[3].stdout).unwrap();
+    assert!(
+        preview["preview_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("u1.")
+    );
+    assert_eq!(preview["requires_confirmation"], true);
+    for output in &upgraded[2..] {
+        assert_eq!(output.status.code(), Some(1));
+    }
+    assert_eq!(code(&upgraded[3]), "INDEX_MISSING");
+    assert_eq!(shared[2].status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&shared[3].stdout).unwrap()["requires_confirmation"],
+        true
+    );
+    assert_eq!(code(&missing[3]), "INDEX_MISSING");
+
+    for (label, outputs) in [
+        ("only the beta's index", &upgraded),
+        ("no rows for this vault", &shared),
+        ("no index", &missing),
+    ] {
+        for i in 0..2 {
+            assert_eq!(outputs[i].status, current[i].status, "{label}");
+            assert_eq!(outputs[i].stdout, current[i].stdout, "{label}");
+        }
+    }
+}
+
+/// What the owner is asked about (docs/0.7-read-commands.md): with another
+/// vault's index (state 3) the `update` preview answers, and its token binds
+/// that file as it is. The confirmation builds this vault's rows first, so it
+/// refuses that token once, as it refused the token of `update --dry-run`
+/// before; a new preview is then confirmed.
+#[test]
+fn an_update_token_taken_before_the_first_build_is_refused_once_then_a_new_preview_works() {
+    let f = Fixture::new();
+    f.advance("Read new spacing guidance.");
+    let state = f.s.home.join(".kinana");
+    as_left_by_the_beta(&state);
+    let other = f.s.root.join("other-vault");
+    let output = f.command(&other).arg("init").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(state.join("index-v2.db").exists());
+    let before = index_files(&state);
+    let token = f.run(&["update", "alpha"], 2)["preview_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(index_files(&state) == before, "the preview wrote the index");
+    let refused = f.run(&["update", "alpha", "--confirm", &token], 2);
+    assert_eq!(refused["error"]["code"], "SOURCE_PREVIEW_STALE");
+    let token = f.run(&["update", "alpha"], 2)["preview_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.run(&["update", "alpha", "--confirm", &token], 0);
+}
+
 #[test]
 fn local_git_directory_blocks_content_replacement_at_any_depth() {
     let f = Fixture::new();
@@ -906,5 +1085,136 @@ fn mode_change_explains_a_nested_local_git_directory_with_links() {
     assert_eq!(
         fs::read_link(private.join("link")).unwrap(),
         Path::new("local-fixture")
+    );
+}
+
+/// X2: a `.git` file (a worktree or submodule pointer), not only a `.git`
+/// directory, is local Git data that the update must not replace.
+#[test]
+fn local_git_file_blocks_content_replacement_at_any_depth() {
+    let f = Fixture::new();
+    f.advance("Revised upstream instructions.");
+    let preview = f.run(&["update", "alpha"], 2);
+    let token = preview["preview_token"].as_str().unwrap();
+    let skill = f.s.vault.join("skills/alpha");
+    for relative in [".git", "assets/.git"] {
+        let private = skill.join(relative);
+        fs::write(&private, b"gitdir: ../elsewhere\n").unwrap();
+        let before = snapshot(&f.s.vault);
+        let state = snapshot(&f.s.home);
+        for args in [
+            vec!["update", "alpha"],
+            vec!["update", "alpha", "--confirm", token],
+        ] {
+            let result = f.run(&args, 2);
+            assert_eq!(
+                result["error"]["reason_code"], "SOURCE_UPDATE_LOCAL_GIT",
+                "{relative}: {result}"
+            );
+            assert_eq!(result["error"]["code"], "SKILL_HAS_UNRECOVERABLE_CONTENT");
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("skills/alpha/{relative}")),
+                "{message}"
+            );
+            assert_eq!(snapshot(&f.s.vault), before);
+            assert_eq!(snapshot(&f.s.home), state);
+        }
+        fs::rename(private, f.s.root.join(format!("saved-{}", relative.len()))).unwrap();
+    }
+}
+
+#[test]
+fn provenance_only_update_preserves_local_git_file() {
+    let f = Fixture::new();
+    f.advance("Changes alpha only.");
+    let skill = f.s.vault.join("skills/beta");
+    for relative in [".git", "assets/.git"] {
+        fs::write(skill.join(relative), b"gitdir: ../elsewhere\n").unwrap();
+    }
+    let before = snapshot(&skill);
+    let preview = f.run(&["update", "beta"], 2);
+    assert_eq!(preview["status"], "source_advanced", "{preview}");
+    let token = preview["preview_token"].as_str().unwrap();
+    assert_eq!(
+        f.run(&["update", "beta", "--confirm", token], 0)["committed"],
+        true
+    );
+    assert_eq!(snapshot(&skill), before);
+    assert!(
+        preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning["reason_code"] == "SOURCE_UPDATE_LOCAL_GIT_PRESERVED")
+    );
+}
+
+/// 52: the mirror of the file-to-directory case. A directory that holds a
+/// tracked file becomes a file upstream; the update commits and undo
+/// restores the directory.
+#[test]
+fn directory_to_file_update_commits_and_undo_restores_the_directory() {
+    let f = Fixture::new();
+    fs::remove_dir_all(f.repo.join("skills/alpha/assets")).unwrap();
+    fs::write(f.repo.join("skills/alpha/assets"), "now a file\n").unwrap();
+    git(&f.repo, &["add", "--all"]);
+    git(&f.repo, &["commit", "-qm", "directory becomes file"]);
+    let preview = f.run(&["update", "alpha"], 2);
+    let done = f.run(
+        &[
+            "update",
+            "alpha",
+            "--confirm",
+            preview["preview_token"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(done["committed"], true, "{done}");
+    assert_eq!(
+        fs::read_to_string(f.s.vault.join("skills/alpha/assets")).unwrap(),
+        "now a file\n"
+    );
+    assert_eq!(git(&f.s.vault, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&f.s.vault, &["ls-files", "--", "skills/alpha/assets"]),
+        "skills/alpha/assets"
+    );
+    f.run(&["undo"], 0);
+    assert_eq!(
+        fs::read_to_string(f.s.vault.join("skills/alpha/assets/old.txt")).unwrap(),
+        "old asset\n"
+    );
+    assert_eq!(git(&f.s.vault, &["status", "--porcelain"]), "");
+}
+
+/// 57: a content update keeps the modes the owner gave the skill root and its
+/// metadata file instead of the private modes of the staged replacements.
+#[test]
+fn content_update_keeps_the_skill_root_and_metadata_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let root = f.s.vault.join("skills/alpha");
+    let meta = f.s.vault.join("meta/alpha.toml");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o640)).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    f.advance("Revised upstream instructions.");
+    let preview = f.run(&["update", "alpha"], 2);
+    let done = f.run(
+        &[
+            "update",
+            "alpha",
+            "--confirm",
+            preview["preview_token"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(done["committed"], true, "{done}");
+    assert!(root.join("assets/new.txt").is_file());
+    assert_eq!(
+        (mode(&root), mode(&meta)),
+        (0o750, 0o640),
+        "skill root and metadata modes after update"
     );
 }

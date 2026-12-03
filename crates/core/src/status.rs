@@ -164,10 +164,17 @@ pub fn status(vault: &Vault, project: Option<&Path>) -> Result<StatusReport> {
                     return Ok(());
                 };
                 lockfile::validate_for_vault(&project, &root, &lock)?;
+                // One item that cannot be inspected does not hide the others.
+                let mut failure = None;
                 for skill in &lock.active {
-                    report.items.push(inspect(vault, &project, skill)?);
+                    match inspect(vault, &project, skill) {
+                        Ok(item) => report.items.push(item),
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
                 }
-                Ok(())
+                failure.map_or(Ok(()), Err)
             })();
             if let Err(error) = observed {
                 report.state = error.code;
@@ -201,7 +208,7 @@ pub(crate) fn validate_mutation_project(
         ));
     }
     for source in vault.records()?.iter().flat_map(|r| &r.source.found_in) {
-        if directory.within(source)? {
+        if directory.within_source(source)? {
             return Err(Error::decision(
                 "PROTECTED_PROJECT",
                 "Cannot modify an imported source tree",

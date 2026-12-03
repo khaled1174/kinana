@@ -72,7 +72,7 @@
 - `Description.improved` و`approved_at` و`Review.proposed` حقول حاضرة تقبل `null`، وكذلك حقول المصدر الاختيارية و`ClassifiedItem.classified_from` و`Estimate.calibration` و`Rebuild.backup` و`Adopt.activation` و`Observation.lock`.
 - `BundleSkill.group` و`Lock.bundle` و`Lock.restoration` و`LockedSkill.ownership` حقول قد تُحذف، خصوصًا في المعاينة/البيانات القديمة. هوية الملكية نص معتم.
 - `Restoration.original_lock_mode` و`original_empty_lock` يظهران فقط عند الحاجة لاستعادة قفل فارغ سابق. أسماء المجلدات وهوياتها في `directories` لا تعطي إذن حذف لعميل CLI.
-- `Classify.estimated_tokens` يفصل الثابت لكل استدعاء ومجموعه عن نص المهارات؛ `calibration` يحمل قياس usage المرجعي عند استعمال تقدير Claude، وإلا `null`. `prompt_sha256` ليس حقلًا في ناتج CLI.
+- `Classify.estimated_tokens` يفصل الثابت لكل استدعاء ومجموعه عن نص المهارات؛ `calibration` يحمل قياس usage المرجعي عند استعمال تقدير Claude، وإلا `null`. `prompt_sha256` ليس حقلًا في ناتج CLI. تأكيد سطح المكتب لتشغيل `claude` أو `auto` يربط أيضًا بصمة النص الذي سيُرسل وإعداد اعتماد الأوصاف تلقائيًا كما قرأته المعاينة (قرار المالك 2026-12-02، البند 03)، فتعديل بالتكلفة نفسها أو تغيير الإعداد بعد المعاينة يُرفض بـ`CLASSIFY_ESTIMATE_CHANGED` قبل أي استدعاء. الحقلان في معاينة سطح المكتب وحدها مثل `direct_pi`، ولا يظهران في `Estimate` في ناتج CLI، فشكله كما هو.
 
 
 إضافة3 المعتمدة: `outdated` يجمع حسب المستودع والمرجع ونوعه، بسحب واحد للمجموعة، ويعيد Outdated برمز0 إذا complete=true وبرمز1 عند أخطاء العناصر مع بقائها في التقرير. الحالات: unchanged، source_advanced، outdated، tracking_required، unsupported_source، error. complete تعني اكتمال الفحص دون خطأ؛ tracking_required وunsupported_source حالتا معلومة دون سحب، ولا تعنيان أن المهارة محدثة.
@@ -93,7 +93,7 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.6.1-beta",
+  "x-development-release": "0.7.0-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
@@ -4431,12 +4431,15 @@ cargo test --locked -p kinana --test json_contract
 
 الإصدار8 يضيف ستة مفاتيح إلى `BriefCatalog` (`bundles_total` و`total` و`limit` و`page` و`pages` و`hint`، في القسم السابق) ومفتاح `members` إلى `BriefBundle`، ويغيّر سلوكيات دون تغيير شكل أي ناتج آخر. الاستثناء الوحيد من قاعدة عدم حذف المفاتيح: `title` و`skills` في `BriefBundle` يغيبان حين تعرض الصفحة الحزم بالاسم وعدد الأعضاء فقط. الإصدار7 الذي أضافهما لم يُشحن في أي إصدار (البيتا 0.1.0 على الإصدار4)، فلا عميل منشور يعتمد على حضورهما. لا يتغير نوع أي مفتاح. رمز الخطأ الجديد الوحيد `SKILL_HAS_UNRECOVERABLE_CONTENT` (أدناه)؛ `INDEX_MIGRATION_FAILED` الذي وُثّق في إصدار6 لم يعد يصدر لأن الترحيل في المكان أُلغي.
 
-**ملف الفهرس:** قيمة `index` في `Init` و`Doctor` و`Rebuild` صارت مسار `~/.kinana/index-v2.db`. بعد الترقية من بيتا 0.1.0 يبني أول أمر ليس معاينة هذا الملف من ملفات المخزن، ولا يغيّر `~/.kinana/index.db` (فهرس البيتا) بايتًا واحدًا. ما يراه العميل:
+**ملف الفهرس:** قيمة `index` في `Init` و`Doctor` و`Rebuild` صارت مسار `~/.kinana/index-v2.db`. بعد الترقية من بيتا 0.1.0 يبني أول أمر يكتب هذا الملف من ملفات المخزن، ولا يغيّر `~/.kinana/index.db` (فهرس البيتا) بايتًا واحدًا. ما يراه العميل:
 
 | الحالة | الناتج |
 | --- | --- |
-| أول أمر بلا `--dry-run` بعد الترقية | ينجح كالمعتاد؛ الفهرس يُبنى قبله دون ذكر في ناتجه |
-| أمر مع `--dry-run` يحتاج الفهرس قبل بنائه (`search` و`list --query` و`use` و`remove` وغيرها) | `INDEX_MISSING` برمز1، بلا أي كتابة |
+| أول أمر يكتب بعد الترقية، ومنه `scan` | ينجح كالمعتاد؛ الفهرس يُبنى قبله دون ذكر في ناتجه |
+| `list` و`search` و`show` و`report` و`health` و`suggest` و`status` و`groups` و`bundle list` و`bundle show` قبل بناء الفهرس، بـ`--dry-run` أو بدونه (0.7) | لا يُبنى الفهرس ولا يُكتب شيء. `search` و`list --query` و`show` تعيد الناتج نفسه الذي تعيده بعد البناء |
+| `doctor` و`outdated` والمعاينات بلا تأكيد قبل بناء الفهرس (0.7، قرار المالك 2026-11-30): `doctor --repair` و`review` بلا قرار و`review <id>... --accept` و`classify` لعدة مهارات بلا `--yes` و`adopt` بلا `--yes` و`refresh-audit` و`update` بلا `--confirm` | لا يُبنى الفهرس ولا يُكتب شيء. الناتج كما بعد البناء، إلا في الصف التالي، و`doctor` ومعاينة `adopt` يقرآن نسخة الذاكرة. الجدول الكامل في [0.7-read-commands.md](0.7-read-commands.md) |
+| `update <id>` بلا `--confirm`، و`refresh-audit` بلا `--confirm` حين يغيّر التدقيق، قبل بناء الفهرس (0.7) | `INDEX_MISSING` برمز1 بلا أي كتابة، كشكلهما بـ`--dry-run`. كانا يبنيان الفهرس ويعيدان المعاينة برمز2. رمزهما يربط ملف الفهرس، فلا يُربط بملف لم يوجد بعد |
+| أمر مع `--dry-run` يحتاج الفهرس قبل بنائه (`use` و`remove` وغيرها) | `INDEX_MISSING` برمز1، بلا أي كتابة |
 | `search` أو `list --query` بعد أن غيّر البيتا المخزن | `INDEX_STALE` برمز1 إلى `doctor --rebuild-index` أو أي أمر يغيّر المخزن؛ البحث لا يكتب الفهرس |
 | ملف أجنبي أو مجهول في `index-v2.db` | `INDEX_CONFLICT` برمز2؛ لا يُعدَّل ولا يُبنى فوقه |
 | كتابة في ملف نسخة1، ومنها `doctor --rebuild-index` | `INDEX_CONFLICT` برمز2؛ لا يُعدَّل |
@@ -4497,7 +4500,7 @@ cargo test --locked -p kinana --test json_contract
 - `Classify.providers` (`ProviderStatus[]`، يغيب مع `keywords`): المزوّدون بالترتيب. لكل واحد `agent` و`status` (`planned` أو `failed` أو `disabled` أو `unsupported`) و`reason_code` الاختياري و`planned_calls`. مع `auto`: Claude `planned`، ثم Codex `unsupported` بـ`AGENT_CODEX_UNSUPPORTED` و0 استدعاءات.
 - `ClassifyStop.providers` (يظهر مع `AGENT_AUTO_UNAVAILABLE`): الحالة نفسها، وClaude `failed` (و`planned_calls` فيه خطة الدفعة كما عُرضت، لا الاستدعاءات الفعلية؛ الفعلية في `agent_calls`) مع رمز سبب إخفاقه، مثل `AGENT_EXECUTABLE_NOT_FOUND` أو `AGENT_CAPABILITY_UNPROVEN` أو `AGENT_TOOLS_NOT_ISOLATED`.
 - `estimated_agent_calls` يحسب استدعاءات Claude مع `auto` أيضًا، فتأكيد الدفعة (`--yes`) يُطلب كما مع `claude`.
-- `Classify.skipped` (العقد 10): يظهر إن بقيت مهارات دون تصنيف بسبب `INVALID_AGENT_PROPOSAL` بعد المحاولة الثانية أو `AGENT_TIMEOUT`. لكل عنصر `id` و`agent` و`reason_code` و`attempts`، بالترتيب الذي عولجت به المهارات. لا يُحفظ اقتراح أو تعديل لها، وتبقى النجاحات في `items` وتُحفظ في commit واحد. إذا بلغ التشغيل نهايته وفيه عناصر متخطّاة، يعيد تقرير `Classify` ورمز2 دون `stopped`. إذا توقّف لاحقًا، تشمل `stopped.remaining` كل المهارات التي لم تُصنّف، ومنها المتخطّاة، و`stopped.classified` عدد المهارات التي حُفظت. تُحتسب محاولات المتخطّاة في `agent_calls`.
+- `Classify.skipped` (العقد 10): يظهر إن بقيت مهارات دون تصنيف بسبب `INVALID_AGENT_PROPOSAL` بعد المحاولة الثانية أو `AGENT_TIMEOUT`، أو `AGENT_OUTPUT_LIMIT` من Pi بلا إعادة (قرار المالك 2026-12-02، البند 44؛ القيمة جديدة والشكل كما هو). لكل عنصر `id` و`agent` و`reason_code` و`attempts`، بالترتيب الذي عولجت به المهارات. لا يُحفظ اقتراح أو تعديل لها، وتبقى النجاحات في `items` وتُحفظ في commit واحد. إذا بلغ التشغيل نهايته وفيه عناصر متخطّاة، يعيد تقرير `Classify` ورمز2 دون `stopped`. إذا توقّف لاحقًا، تشمل `stopped.remaining` كل المهارات التي لم تُصنّف، ومنها المتخطّاة، و`stopped.classified` عدد المهارات التي حُفظت. تُحتسب محاولات المتخطّاة في `agent_calls`.
 - رموز `stopped.reason_code` التي يسأل بعدها المستخدم (رمز الخروج2، وزرا الاختيار في النافذة): `AGENT_AUTO_UNAVAILABLE` و`AGENT_PI_UNAVAILABLE` و`AGENT_CLAUDE_UNAVAILABLE` و`PI_CONFIRMATION_REQUIRED` و`AGENT_USAGE_LIMIT` و`AGENT_CREDIT_EXHAUSTED` و`AGENT_NOT_LOGGED_IN` و`AGENT_MODEL_UNAVAILABLE` (Pi فقط، 2026-11-19) (`STOPS_THAT_ASK` في core). `CANCELLED` يبقى برمز0. CLI يطبع تحذيرًا ثابتًا على stderr، والنافذة تعرض السبب.
 - `ClassifiedItem.attempts` صار مجموع استدعاءات المزوّدين للمهارة (Claude ثم Pi)، و`agent_calls` مجموع التشغيل كله.
 - **الإعدادات:** `classification_agent` يقبل `claude` و`auto` و`keywords`. القيمة `codex` في `box.toml` قديم تُقرأ كما هي، ويبقى حفظها ممكنًا ما دامت لم تتغير. اختيارها من جديد يُرفض بـ`AGENT_CODEX_UNSUPPORTED`.
@@ -4511,7 +4514,7 @@ cargo test --locked -p kinana --test json_contract
   - `PI_APPEND_SYSTEM_FILE` (2026-11-19): ملف تعليمات Pi الإضافي `APPEND_SYSTEM.md` موجود حيث يبحث عنه Pi 1.5.2 (مجلد `PI_CODING_AGENT_DIR`، وإلا `~/.pi/agent`؛ و`.pi` في مجلد العمل الفارغ)، أو تعذّر التحقق منه. يُفحص قبل تشغيل Pi أصلًا، حتى قبل `--version`، باسم المدخل وحده بلا قراءة محتواه. لم يُشغَّل Pi ولم يُرسل له أي نص. الرسالة تذكر مسار الملف وكيف يتجاوزه المستخدم (تغيير اسمه أو نقله مؤقتًا أثناء التصنيف).
   - `AGENT_TOOLS_NOT_ISOLATED`: حدث أداة، أو كتلة `toolCall`، أو رسالة دورها غير `user` و`assistant`، أو غياب رسالة `system` الأولى أو مخالفتها (2026-11-19: هي دليل وقت التشغيل على أدوات Pi مثل `init` في Claude، فلا يمر قبل انتهائها إلا `agent_start` و`turn_start`، وسجلّ ينتهي بدونها مرفوض؛ وشرطها: مرة واحدة، بلا نص خاص، بقسمين بالضبط `preamble` مطابق لموجّه كنانة و`cwd` لمجلد Pi، و`toolsAdded` فارغ أو غائب)، أو رسالة `user` ثانية في المحاولة، أو نوع حدث غير معروف، أو `entry_appended` قيده ليس رسالة تمر بالفحص، أو `queue_update` بطابور غير فارغ، أو حقل في أحدهما لا يرسله 1.5.2، أو غياب رأس الجلسة. العملية أُوقفت فورًا بلا إعادة، والرسالة تذكر الحدث وسببه. جدول الأنواع في `docs/pi-classification-proposal.md` القسم 8.
   - `AGENT_CONNECTION_FAILED` (2026-11-19): فشل طلب Pi إلى مزوّد الموديل فبدأ Pi إعادة المحاولة تلقائيًا (`auto_retry_start`). الرفض والإيقاف كما في `AGENT_TOOLS_NOT_ISOLATED` بالضبط: أُوقفت العملية قبل إعادتها، بلا إعادة من كنانة، ولم يُستخدم شيء مما أعاده. يتغير السبب وحده.
-  - `INVALID_AGENT_PROPOSAL` بعد محاولة إضافية واحدة، و`AGENT_TIMEOUT`: يُسجَّلان للمهارة في `skipped` عند التصنيف عبر Pi المسمّى.
+  - `INVALID_AGENT_PROPOSAL` بعد محاولة إضافية واحدة، و`AGENT_TIMEOUT`، و`AGENT_OUTPUT_LIMIT` (خرج تجاوز حد Pi المبني على طول الطلب، بلا إعادة؛ 2026-12-02، البند 44): تُسجَّل للمهارة في `skipped` عند التصنيف عبر Pi المسمّى، ويكمل التشغيل المهارات التالية.
   - **أخطاء Pi المعروفة (2026-11-19):** تصير رموزًا ثابتة كرموز Claude، توقف التشغيل كله بلا إعادة ولا كتابة، ولا يظهر نص Pi الخام أبدًا (لا في JSON ولا stderr ولا النافذة). تُطابَق من `errorMessage` في رد Pi المنتهي بخطأ، أو من آخر سطر غير تحذيري في stderr حين يخرج Pi قبل تشغيله، والنص يُطابَق داخل قارئ stderr ثم يُترك:
     - `AGENT_NOT_LOGGED_IN`: لا دخول، أو انتهى، أو رُفض تجديده (كما في الاختبار الحي).
     - `AGENT_USAGE_LIMIT` و`AGENT_CREDIT_EXHAUSTED`: حد استخدام المزوّد أو رصيده. الـ429 العادي يعيده Pi أولًا فيصل `AGENT_CONNECTION_FAILED`.
@@ -4589,6 +4592,10 @@ cargo test --locked -p kinana --test json_contract
 
 إصدار قواعد الفحص 5. يحتفظ التدقيق السابق بإصداره ومستواه وأسبابه ومواضعه وصيغه عند القراءة، وتعود مقتطفاته كلها بقيمة JSON null حتى إعادة فحص صريحة. التدقيق الحالي يُرجع null إذا حُجب المقتطف. يسري ذلك على كائن Audit المباشر والمتداخل في التفاصيل والمعاينات. شكل الحقول ورقم العقد ثابتان.
 
+### A1 — قواعد الإصدار 6 (قرار المالك 2026-12-02، البندان 16 وN2 في 0.7)
+
+`Audit.rules_version` يصير `6` للتدقيقات الجديدة، والقواعد في SPEC §8 («حجب المقتطفات»). شكل الحقول ورقم العقد ثابتان. مسار نتيجة مخزنة أو سطر في `findings` فيه شكل توكن أو شكل URL يحجبه N2 يُقرأ مساره فارغًا ويُسقط السطر، كما يُقرأ المسار الذي فيه اعتماد URL. التدقيق المحفوظ بالإصدار 5 أقدم: يعدّه `refresh-audit` في `older`، وتعود مقتطفاته null عند القراءة حتى إعادة فحص صريحة. يقرأ 0.6.1 المنشور تدقيقًا بالإصدار 6 بلا خطأ ولا كتابة (`crates/cli/tests/beta061_rules_version.rs`).
+
 ### R03 — استئناف التراجع (معتمد 2026-11-26)
 
 يبقى تقرير الترحيل في الإصدار 1 وشكل JSON ثابتًا. يميّز حقل الحالة الموجود بين restore وrestored في معاينة التراجع. يعيد المؤشر الموجود MIGRATION_INCOMPLETE للأوامر العادية. يصبح رمز المعاينة السابق غير صالح بعد تقدم الاستعادة. مؤشرات السجل داخلية.
@@ -4659,3 +4666,42 @@ cargo test --locked -p kinana --test json_contract
 ### L1 — توافق التحميل (0.6)
 
 `show` يضيف الحقل الاختياري `agent_load`، ولا يتغير أي حقل قائم. `agent_load` قائمة بالوكلاء الذين لهم نتيجة فقط، بالترتيب claude ثم codex ثم cursor ثم any، و`[]` تعني لا نتيجة. `status` لكل صف أشد أثر تحميل فيه، ونتائج `hint` لا ترفعه، وحالة صف `any` دائمًا `hint`. `source` و`read_on` لفئتي `docs` و`spec` فقط؛ والمصادر `code.claude.com/docs/en/skills` و`learn.chatgpt.com/docs/build-skills` و`cursor.com/docs/skills` و`agentskills.io/specification`، مقروءة في 2026-11-28. النتيجة تلميح: لا تغيّر `audit_level` ولا تمنع التفعيل. في `evals`، `id` نص دائمًا، والمعرّف العددي يُكتب بصيغته العشرية، ولا يُرجع نص الطلبات ولا التوقعات.
+
+### C19 — Pi غير المراجَع معزولًا على macOS (0.7)
+
+بقرار المالك في 2026-11-29 على `docs/0.7-pi-sandbox-proposal.md`، وتنفيذه في 2026-11-30. لا يتغير شكل JSON ولا رقم العقد: خيار جديد وثلاثة رموز سبب جديدة.
+
+- **الخيار:** `classify --agent pi|auto --pi-unreviewed <VERSION>`. الإصدار بالضبط كما في رسالة التنبيه. بدونه، أو بإصدار آخر، يبقى إصدار Pi غير المراجَع مرفوضًا كما في 0.6.
+- **الشروط الأربعة (كلها، وإلا الرفض القائم `AGENT_VERSION_UNVERIFIED` أو `AGENT_PACKAGE_UNVERIFIED`):**
+  1. macOS، و`/usr/bin/sandbox-exec` موجود. وحزمة Pi بتخطيط الحزمة المنشورة (`pi` يشير إلى `dist/bundle/cli.js`)، وPi سكربت node، فيشغّل كنانة node نفسه مع `cli.js` داخل العزل.
+  2. الفحص الذاتي: 31 مسبارًا (منها أن كتابة `auth.json` تُرفض، وبيئة Pi لا تحمل إلا القائمة الثابتة ومفتاح المزوّد) بملف node نفسه وملف العزل نفسه، على ملفات اصطناعية. يُحفظ النجاح في `pi-sandbox-check.json` بجانب الفهرس، بمفتاح من محتوى node وإصدار macOS والملف والمسابير.
+  3. الوكيل: كل اتصال يمر بوكيل CONNECT في كنانة على 127.0.0.1، ولا يفتح نفقًا إلا إلى عناوين المزوّد في جدول كنانة على المنفذ 443.
+  4. التأكيد: `--pi-unreviewed` بالإصدار نفسه.
+- **رموز السبب الجديدة** في `stopped.providers[].reason_code` (ومع `--agent pi` توقف برمز خروج 2 تحت `AGENT_PI_UNAVAILABLE`). في كلها لم يُشغَّل Pi ولم يُرسل له نص:
+  - `PI_UNREVIEWED_CONFIRMATION_REQUIRED`: الشروط تحققت، والتأكيد غائب أو لإصدار آخر. الرسالة تحمل نص التنبيه حرفيًا: «Pi <v> was not reviewed. It runs isolated: it cannot run commands, write, or read outside its own files. But it reads your Pi sign-in data and can send it to the provider's address.»، ثم الخيار المطلوب.
+  - `PI_SANDBOX_CHECK_FAILED`: فشل الفحص الذاتي، أو تعذّر تجهيز العزل.
+  - `PI_PROVIDER_NOT_IN_TABLE`: المزوّد ليس في جدول كنانة.
+- **ما لا يتغير:** حارس الأحداث، وأعلام البوابة، وغياب `APPEND_SYSTEM.md`، ومطابقة `pi --version` لإصدار الحزمة. والحزمة تُبصم عند فتح البوابة، ويُرفض أي تغيّر فيها قبل كل تشغيل بـ`PI_CONFIRMATION_CHANGED`. والإصدارات المراجَعة تعمل كما في 0.6 بلا عزل.
+
+### 25 — `undo` بعد فشل تحديث المشتقات (0.7)
+
+بقرار المالك في 2026-12-02 (الخيار أ). لا يتغير شكل JSON ولا رقم العقد: رمز خطأ جديد واحد، بشكل `Error` المعتاد.
+
+`undo` يسجّل commit التراجع ثم يحدّث `dist/` والفهرس. إذا فشل التحديث يعيد `DIST_REFRESH_FAILED` أو `INDEX_REFRESH_FAILED` برمز1 والتراجع مسجّل. كان `undo` التالي يعكس ذلك التراجع. الآن يُرفض ما دام commit التراجع هو آخر commit و`dist/` أو الفهرس لم يُحدَّثا (الفهرس كما يفحصه `search`)، في التنفيذ وفي `--dry-run` وقبل أي كتابة. الرسالة تطلب `kinana build` ثم `kinana doctor --rebuild-index`. بعدهما يعمل `undo` كما كان.
+
+| الحالة | `code` | رمز الخروج |
+| --- | --- | --- |
+| سُجّل commit التراجع ثم تعذر تحديث `dist/` | `DIST_REFRESH_FAILED` | 1 |
+| `undo` بعد تراجع فشل تحديث مشتقاته، و`dist/` أو الفهرس لم يُحدَّثا بعد | `UNDO_REFRESH_INCOMPLETE` | 2 |
+
+### 32 — أقراص الشبكة و`IO_UNSUPPORTED` (0.7)
+
+بقرار المالك في 2026-12-02 (الخياران 1 و3، ومعهما إصلاح تسرب مجلدات التجهيز). لا يتغير شكل JSON ولا رقم العقد: رمز خطأ جديد ورمز سبب جديد، بشكل `Error` المعتاد.
+
+- **قرص شبكة:** قبل أي كتابة في معاملة التفعيل (`use` و`unuse` و`remove` و`bundle delete` و`update`، ونسخ manual في `build`)، وفي `--dry-run` أيضًا، يُرفض الهدف أو مجلد تجهيزه إذا كان على نظام ملفات `smbfs` أو `afpfs` أو `nfs` أو `webdav` (ومعها `ftp` و`cifs`)، كما يقرؤه `statfs` على macOS. الرسالة تذكر المسار والنوع. لا يُكتب شيء ولا يبقى مجلد تجهيز.
+- **عملية لا يدعمها نظام الملفات:** خطأ النظام ENOTSUP وما يشبهه (`Unsupported`) يبقى `code: IO_ERROR` برمز1، و`reason_code` صار `IO_UNSUPPORTED` بدل `IO_ERROR`. في معاملة التفعيل تذكر الرسالة العملية (مثل `fsync (F_FULLFSYNC)`) والمسار ورسالة النظام برقمها (`os error 45`). مجلد التجهيز الذي فشل تجهيزه قبل النشر يُحذف.
+
+| الحالة | `code` | رمز الخروج |
+| --- | --- | --- |
+| الهدف أو مجلد تجهيزه على قرص شبكة | `NETWORK_VOLUME_UNSUPPORTED` | 2 |
+| نظام الملفات رفض العملية (ENOTSUP)؛ `reason_code` هو `IO_UNSUPPORTED` | `IO_ERROR` | 1 |

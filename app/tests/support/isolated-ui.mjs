@@ -25,11 +25,17 @@ export function isolatedSession() {
   return {base, home, tmp, evidence, binary, cli};
 }
 
+export function revealLog(session) {
+  return path.join(session.base, 'reveal-requests.jsonl');
+}
+
 export function e2eService(session, extra = {}) {
   return ['@wdio/tauri-service', {
     driverProvider: 'embedded',
     appBinaryPath: session.binary,
-    env: {...extra, HOME: session.home, TMPDIR: session.tmp + path.sep, KINANA_E2E_HOME: session.home},
+    env: {...extra, HOME: session.home, TMPDIR: session.tmp + path.sep, KINANA_E2E_HOME: session.home,
+      // .e2e builds write the folder "reveal" would show here instead of opening Finder.
+      KINANA_E2E_REVEAL_LOG: revealLog(session)},
     captureBackendLogs: true,
     captureFrontendLogs: true,
   }];

@@ -613,3 +613,41 @@ fn entire_selected_batch_rejects_links_and_special_files_before_any_provider_cal
     drop(listener);
     Ok(())
 }
+
+/// Cross-review of 63: a run that classifies a previously skipped skill
+/// without a commit removes its skip record from local history. The report
+/// has neither a commit, an automatic approval nor a skip; the window's
+/// afterClassification() (app/src/lib/classification.ts) reloads on a
+/// non-dry-run report with items, since every item's skip record is removed.
+#[test]
+fn xr_hole_63_a_run_without_commit_or_skip_still_changes_the_skip_history() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.seed(&[("api-review", "Review API contracts")])?;
+    classify::classify(&vault, &keywords(&["api-review"]))?;
+    // An earlier live run skipped it (written as classification_history does).
+    let root = fs::canonicalize(&vault.root)?;
+    let scope = blake3::hash(root.as_os_str().as_encoded_bytes());
+    let history = vault
+        .index_path
+        .with_file_name(format!("classification-skipped-{scope}.json"));
+    fs::write(
+        &history,
+        r#"{"api-review":{"agent":"claude","reason_code":"AGENT_TIMEOUT","skipped_at":"2026-12-01T10:00:00Z"}}"#,
+    )?;
+    assert!(kinana_core::classification_history::skipped(&vault, "api-review")?.is_some());
+    let report = classify::classify(&vault, &keywords(&["api-review"]))?;
+    let changed = kinana_core::classification_history::skipped(&vault, "api-review")?.is_none();
+    // The same decision as afterClassification().
+    let window_reloads = report.committed
+        || report.auto_approved.is_some()
+        || !report.skipped.is_empty()
+        || (!report.dry_run && report.items.iter().any(|item| item.id == "api-review"));
+    assert!(
+        !changed || window_reloads,
+        "history changed (skip record removed) but the report gives the window no reason to reload: committed={} auto_approved={:?} skipped={}",
+        report.committed,
+        report.auto_approved.is_some(),
+        report.skipped.len()
+    );
+    Ok(())
+}

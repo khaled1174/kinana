@@ -12,7 +12,7 @@
 //! the same moment both keep their change: the second waits for the first.
 use crate::activation_transaction::{Snapshot, changed, matches};
 use crate::vault::Vault;
-use crate::{Error, Result, index};
+use crate::{Error, Result, index, state};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,23 @@ pub(crate) fn vault_scoped_path(vault: &Vault, prefix: &str) -> Result<PathBuf> 
     let scope = blake3::hash(root.as_os_str().as_encoded_bytes());
     let file = format!("{prefix}-{scope}.json");
     index::validate_path(&vault.index_path.with_file_name(file))
+}
+
+/// The writer lease and the lock on the `prefix` file's state directory,
+/// held from reading the file to replacing it (independent review §3). The
+/// lease refuses legacy state (`MIGRATION_REQUIRED`) like every state write.
+pub(crate) fn writing(vault: &Vault, prefix: &str) -> Result<(state::WriteGuard, StateLock)> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    let guard = loop {
+        match state::write_guard(&vault.index_path, false) {
+            Err(error) if error.code == "STATE_BUSY" && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            guard => break guard?,
+        }
+    };
+    let lock = lock(&vault_scoped_path(vault, prefix)?)?;
+    Ok((guard, lock))
 }
 
 /// The file as it is now, or `None` when it does not exist. A writer may

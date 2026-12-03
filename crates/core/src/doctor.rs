@@ -6,10 +6,17 @@ use std::path::Path;
 
 /// Diagnostics inspect only this vault and its locally registered projects.
 pub fn check(vault: &Vault, home: &Path) -> Result<DoctorReport> {
+    check_with(vault, home, index::IndexRead::Disk)
+}
+
+/// `check`, reading the index as `read` says. `doctor` does not build the
+/// index (owner, 2026-11-30): where a writing command would build it first,
+/// `IndexRead::AsBuilt` answers what `doctor` answered after that build.
+pub fn check_with(vault: &Vault, home: &Path, read: index::IndexRead) -> Result<DoctorReport> {
     let agents = agents::detect(home);
     let config = vault.config();
     let records = vault.records();
-    let index = index::check(&vault.index_path);
+    let index = index::check_read(vault, read);
     let mut checks = vec![
         DoctorCheck {
             name: "git".into(),
@@ -81,7 +88,7 @@ pub fn check(vault: &Vault, home: &Path) -> Result<DoctorReport> {
                 ));
             }
         }
-        let cache = index::registered_projects_match(vault, &registrations.projects);
+        let cache = index::registered_projects_match(vault, &registrations.projects, read);
         checks.push(DoctorCheck {
             name: "project_index".into(),
             reason_code: "DOCTOR_PROJECT_INDEX".into(),

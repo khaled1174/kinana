@@ -205,3 +205,15 @@ fn unknown_skills_or_an_invalid_record_write_nothing() {
     }
     assert_eq!(fs::read(&file).unwrap(), b"not json");
 }
+
+#[test]
+fn skipping_with_legacy_state_is_refused_like_every_other_state_write() {
+    let temp = Temp::new();
+    let legacy = temp.root.join(".skillsbox");
+    fs::create_dir(&legacy).unwrap();
+    let vault = Vault::new(temp.vault.root.clone(), legacy.join("index.db"));
+    let error = pair_skips::skip(&vault, "api-review", "ui-review")
+        .expect_err("legacy state is read-only until kinana migrate");
+    assert_eq!(error.code, "MIGRATION_REQUIRED", "{error:?}");
+    assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
+}

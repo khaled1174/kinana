@@ -6,7 +6,7 @@ import { candidatePairs, pairSummary, reasonPart, splitSkipped, type OverlapPair
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "./ui/dialog";
-import { EmptyNotice, labelFor } from "./common";
+import { EmptyNotice, categoryLabel } from "./common";
 import { SkillPairNames } from "./UiMark";
 
 type Props={t:Text;groups:Groups|undefined;skills:Skill[];skipped:{skill_ids:string[]}[];busy:boolean;onAlternatives:(pair:OverlapPair)=>void;onSkip:(pair:OverlapPair)=>void;onRestore:(pair:OverlapPair)=>void};
@@ -30,7 +30,7 @@ export function OverlapPairs({t,groups,skills,skipped,busy,onAlternatives,onSkip
  const {shown,skipped:hidden}=useMemo(()=>splitSkipped(candidatePairs(groups?.candidates??[]),skipped),[groups,skipped]);
  const card=(pair:OverlapPair,skippedCard:boolean)=><article key={pair.key} className="bundle-card pair-card" data-testid={skippedCard?"skipped-pair":"pair-card"} data-pair={pair.key}>
   <div className="pair-skills">{pair.ids.map(id=>{const summary=pairSummary(byId.get(id));return <section key={id} className="pair-skill" data-testid="pair-skill" data-skill={id}><h2 dir="auto" title={id}>{name(id)}</h2><p data-testid="pair-skill-summary" data-kind={summary.kind}>{summary.kind==="none"?t.pairNoSummary:<><span className="pair-label">{summary.kind==="role"?t.role:t.description}:</span>{" "}<span dir="auto">{summary.text}</span></>}</p></section>;})}</div>
-  <Badge variant="outline">{pair.category?labelFor(t,pair.category):t.none}</Badge>
+  <Badge variant="outline">{pair.category?categoryLabel(t,pair.category):t.none}</Badge>
   <div className="pair-reasons" data-testid="pair-reasons"><h3>{t.pairReasons}</h3><ul>{pair.reasons.map(reason=><li key={reason} dir="auto" data-testid="pair-reason" data-code={reasonPart(reason).code??"raw"}><Reason t={t} reason={reason} name={name}/></li>)}</ul></div>
   {skippedCard?<Button variant="outline" size="sm" data-testid="pair-restore" disabled={busy} onClick={()=>onRestore(pair)}>{t.restorePair}</Button>:<Button variant="outline" size="sm" data-testid="pair-review" disabled={busy} onClick={()=>setReviewing(pair)}>{t.reviewPair}</Button>}
  </article>;

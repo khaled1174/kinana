@@ -78,6 +78,13 @@ pub fn classification_preview(report: &crate::ClassifyReport, agent: &str) -> Re
     if let Some(destination) = &report.estimated_tokens.direct_pi {
         value["estimated_tokens"]["direct_pi"] = serde_json::json!(destination);
     }
+    // 03 (owner, 2026-12-02): what the start must match besides the cost.
+    if let Some(digest) = &report.estimated_tokens.prompt_digest {
+        value["estimated_tokens"]["prompt_digest"] = serde_json::json!(digest);
+    }
+    if let Some(approve) = report.estimated_tokens.auto_approve {
+        value["estimated_tokens"]["auto_approve"] = serde_json::json!(approve);
+    }
     Ok(value)
 }
 pub fn import(report: &crate::ImportReport) -> Result<Value> {

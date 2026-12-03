@@ -769,6 +769,64 @@ fn undo_refuses_to_take_away_a_skill_that_is_active_in_a_registered_project() {
     );
 }
 
+/// 0.7 item 25 (owner decision 2026-12-02, option a): `undo` commits its
+/// revert first and refreshes `dist/` and the index after. When that refresh
+/// failed, a second `undo` reverted the first one, bringing back what the
+/// user had just undone. It is refused with `UNDO_REFRESH_INCOMPLETE` (exit
+/// 2), in a preview too, without any change, until `build` and
+/// `doctor --rebuild-index` have finished the refresh.
+#[cfg(unix)]
+#[test]
+fn a_second_undo_after_a_failed_refresh_is_refused_until_the_refresh_is_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    // The latest vault commit is the import of `alternate`.
+    let s = setup();
+    let imported = head(&s.vault);
+    let dist = s.vault.join("dist");
+    fs::set_permissions(&dist, fs::Permissions::from_mode(0o555)).unwrap();
+    let (exit, code, message) = refused(&s, &["undo"]);
+    assert_eq!(
+        (exit, code.as_str()),
+        (1, "DIST_REFRESH_FAILED"),
+        "{message}"
+    );
+    let undone = head(&s.vault);
+    assert_ne!(undone, imported, "the revert was committed");
+    assert!(!s.vault.join("skills/alternate").exists());
+
+    let before = everything(&s);
+    for arguments in [vec!["undo", "--dry-run"], vec!["undo"]] {
+        let (exit, code, message) = refused(&s, &arguments);
+        assert_eq!(
+            (exit, code.as_str()),
+            (2, "UNDO_REFRESH_INCOMPLETE"),
+            "{arguments:?}: {message}"
+        );
+        assert!(message.contains("kinana build"), "{message}");
+        assert!(message.contains("doctor --rebuild-index"), "{message}");
+        assert_eq!(everything(&s), before, "a refused undo changes nothing");
+        assert!(!s.vault.join("skills/alternate").exists());
+    }
+
+    // `build` finishes dist; the index is still the one from before the undo.
+    fs::set_permissions(&dist, fs::Permissions::from_mode(0o755)).unwrap();
+    json(&s, &["build"]);
+    let (exit, code, message) = refused(&s, &["undo"]);
+    assert_eq!(
+        (exit, code.as_str()),
+        (2, "UNDO_REFRESH_INCOMPLETE"),
+        "{message}"
+    );
+    assert_eq!(head(&s.vault), undone);
+
+    // Once the index is rebuilt too, the undo is finished and a new undo is
+    // the user's own choice again: it reverts that undo.
+    json(&s, &["doctor", "--rebuild-index"]);
+    assert!(json(&s, &["undo"])["resulting_commit"].is_string());
+    assert!(s.vault.join("skills/alternate").exists());
+    assert!(json(&s, &["doctor"])["healthy"].as_bool().unwrap());
+}
+
 /// Review finding M1: `remove` deleted a `.git` directory the user had made
 /// inside a skill, and `undo` could not bring it back. Content Git does not
 /// keep now stops the removal, in a preview too, before anything changes.

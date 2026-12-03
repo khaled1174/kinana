@@ -39,7 +39,7 @@ for (const [mode, binary] of Object.entries(binaries)) {
     assert.equal(stringPresent, mode === 'e2e', `${mode}: unexpected strings for ${name}`);
     return [name, { symbol_present: symbolPresent, string_present: stringPresent }];
   }));
-  for (const marker of ['KINANA_E2E_HOME','SKILLSBOX_E2E_HOME']) {
+  for (const marker of ['KINANA_E2E_HOME','SKILLSBOX_E2E_HOME','KINANA_E2E_REVEAL_LOG']) {
     assert.equal(strings.includes(marker), mode === 'e2e', `${mode}: unexpected test home override ${marker}`);
   }
   report.binaries[mode] = { binary, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'), plugins: checks };

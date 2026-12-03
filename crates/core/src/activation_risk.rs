@@ -275,7 +275,8 @@ pub(crate) fn guard_cache_writes(
     let dist = vault.root.join("dist");
     for write in writes {
         if write.target.starts_with(&dist)
-            && let crate::activation_transaction::Data::Tree(payload) = &write.data
+            && let crate::activation_transaction::Data::Tree(payload)
+            | crate::activation_transaction::Data::TreeWithMode(payload, _) = &write.data
             && (stored_risky || audit::audit_payload(&payload.entries).level == "risky")
         {
             guarded.push(write.target.clone());

@@ -1,8 +1,8 @@
 mod support;
 
 use kinana_core::{
-    ProjectLock, ProjectRegistration, ProjectRegistry, Result, gitlog, project_registry,
-    vault::Vault,
+    ActivateOptions, ImportOptions, ProjectLock, ProjectRegistration, ProjectRegistry, Result,
+    activate, gitlog, import, project_registry, vault::Vault,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -483,5 +483,84 @@ fn future_registry_extensions_survive_new_registration_without_interpreting_path
         doc["projects"][0]["future_path"]
     );
     assert_eq!(project_registry::read(&vault)?.projects.len(), 2);
+    Ok(())
+}
+
+fn import_skill(temp: &Temp, vault: &Vault, id: &str) -> Result<()> {
+    let source = temp.0.join(format!("source-{id}"));
+    fs::create_dir_all(&source)?;
+    fs::write(
+        source.join("SKILL.md"),
+        format!("---\nname: {id}\ndescription: Review API contracts\n---\nBody\n"),
+    )?;
+    import::add(
+        vault,
+        source.to_str().expect("utf-8 temp path"),
+        &temp.0.join("import-state"),
+        &ImportOptions::default(),
+    )?;
+    Ok(())
+}
+
+fn use_options(temp: &Temp, project: &Path, id: &str, dry_run: bool) -> ActivateOptions {
+    ActivateOptions {
+        project: project.to_path_buf(),
+        home: temp.0.clone(),
+        selections: vec![id.into()],
+        agent: "claude".into(),
+        mode: "link".into(),
+        include_secondary: vec![],
+        dry_run,
+    }
+}
+
+#[test]
+fn activation_registration_keeps_future_registry_extensions() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault("vault")?;
+    import_skill(&temp, &vault, "api")?;
+    let first = temp.project("first", &vault)?;
+    project_registry::record(&vault, &first, false)?;
+    let path = project_registry::path(&vault)?;
+    let mut doc: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
+    doc.as_table_mut()
+        .unwrap()
+        .insert("future".into(), toml::Value::String("retained".into()));
+    doc["projects"][0].as_table_mut().unwrap().insert(
+        "future_path".into(),
+        toml::Value::String("../outside".into()),
+    );
+    fs::write(&path, toml::to_string_pretty(&doc)?)?;
+    let second = temp.0.join("second");
+    fs::create_dir(&second)?;
+    activate::activate(&vault, &use_options(&temp, &second, "api", false))?;
+    let after: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
+    assert_eq!(after.get("future"), doc.get("future"));
+    assert_eq!(
+        after["projects"][0].get("future_path"),
+        doc["projects"][0].get("future_path")
+    );
+    assert_eq!(project_registry::read(&vault)?.projects.len(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn activation_refuses_a_project_path_the_registry_cannot_read_back() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault("vault")?;
+    import_skill(&temp, &vault, "api")?;
+    let first = temp.project("first", &vault)?;
+    project_registry::record(&vault, &first, false)?;
+    let project = temp.0.join("p\nq");
+    fs::create_dir(&project)?;
+    let before = snapshot(&temp.0)?;
+    for dry_run in [true, false] {
+        let error = activate::activate(&vault, &use_options(&temp, &project, "api", dry_run))
+            .expect_err("a control character in the project path must be refused");
+        assert_eq!(error.code, "REGISTRY_CONFLICT", "{error:?}");
+        assert_eq!(snapshot(&temp.0)?, before);
+    }
+    assert_eq!(project_registry::read(&vault)?.projects.len(), 1);
     Ok(())
 }

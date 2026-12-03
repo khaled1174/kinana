@@ -2,6 +2,9 @@ import {readFileSync, writeFileSync, mkdirSync, chmodSync} from 'node:fs';
 import path from 'node:path';
 export function classificationFixture(base, repo) {
  const bin=path.join(base,'classification-bin'),trace=path.join(base,'classification-trace.jsonl'),hold=path.join(base,'hold-classification');
+ // 03 (owner, 2026-12-03): every prompt the fake receives, byte for byte, so a
+ // test can compute the preview's prompt_digest from what was really sent.
+ const prompts=path.join(base,'classification-prompts');
  const refusal=path.join(base,'refuse-classification');
  // r4: while this file exists the model call prints nothing at all (an agent
  // that never answers), for the time-limit and cancel tests.
@@ -24,7 +27,10 @@ if args==['--help']:
 if args==['--version']:
  print('2.1.323 (Claude Code)')
  sys.exit(0)
-prompt=sys.stdin.read()
+raw=sys.stdin.buffer.read()
+prompt=raw.decode()
+os.makedirs(${JSON.stringify(prompts)},exist_ok=True)
+with open(os.path.join(${JSON.stringify(prompts)},'%020d-%d.txt'%(time.time_ns(),os.getpid())),'wb') as f: f.write(raw)
 with open(${JSON.stringify(trace)},'a') as f:
  f.write(json.dumps({'kind':'model','pid':os.getpid(),'prompt_bytes':len(prompt.encode()),'args':args,'started':time.time(),'fixture':True})+'\\n')
 while os.path.exists(${JSON.stringify(silent)}):time.sleep(0.02)
@@ -49,5 +55,5 @@ with open(${JSON.stringify(trace)}) as f:
 print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':proposal}))
 `;
  const executable=path.join(bin,'claude');writeFileSync(executable,script);chmodSync(executable,0o700);
- return {bin,trace,hold,silent,broken,description,uses_paid_provider:false};
+ return {bin,trace,hold,silent,broken,description,prompts,uses_paid_provider:false};
 }

@@ -1213,3 +1213,74 @@ fn noisy_payload_has_bounded_audit_with_omission_count() -> Result<()> {
     assert!(toml::to_string(&audit)?.len() < 300_000);
     Ok(())
 }
+
+/// 18 (import): a private source keeps its narrower directory and file modes
+/// in the vault instead of the default modes of newly created directories.
+#[cfg(unix)]
+#[test]
+fn a_private_source_keeps_its_narrower_modes_in_the_vault() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new()?;
+    let vault = temp.vault()?;
+    let source = temp.0.join("private-skill");
+    skill(&source, "private-skill", "Private reference.")?;
+    fs::create_dir(source.join("notes"))?;
+    fs::write(source.join("notes/secret.txt"), "private notes\n")?;
+    fs::set_permissions(
+        source.join("notes/secret.txt"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    fs::set_permissions(source.join("SKILL.md"), fs::Permissions::from_mode(0o640))?;
+    fs::set_permissions(source.join("notes"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o750))?;
+    temp.add(&vault, &source, &ImportOptions::default())?;
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(fs::metadata(path)?.permissions().mode() & 0o777) };
+    let target = vault.root.join("skills/private-skill");
+    assert_eq!(
+        [
+            mode(&target)? & !0o750,
+            mode(&target.join("notes"))? & !0o700,
+            mode(&target.join("notes/secret.txt"))?,
+            mode(&target.join("SKILL.md"))?,
+        ],
+        [0, 0, 0o600, 0o640],
+        "mode bits wider than the source's, then the file modes"
+    );
+    Ok(())
+}
+
+/// 58: rebuilding the index (as a source update of another skill does) keeps
+/// the variant of a location that cannot be read now, such as a disk that
+/// is disconnected, instead of replacing it with the vault copy's hash.
+#[test]
+fn an_index_rebuild_keeps_the_variant_of_an_unavailable_location() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault()?;
+    let canonical = temp.0.join("canonical");
+    skill(&canonical, "chosen", "First version.")?;
+    temp.add(&vault, &canonical, &ImportOptions::default())?;
+    let disk = temp.0.join("disk");
+    let root = disk.join("project/.agents/skills");
+    skill(&root.join("variant"), "chosen", "Second version.")?;
+    import::import_scan(&vault, &[disk.join("project")], &ImportOptions::default())?;
+    let before = vault.show("chosen")?;
+    assert_eq!(before.variants.len(), 1);
+    fs::rename(&disk, temp.0.join("disk-detached"))?;
+    kinana_core::index::rebuild_for_vault(&vault.index_path, &vault.root, &vault.records()?)?;
+    let after = vault.show("chosen")?;
+    assert_eq!(after.locations, before.locations);
+    assert_eq!(
+        after
+            .variants
+            .iter()
+            .map(|v| (&v.path, &v.content_hash))
+            .collect::<Vec<_>>(),
+        before
+            .variants
+            .iter()
+            .map(|v| (&v.path, &v.content_hash))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}

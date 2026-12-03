@@ -1,5 +1,8 @@
+// A drive (C:\ or C:/) or UNC (\\server) start marks a Windows path. On macOS
+// a backslash is an ordinary character in a name.
+export function windowsPath(path:string):boolean {return /^[A-Za-z]:[\\/]|^\\\\/.test(path);}
 export function displayPath(path:string,home:string,project?:string):string {
- const separator=path.includes("\\")?"\\":"/";
+ const separator=windowsPath(path)&&path.includes("\\")?"\\":"/";
  function relative(base:string){const root=base.replace(/[\\/]+$/,"");return path===root?"":path.startsWith(root+separator)?path.slice(root.length+1):null;}
  if(project){const part=relative(project);if(part!==null)return part||".";}
  if(home){const part=relative(home);if(part!==null)return part?`~${separator}${part}`:"~";}

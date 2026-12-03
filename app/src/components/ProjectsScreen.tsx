@@ -1,6 +1,7 @@
 import { UiMark } from "./UiMark";
 import {AuditDetails} from "./AuditDetails";
 import {visibleName} from "../lib/paths";
+import {afterClassification} from "../lib/classification";
 import {PathView} from "./PathView";
 import {CodeNotices} from "./CodeNotices";
 import {reasonText} from "../reasons";
@@ -111,7 +112,7 @@ export function ProjectsScreen({t,home,onImported}:{t:Text;home:string;onImporte
     </section>}
     <div className="project-section-title"><h3>{p.active}</h3>{project.activations.length>0&&<Button variant="ghost" size="sm" data-testid="unuse-all" onClick={()=>setOperation({action:"unuse",ids:Array.from(new Set(project.activations.map(a=>a.id)))})}><Unlink/>{p.removeAll}</Button>}</div>
     <div className="activation-list" data-testid="project-activations">{project.activations.length?project.activations.map(a=><article className="activation-row" key={`${a.agent}-${a.id}`} data-testid={`activation-${a.agent}-${a.id}`} data-state={a.state}><div className="activation-top"><strong dir="auto">{visibleName(a.name)}</strong><Badge variant="outline">{a.agent==="claude"?t.claude:a.agent==="cursor"?t.cursor:t.codex}</Badge><span className={`project-state state-${a.state}`} title={reasonText(a.reason_code,t.locale)}>{a.state in p?p[a.state as keyof typeof p]:a.state}</span></div><div className="activation-meta"><span>{a.mode==="link"?<Link2/>:<Copy/>}{a.mode==="link"?p.link:p.copy}{" "}<UiMark/>{" "}{a.invocation==="manual"?p.manual:p.auto}</span><Button variant="ghost" size="sm" data-testid={`unuse-${a.agent}-${a.id}`} onClick={()=>setOperation({action:"unuse",id:a.id,agent:a.agent})}><Unlink/>{p.remove}</Button></div><p className="project-path"><PathView path={a.target} project={project.path}/></p>{a.agent==="cursor"&&<p className="project-help" data-testid="cursor-editor-support">{p.cursorSupport}</p>}{a.target.includes("/.agents/skills/")&&<p className="project-help" data-testid="shared-agent-path"><bdi dir="ltr">.agents/skills</bdi>{" "}<UiMark/>{" "}{p.sharedPath}</p>}{a.state!=="current"&&<p className="notice" dir="auto">{reasonText(a.reason_code,t.locale)}</p>}</article>):<p className="project-empty" data-testid="project-empty-activations">{p.no_lock}. {p.emptyActivationHelp}</p>}</div>
-    <ProjectHealth project={project.path} t={t}/>
+    <ProjectHealth key={project.path} project={project.path} t={t}/>
     {matching.length>0&&<section aria-label={p.linkedLocal} data-testid="project-linked-skills">
      <div className="project-section-title"><h3>{p.linkedLocal}</h3></div>
      <div>{matching.map(item=>localSkill(item,item.entry.skill_id))}</div>
@@ -130,7 +131,7 @@ export function ProjectsScreen({t,home,onImported}:{t:Text;home:string;onImporte
     onImported(committed);
     await refresh();
    }}/>}
-  {classifyImported&&<ClassifyDialog t={t} importedIds={classifyImported} onClose={()=>setClassifyImported(undefined)} onSaved={report=>onImported(report.committed)}/>}
+  {classifyImported&&<ClassifyDialog t={t} importedIds={classifyImported} onClose={()=>setClassifyImported(undefined)} onSaved={(report,approvalUndone)=>onImported(report.committed&&afterClassification(report,approvalUndone)!=="undone")}/>}
   {operation&&project&&<ProjectDialog t={t} project={project.path} operation={operation} onClose={()=>setOperation(null)} onSaved={async()=>{setNotice(true);await refresh();}}/>}
  </div>;
 }

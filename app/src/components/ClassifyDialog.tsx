@@ -7,8 +7,8 @@ import { Button } from "./ui/button";
 import { Progress } from "./ui/progress";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "./ui/dialog";
 import { Choice, ErrorNotice } from "./common";
-import { reasonText } from "../reasons";
-import { classificationOutcome, itemReason, showProviderDetails, STOPS_THAT_ASK, unreviewedPiVersion } from "../lib/classification";
+import { agentReason, reasonText } from "../reasons";
+import { approvesAfterRun, classificationOutcome, isolatedPiAsk, isolatedPiWarning, itemReason, piResumeStarts, showProviderDetails, STOPS_THAT_ASK, unreviewedPiVersion, windowAgent } from "../lib/classification";
 import { settingsApi } from "../bridge";
 import { settingsMessages } from "../settings-i18n";
 import { piNotes } from "./PiSettings";
@@ -26,7 +26,9 @@ type Props = {
   chooseBatchAgent?: boolean;
   t: Text;
   onClose: () => void;
-  onSaved: (report: ClassificationReport) => void;
+  /** After the run, and again with `approvalUndone` once the user undid its
+   * automatic approval here (see `afterClassification`). */
+  onSaved: (report: ClassificationReport, approvalUndone?: boolean) => void;
 } & ClassifySelection;
 
 export function ClassifyDialog({ id, all: selectAll, pending, importedIds, chooseBatchAgent, t, onClose, onSaved }: Props) {
@@ -50,14 +52,17 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const [piAccount, setPiAccount] = useState("");
   // The agent saved in box.toml, to say where the window's agent came from (rc4).
   const [savedAgent, setSavedAgent] = useState<string>();
-  // r5/r6 (owner, 2026-11-24): the saved choice to approve the descriptions
-  // of skills that are not risky after the run, and the state of its undo.
-  const [autoApprove, setAutoApprove] = useState(true);
+  // r5/r6 (owner, 2026-11-24): the state of the undo of the automatic
+  // approval. Whether the run approves comes from its preview (03).
   const [showApproved, setShowApproved] = useState(false);
   const [approvalUndo, setApprovalUndo] = useState<"idle" | "confirming" | "busy" | "done">("idle");
   const [approvalError, setApprovalError] = useState<CoreError>();
   // The Pi confirmation the user accepted after a PI_CONFIRMATION_REQUIRED stop.
   const [piToken, setPiToken] = useState<string>();
+  // 02: set by «وافق وصنّف عبر Pi»; the resume starts once its preview loads.
+  const [piApproved, setPiApproved] = useState(false);
+  // 0.7: the unreviewed Pi version the user confirmed to run isolated.
+  const [piUnreviewed, setPiUnreviewed] = useState<string>();
   // Bumped to reload the preview after a stale Pi approval.
   const [previewNonce, setPreviewNonce] = useState(0);
   // r4: how long the current skill has run, against core's 120-second limit
@@ -71,7 +76,6 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       if (!active) return;
       setPiAccount(s.config?.classification_pi?.account || "");
       setPiEnabled(s.config?.classification_pi?.enabled ?? false);
-      setAutoApprove(s.config?.auto_approve_descriptions ?? true);
       setSavedAgent(s.config?.classification_agent || "claude");
       if (batchChoice) setAgent((s.config?.classification_agent || "claude") as BatchAgent);
     }).catch(e => { if (active && batchChoice) { setError(asError(e)); setLoading(false); } });
@@ -103,7 +107,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       await api.undoAutoApproval(approved.commit);
       setApprovalUndo("done");
       setShowApproved(false);
-      onSaved(report);
+      onSaved(report, true);
     } catch (e) {
       setApprovalError(asError(e));
       setApprovalUndo("idle");
@@ -114,7 +118,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     if (batchChoice && !agent) return;
     let active = true;
     setLoading(true);
-    void api.previewClassify(id, selectAll, agent, remaining, pending, batchChoice).then(value => {
+    void api.previewClassify(id, selectAll, agent, remaining, pending, batchChoice, piUnreviewed).then(value => {
       if (active) setPreview(value);
     }).catch(e => {
       if (active) setError(asError(e));
@@ -122,7 +126,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [id, selectAll, pending, agent, remaining, previewNonce, batchChoice]);
+  }, [id, selectAll, pending, agent, remaining, previewNonce, batchChoice, piUnreviewed]);
 
   useEffect(() => {
     const id = progress?.current_id;
@@ -186,13 +190,16 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     setLoading(true);
     try {
       // The agent the preview used, so a settings change since is refused.
-      await api.startClassify(id, preview.estimated_tokens, selectAll, preview.agent ?? agent, remaining, piToken, pending, batchChoice);
+      await api.startClassify(id, preview.estimated_tokens, selectAll, preview.agent ?? agent, remaining, piToken, pending, batchChoice, piUnreviewed);
       setRunning(true);
     } catch (e) { setError(asError(e)); }
     finally { setLoading(false); }
   }
 
   const estimate = preview?.estimated_tokens;
+  // 02 (owner, 2026-12-02): after «وافق وصنّف عبر Pi» the run is Pi's alone.
+  const shownAgent = windowAgent(preview?.agent, piToken);
+  const piResume = shownAgent === "pi" && preview?.agent === "auto";
   const piDestination = preview?.agent === "pi" ? estimate?.direct_pi : preview?.pi_confirmation;
   const number = new Intl.NumberFormat(t.locale);
   const outcome = classificationOutcome(report?.items || []);
@@ -216,6 +223,8 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       setRemaining(left);
     }
     setPiToken(undefined);
+    setPiApproved(false);
+    setPiUnreviewed(undefined);
     setError(undefined);
     setReport(undefined);
     setPreview(undefined);
@@ -232,11 +241,22 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   useEffect(() => {
     if (error?.code === "PI_CONFIRMATION_CHANGED" || error?.code === "CLASSIFY_ESTIMATE_CHANGED") {
       setPiToken(undefined);
+      setPiApproved(false);
       setPreview(undefined);
       setPreviewNonce(n => n + 1);
     }
   }, [error?.code]);
-  function continueWithPi() { if (!piAsk) return; if (left?.length) setRemaining(left); setPiToken(piAsk.token); setError(undefined); setReport(undefined); if (left?.length) setPreview(undefined); setProgress(undefined); }
+  function continueWithPi() { if (!piAsk) return; if (left?.length) setRemaining(left); setPiToken(piAsk.token); setPiApproved(true); setError(undefined); setReport(undefined); if (left?.length) setPreview(undefined); setProgress(undefined); }
+  // 02 (owner, 2026-12-02): the approval box named Pi, its provider and
+  // model; approving it resumes the remaining skills through Pi at once, with
+  // no second confirmation. Core refuses a confirmation that no longer
+  // matches, and the box then asks again from the reloaded preview.
+  useEffect(() => {
+    if (!piResumeStarts({approved: piApproved, preview: !!preview, loading, running})) return;
+    setPiApproved(false);
+    void start();
+    // start reads this render's preview and Pi confirmation.
+  }, [piApproved, preview, loading, running]);
   const ar = t.locale === "ar";
   const clock = (ms: number) => { const seconds = Math.max(0, Math.floor(ms / 1000)); return `${number.format(Math.floor(seconds / 60))}:${number.format(seconds % 60).padStart(2, number.format(0))}`; };
   // Core's reason texts name Claude; Pi's own wording for its codes.
@@ -253,11 +273,14 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     AGENT_CONNECTION_FAILED: ["فشل طلب Pi إلى مزوّد الموديل فبدأ إعادة المحاولة؛ أُوقف قبلها ولم يُستخدم شيء مما أعاده.", "Pi's request to the model provider failed and it began retrying; it was stopped first and nothing it returned was used."],
     PI_APPEND_SYSTEM_FILE: ["ملف تعليمات Pi الإضافي (APPEND_SYSTEM.md) في مجلد إعداداته يمنع التصنيف عبر كنانة؛ لم يُشغَّل Pi. غيّر اسمه أو انقله مؤقتًا أثناء التصنيف ثم أعده.", "Pi's extra instructions file (APPEND_SYSTEM.md) in its settings folder blocks classifying through Kinana; Pi was not started. Rename or move it while you classify, then put it back."],
     AGENT_VERSION_UNVERIFIED: ["إصدار Pi المثبت غير مراجَع؛ لم يُرسل له أي نص.", "The installed Pi version is not reviewed; it was sent nothing."],
+    PI_UNREVIEWED_CONFIRMATION_REQUIRED: ["إصدار Pi المثبت غير مراجَع، ويمكن تشغيله معزولًا بعد موافقتك؛ لم يُشغَّل بعد.", "The installed Pi version is not reviewed and can run isolated after your approval; it has not run."],
+    PI_SANDBOX_CHECK_FAILED: ["فشل فحص عزل macOS، فلا يُشغَّل إصدار Pi غير المراجَع؛ لم يُرسل له أي نص.", "The macOS isolation check failed, so the unreviewed Pi version does not run; it was sent nothing."],
+    PI_PROVIDER_NOT_IN_TABLE: ["مزوّد Pi ليس في جدول عناوين المزوّدين في كنانة، فلا يُشغَّل الإصدار غير المراجَع معزولًا؛ لم يُرسل له أي نص.", "Pi's provider is not in Kinana's table of provider addresses, so the unreviewed version cannot run isolated; it was sent nothing."],
     AGENT_PACKAGE_UNVERIFIED: ["ملفات حزمة Pi لا تطابق الإصدار المراجَع؛ لم يُشغَّل Pi ولم يُرسل له أي نص.", "Pi's package files do not match the reviewed version; Pi was not started and was sent nothing."],
     INVALID_AGENT_PROPOSAL: ["رد Pi غير صالح بعد محاولتين.", "Pi's answer was invalid after two attempts."],
     AGENT_TIMEOUT: ["تجاوز Pi المهلة المحددة لهذه المهارة.", "Pi exceeded the time limit for this skill."],
     INVALID_PI_SETTINGS: ["إعدادات Pi غير صالحة؛ لم يُشغَّل.", "Pi's settings are invalid; it was not started."],
-  } as Record<string, string[]>)[code]?.[arabic ? 0 : 1] ?? code;
+  } as Record<string, string[]>)[code]?.[arabic ? 0 : 1] ?? agentReason(code, "pi", arabic ? "ar" : "en") ?? code;
   // A sign-in, limit, credit or model stop that came from Pi names Pi, not
   // Claude (owner, 2026-11-19, live test report, item 1d).
   const stopFromPi = !!report?.stopped?.providers?.some(p => p.agent === "pi" && p.reason_code === report?.stopped?.reason_code && ["AGENT_NOT_LOGGED_IN", "AGENT_USAGE_LIMIT", "AGENT_CREDIT_EXHAUSTED", "AGENT_MODEL_UNAVAILABLE"].includes(p.reason_code || ""));
@@ -265,6 +288,17 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const providerStatus = (status: string) => ({ planned: ar ? "سيُستخدم" : "will be used", failed: ar ? "لم ينجح" : "did not succeed", unsupported: ar ? "غير مدعوم للتصنيف" : "not supported for classification", disabled: ar ? "غير مفعّل" : "not enabled", fallback: ar ? "احتياطي إن لم ينجح Claude (تجريبي)" : "fallback if Claude fails (experimental)" } as Record<string, string>)[status] || status;
   const stoppedProviders = report?.stopped?.providers;
   const piVersion = unreviewedPiVersion(report?.stopped?.message || "", stoppedProviders || []);
+  const isolatedAsk = isolatedPiAsk(report?.stopped?.message || "", stoppedProviders || []);
+  function runIsolated() {
+    if (!isolatedAsk) return;
+    if (left?.length) setRemaining(left);
+    setPiUnreviewed(isolatedAsk.version);
+    setPreviewNonce(n => n + 1);
+    setError(undefined);
+    setReport(undefined);
+    setPreview(undefined);
+    setProgress(undefined);
+  }
   const hasStoppedProviders = !!stoppedProviders?.length;
   const providers = stoppedProviders?.length ? stoppedProviders : preview?.providers || [];
   const providerDetails = showProviderDetails(providers, hasStoppedProviders) && (
@@ -288,9 +322,9 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       </DialogHeader>
       {/* rc4 (owner, 2026-11-30, KIN-19): the agent that will run, where the
           choice came from, and what it uses up; "Claude" only when Claude can run. */}
-      {preview?.agent && !keywordId && !report && <p className="classify-agent" data-testid="classify-agent" data-agent={preview.agent} data-source={savedAgent && preview.agent !== savedAgent ? "window" : "settings"}>
-        <strong>{agentLine(preview.agent, savedAgent && preview.agent !== savedAgent ? "window" : "settings", piEnabled, t.locale)}</strong>
-        {usageText(preview.agent, t.locale) && <> {usageText(preview.agent, t.locale)}</>}
+      {shownAgent && !keywordId && !report && <p className="classify-agent" data-testid="classify-agent" data-agent={shownAgent} data-source={piResume || (savedAgent && shownAgent !== savedAgent) ? "window" : "settings"}>
+        <strong>{agentLine(shownAgent, piResume || (savedAgent && shownAgent !== savedAgent) ? "window" : "settings", piEnabled, t.locale)}</strong>
+        {usageText(shownAgent, t.locale) && <> {usageText(shownAgent, t.locale)}</>}
       </p>}
       {all ? <p data-testid="classify-count">{t.skills}: <bdi>{number.format(preview?.selected || 0)}</bdi></p> : <p dir="auto"><strong>{keywordId ?? id}</strong></p>}
       {batchChoice && !running && !report && !keywordId && <Choice testId="scan-classification-agent"
@@ -306,15 +340,15 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       {loading && <p role="status">{t.loading}</p>}
       {estimate && <dl className="cost-estimate" data-testid="classify-estimate">
         {[[t.agentCalls, preview.estimated_agent_calls], [t.fixedPerCall, estimate.fixed_tokens_per_call], [t.fixedTotal, estimate.fixed_tokens_total], [all ? t.skillTokensAll : t.skillTokens, estimate.skill_tokens_total], [t.totalTokens, estimate.total_input_tokens], [t.retryTokens, estimate.retry_limit_input_tokens]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{number.format(Number(value))}</dd></div>)}
-        {claudeMayRun(preview?.agent ?? "") && <div data-testid="classify-claude-model"><dt>{ar ? "موديل Claude" : "Claude model"}</dt><dd><bdi>{estimate.claude?.model || (ar ? "افتراضي Claude Code" : "Claude Code default")}</bdi></dd></div>}
-        {claudeMayRun(preview?.agent ?? "") && estimate.claude?.effort && <div data-testid="classify-claude-effort"><dt>{ar ? "جهد Claude" : "Claude effort"}</dt><dd><bdi>{estimate.claude.effort}</bdi></dd></div>}
+        {claudeMayRun(shownAgent ?? "") && <div data-testid="classify-claude-model"><dt>{ar ? "موديل Claude" : "Claude model"}</dt><dd><bdi>{estimate.claude?.model || (ar ? "افتراضي Claude Code" : "Claude Code default")}</bdi></dd></div>}
+        {claudeMayRun(shownAgent ?? "") && estimate.claude?.effort && <div data-testid="classify-claude-effort"><dt>{ar ? "جهد Claude" : "Claude effort"}</dt><dd><bdi>{estimate.claude.effort}</bdi></dd></div>}
         {/* The calibration's source log is a development path; it never reaches the screen. */}
         {estimate.calibration && <div><dt>{t.estimateBasis}</dt><dd data-testid="classify-estimate-basis">{t.estimateBasisValue}</dd></div>}
       </dl>}
-      {!hasStoppedProviders && providerDetails}
-      {preview && !report && !keywordId && agent !== "keywords" && autoApprove && <p className="settings-help" data-testid="classify-auto-approve-note">{ar ? "بعد التصنيف تُعتمد أوصاف المهارات غير مرتفعة المخاطر تلقائيًا في commit يمكن التراجع عنه، وتبقى مرتفعة المخاطر بانتظار مراجعتك. يمكن إيقاف ذلك من الإعدادات." : "After the run, the descriptions of skills that are not high risk are approved automatically in a commit you can undo; high-risk skills wait for your review. You can turn this off in Settings."}</p>}
+      {!hasStoppedProviders && !piResume && providerDetails}
+      {preview && !report && !keywordId && agent !== "keywords" && approvesAfterRun(preview) && <p className="settings-help" data-testid="classify-auto-approve-note">{ar ? "بعد التصنيف تُعتمد أوصاف المهارات غير مرتفعة المخاطر تلقائيًا في commit يمكن التراجع عنه، وتبقى مرتفعة المخاطر بانتظار مراجعتك. يمكن إيقاف ذلك من الإعدادات." : "After the run, the descriptions of skills that are not high risk are approved automatically in a commit you can undo; high-risk skills wait for your review. You can turn this off in Settings."}</p>}
       {providers.some(p => p.agent === "pi" && (p.status === "planned" || p.status === "fallback")) && <ul className="classification-providers" data-testid="pi-notes">
-        {piDestination && <li data-testid="pi-preview-model">{preview?.agent === "pi" ? "Pi" : ar ? "Pi إن لزم" : "Pi if needed"}: <bdi dir="ltr">{piDestination.provider}</bdi>{" "}<UiMark/>{" "}<bdi dir="ltr">{piDestination.model}</bdi>{piDestination.model_default && <> ({ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"})</>}</li>}
+        {piDestination && <li data-testid="pi-preview-model">{shownAgent === "pi" ? "Pi" : ar ? "Pi إن لزم" : "Pi if needed"}: <bdi dir="ltr">{piDestination.provider}</bdi>{" "}<UiMark/>{" "}<bdi dir="ltr">{piDestination.model}</bdi>{piDestination.model_default && <> ({ar ? "افتراضي Pi لهذا المزوّد" : "Pi's default for this provider"})</>}</li>}
         <li>{piNotes[ar ? "ar" : "en"][(piAccount || "unspecified") as "subscription" | "api_key" | "unspecified"]}</li>
         <li>{piNotes[ar ? "ar" : "en"].uncalibrated}</li>
         <li>{piNotes[ar ? "ar" : "en"].cache}</li>
@@ -328,6 +362,11 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
         </dl>
         <p>{ar ? `لـ${number.format(piAsk.skills)} مهارة، استدعاء لكل مهارة ومحاولة إضافية واحدة إن لزم. الرفض يوقف التصنيف ولا يكتب شيئًا للمهارات غير المكتملة.` : `For ${piAsk.skills} skills: one call each, plus one retry if needed. Declining stops here and writes nothing for the skills not classified.`}</p>
         <div className="button-row"><Button data-testid="pi-confirm" disabled={loading} onClick={continueWithPi}>{ar ? "وافق وصنّف عبر Pi" : "Approve and classify with Pi"}</Button></div>
+      </div>}
+      {isolatedAsk && !running && <div role="alert" className="classification-warning" data-testid="pi-isolated-confirmation">
+        <strong>{ar ? <>تشغيل Pi <bdi dir="ltr">{isolatedAsk.version}</bdi> معزولًا؟</> : <>Run Pi {isolatedAsk.version} isolated?</>}</strong>
+        <p data-testid="pi-isolated-warning">{isolatedPiWarning[ar ? "ar" : "en"]}</p>
+        <div className="button-row"><Button data-testid="pi-isolated-confirm" disabled={loading} onClick={runIsolated}>{ar ? "شغّله معزولًا" : "Run it isolated"}</Button></div>
       </div>}
       {askAgent && !running && <div className="button-row" data-testid="classify-choose-agent">
         <Button data-testid="classify-with-claude" disabled={loading} onClick={() => choose("claude")}>{piVersion ? (ar ? "استخدم Claude لهذه الدفعة" : "Use Claude for this batch") : left?.length ? (ar ? `صنّف المتبقية (${number.format(left.length)}) عبر Claude` : `Classify the remaining ${left.length} with Claude`) : (ar ? "صنّف عبر Claude" : "Classify with Claude")}</Button>
@@ -387,7 +426,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       </div>}
       <DialogFooter>
         <Button variant="outline" data-testid="cancel-classify" disabled={(loading && !batchChoice) || (running && (committing || stopping))} onClick={() => void close()}>{report ? t.close : batchChoice&&!running ? (ar?"تخطَّ التصنيف":"Skip classification") : t.cancel}</Button>
-        {preview && !report && <Button data-testid="confirm-classify" disabled={loading || running || !preview.selected} onClick={() => void start()}>{t.confirmClassify}</Button>}
+        {preview && !report && <Button data-testid="confirm-classify" disabled={loading || running || piApproved || !preview.selected} onClick={() => void start()}>{t.confirmClassify}</Button>}
       </DialogFooter>
     </DialogContent>
   </Dialog>;

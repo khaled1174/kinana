@@ -206,3 +206,44 @@ fn agent_confirmation_and_estimate_are_rechecked_in_core_before_any_write() {
     );
     assert!(!f.vault.index_path.parent().unwrap().join("tmp").exists());
 }
+
+#[test]
+fn detail_names_a_project_it_could_not_inspect_and_keeps_the_others() {
+    let f = Fixture::new();
+    let mut projects = Vec::new();
+    for name in ["first", "second"] {
+        let project = f.root.join(name);
+        fs::create_dir(&project).unwrap();
+        kinana_core::activate::activate(
+            &f.vault,
+            &kinana_core::ActivateOptions {
+                project: project.clone(),
+                home: f.root.clone(),
+                selections: vec!["reveal-safe".into()],
+                agent: "claude".into(),
+                mode: "link".into(),
+                include_secondary: vec![],
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        projects.push(project);
+    }
+    // The second project's disk is gone (unmounted, renamed or deleted).
+    fs::rename(&projects[1], f.root.join("second-away")).unwrap();
+    let report = catalog::detail(&f.vault, "reveal-safe").unwrap();
+    assert_eq!(report.projects, vec![projects[0].clone()]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(projects[1].to_str().unwrap())),
+        "{:?}",
+        report.warnings
+    );
+    let value = kinana_core::diagnostics::detail(&report).unwrap();
+    assert_eq!(
+        value["diagnostic_codes"],
+        serde_json::json!(["PROJECT_INSPECTION_NOTICE"])
+    );
+}

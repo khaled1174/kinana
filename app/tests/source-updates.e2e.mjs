@@ -1,6 +1,6 @@
 import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
-import {readFileSync,writeFileSync,mkdirSync,readdirSync,lstatSync,readlinkSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdirSync,readdirSync,lstatSync,readlinkSync,existsSync,unlinkSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
@@ -27,5 +27,34 @@ describe('Reviewed GitHub source updates through the native app',()=>{
   await $('[data-testid="cancel-source-update"]').click();await browser.waitUntil(async()=>!await $('.source-update-dialog').isExisting());assert.deepEqual(managed(),before);await $('[data-testid="language"]').click();await review();await browser.saveScreenshot(path.join(evidence,'source-update-review-en.png'));await $('[data-testid="allow-source-risky"]').click();await checkpoint('12-risk-acknowledged');await $('[data-testid="confirm-source-update"]').click();await browser.waitUntil(async()=>!await $('.source-update-dialog').isExisting());await browser.waitUntil(async()=>(await $('[data-testid="skill-source-update-probe"] .row-description').getText()).includes('Approved spacing review description'));
   assert.deepEqual(tree(project),projectBefore);await checkpoint('12-stale-copy');const detail=box('show','source-update-probe');assert.equal(detail.metadata.description.active,'improved');assert.equal(detail.metadata.description.improved,pending.improved_description);assert.equal(box('status','--project',project).projects[0].items[0].state,'stale');await browser.saveScreenshot(path.join(evidence,'source-update-completed-en.png'));
   await $('[data-testid="undo"]').click();await $('[data-testid="confirm-undo"]').click();await browser.waitUntil(async()=>JSON.stringify(managed())===JSON.stringify(before));assert.deepEqual(tree(project),projectBefore);writeFileSync(path.join(evidence,'source-ui-results.json'),JSON.stringify({native:true,real_core_and_git:true,network_boundary:'only fixture repository URL redirects to an owned local Git repository',fetches,preview_and_cancel_unchanged:true,diff_script_not_executed:true,approved_description_retained:true,copy_stale_without_project_writes:true,undo_managed_tree_and_sha256_match:true,project_before:projectBefore,project_after:tree(project)},null,2)+'\n');await $('[data-testid="language"]').click();
+ });
+ // 0.7 item 24 (b): a cancel clicked as saving begins is refused by the
+ // engine. The dialog must keep following the update, then refresh the vault
+ // and close. Before the fix it stopped polling: the update was committed but
+ // the dialog stayed open on the old preview and the vault was not refreshed.
+ it('follows a confirmed update whose cancel was refused, then refreshes the vault',async()=>{
+  const before=managed(),upstream=git('rev-parse','HEAD');
+  await check();await $('[data-testid="skill-source-update-probe"]').scrollIntoView();await $('[data-testid="source-update-source-update-probe"]').waitForDisplayed();
+  await $('[data-testid="skill-source-update-probe"] .skill-select').click();await $('[data-testid="review-source-update"]').waitForDisplayed();await review();await $('[data-testid="allow-source-risky"]').click();
+  // The fixture Git holds the vault commit: the engine stays in its committing
+  // stage, after the files are published. The dialog's 100 ms poll waits too,
+  // so it has not yet seen that stage when cancel is clicked: the race a user
+  // hits by clicking cancel as saving begins.
+  writeFileSync(fixture.hold,'hold');
+  await browser.execute(()=>{const original=window.setTimeout;window.__heldPolls=[];window.__releasePolls=()=>{window.setTimeout=original;for(const resume of window.__heldPolls.splice(0))original(resume,0);};window.setTimeout=(callback,ms,...rest)=>ms===100?(window.__heldPolls.push(()=>callback(...rest)),0):original(callback,ms,...rest);});
+  try{
+   await $('[data-testid="confirm-source-update"]').click();
+   await browser.waitUntil(()=>existsSync(fixture.held));await browser.waitUntil(async()=>await browser.execute(()=>window.__heldPolls.length>0));
+   assert.equal(await $('[data-testid="cancel-source-update"]').isEnabled(),true,'the dialog has not seen the committing stage yet');
+   await $('[data-testid="cancel-source-update"]').click();assert.equal(await $('.source-update-dialog').isExisting(),true);
+   await browser.execute(()=>window.__releasePolls());
+   // Still following: the dialog reaches the committing stage and disables cancel.
+   await browser.waitUntil(async()=>!await $('[data-testid="cancel-source-update"]').isEnabled(),{timeoutMsg:'the dialog stopped following the update after its cancel was refused'});
+  }finally{await browser.execute(()=>window.__releasePolls?.());if(existsSync(fixture.hold))unlinkSync(fixture.hold);}
+  await browser.waitUntil(async()=>!await $('.source-update-dialog').isExisting(),{timeoutMsg:'the committed update did not close the dialog'});
+  assert.equal(box('show','source-update-probe').metadata.source.commit,upstream);assert.notDeepEqual(managed(),before);
+  await browser.waitUntil(async()=>!await $('[data-testid="source-update-source-update-probe"]').isExisting(),{timeoutMsg:'the vault was not refreshed after the committed update'});
+  unlinkSync(fixture.held);
+  await $('[data-testid="undo"]').click();await $('[data-testid="confirm-undo"]').click();await browser.waitUntil(async()=>JSON.stringify(managed())===JSON.stringify(before));
  });
 });

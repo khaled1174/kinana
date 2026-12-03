@@ -167,6 +167,12 @@ pub enum Commands {
         /// from a run that stopped with PI_CONFIRMATION_REQUIRED.
         #[arg(long)]
         confirm: Option<String>,
+        /// Run a Pi version that was not reviewed, isolated by the macOS
+        /// sandbox, after reading the warning: the exact version shown in
+        /// PI_UNREVIEWED_CONFIRMATION_REQUIRED. Pi still reads its sign-in
+        /// data and can send it to the provider's address.
+        #[arg(long, value_name = "VERSION")]
+        pi_unreviewed: Option<String>,
     },
     /// Show the description difference or explicitly accept/reject a proposal.
     /// Several IDs with --accept preview the batch; --confirm accepts it in one commit.

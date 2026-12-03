@@ -4,10 +4,10 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.6.1 beta](https://img.shields.io/badge/version-0.6.1--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.6.1-beta)
+[![Version 0.7.0 beta](https://img.shields.io/badge/version-0.7.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.7.0-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.6.1-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.7.0-beta.md)
 
 ## What is Kinana?
 
@@ -90,7 +90,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.6.1 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.6.1-beta), download `Kinana-0.6.1-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.7.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.7.0-beta), download `Kinana-0.7.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -109,7 +109,7 @@ Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The sig
 | Claude Code | Link or copy | Supported | Supported |
 | Codex | Link or copy | Unavailable. Kinana cannot verify that Codex classification disallows local file reads. | Supported |
 | Cursor editor | Link or copy | Unavailable | Unavailable |
-| Pi | Unavailable | Experimental, off by default. Requires reviewed Pi **1.5.2**, **1.6.1** or **1.7.0**. | Unavailable |
+| Pi | Unavailable | Experimental, off by default. Requires reviewed Pi **1.5.2**, **1.6.1** or **1.7.0**. Another version runs in a macOS sandbox after you confirm it. | Unavailable |
 
 Codex and the Cursor editor share the project’s `.agents/skills/` directory. Both can see skills activated there.
 
@@ -131,11 +131,13 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 
 ## Known issues
 
-- Level 1 of skill health is experimental: `kinana report` works, but an agent may not send a report on its own. You can ask it to send one.
-- Agent compatibility uses the agents' documented rules as read on 2026-11-28. Two rules that depend on a project's total skill budget are not checked yet.
-- Windows is not part of this release. Kinana 0.6 is for Apple Silicon Macs only.
+- A suggested description can contain restrictions that are not in the skill. Review the differences before you accept it, or turn off automatic approval.
+- The skill health line for Claude Code is experimental and its live acceptance test has not run yet.
+- A Claude reply about a too-long input can be shown as a used-up usage limit, which stops the batch. A fix waits for real Claude Code error messages.
+- Network drives (SMB/NFS/AFP) are not supported in 0.7 for projects or the vault; support for projects is planned for 0.8.
+- Windows is not part of this release. Kinana 0.7 is for Apple Silicon Macs only.
 
-[Full 0.6.1 beta release notes](RELEASE_NOTES_0.6.1-beta.md)
+[Full 0.7.0 beta release notes](RELEASE_NOTES_0.7.0-beta.md)
 
 ## Roadmap
 

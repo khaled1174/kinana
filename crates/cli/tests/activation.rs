@@ -871,3 +871,55 @@ fn visible_arabic_name_can_activate_but_hidden_formatting_cannot() {
         assert_eq!(snapshot(&project), before);
     }
 }
+
+/// 0.7 item 32 (owner decision 2026-12-02, option 3): a project on a network
+/// volume (smbfs, afpfs, nfs, webdav) is refused before anything is written,
+/// in a preview too, so no staging folder is left behind. The debug-only
+/// `KINANA_TEST_NETWORK_VOLUME` reports one local folder as smbfs: the test
+/// writes to no network disk.
+#[test]
+fn a_project_on_a_network_volume_is_refused_before_any_write() {
+    let sandbox = Sandbox::new();
+    sandbox.initialize();
+    let id = add(&sandbox, "network", "network-probe");
+    let project = project(&sandbox, "network-project");
+    let path = project.to_str().unwrap().to_owned();
+    let before = snapshot(&sandbox.root);
+    for preview in [true, false] {
+        let mut args = use_args(&id, &path, "claude");
+        if preview {
+            args.push("--dry-run");
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &sandbox.home)
+            .env("USERPROFILE", &sandbox.home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("KINANA_TEST_NETWORK_VOLUME", &project)
+            .arg("--vault")
+            .arg(&sandbox.vault)
+            .args(&args)
+            .output()
+            .unwrap();
+        let context = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {context}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED",
+            "{context}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.contains("smbfs"), "{message}");
+        assert!(message.contains(&path), "{message}");
+        assert_eq!(snapshot(&sandbox.root), before, "nothing was written");
+    }
+    // The same project on a local disk is activated as usual.
+    success(&sandbox, &use_args(&id, &path, "claude"));
+    assert!(
+        project
+            .join(".claude/skills")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}

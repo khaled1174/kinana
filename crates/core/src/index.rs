@@ -93,9 +93,19 @@ fn reject_sidecars(path: &Path) -> Result<()> {
 }
 
 fn read_only(path: &Path) -> Result<Connection> {
-    // immutable=1 prevents SQLite from creating journal/shared-memory files on
-    // a read-only command (including init --dry-run). Our cache uses DELETE
-    // journaling, so there are no uncheckpointed WAL records to overlook.
+    Ok(Connection::open_with_flags(
+        immutable_uri(path)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?)
+}
+
+/// immutable=1 prevents SQLite from creating journal/shared-memory files on
+/// a read-only command (including init --dry-run), and mode=ro keeps the
+/// file read-only also where it is attached to another connection. Our cache
+/// uses DELETE journaling, so there are no uncheckpointed WAL records to
+/// overlook; a sidecar beside this version's index is refused before it is
+/// read (`reject_sidecars` in `validated_version`).
+fn immutable_uri(path: &Path) -> Result<String> {
     let mut uri = String::from("file:");
     for byte in path.as_os_str().as_encoded_bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~:".contains(byte) {
@@ -106,11 +116,8 @@ fn read_only(path: &Path) -> Result<Connection> {
                 .map_err(|error| Error::new("INVALID_PATH", error.to_string()))?;
         }
     }
-    uri.push_str("?immutable=1");
-    Ok(Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )?)
+    uri.push_str("?mode=ro&immutable=1");
+    Ok(uri)
 }
 
 /// Complete column lists of schema 1. Schema 2 appends `when_to_use` to the
@@ -251,6 +258,29 @@ fn validated_version(path: &Path) -> Result<Option<i64>> {
     }
 }
 
+/// The tables of schema 2, shared by the index file and by the in-memory
+/// copy a read command answers from before this version's file is built.
+/// SQLite stores each statement as written, indentation included, so the text
+/// is the one earlier files were created with.
+const TABLES: &str = "CREATE TABLE skills (
+                 vault TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+                 description TEXT NOT NULL, category TEXT NOT NULL, audit_level TEXT NOT NULL,
+                 content_hash TEXT NOT NULL, source_url TEXT, added_at TEXT NOT NULL,
+                 role TEXT NOT NULL, tags TEXT NOT NULL,
+                 when_to_use TEXT NOT NULL DEFAULT '', PRIMARY KEY(vault,id)
+             );
+             CREATE VIRTUAL TABLE skills_fts USING fts5(vault UNINDEXED,id UNINDEXED,name,description,role,tags,when_to_use);
+             CREATE TABLE locations (vault TEXT NOT NULL,skill_id TEXT NOT NULL,path TEXT NOT NULL,
+                 content_hash TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(vault,skill_id,path));
+             CREATE TABLE variants (vault TEXT NOT NULL,skill_id TEXT NOT NULL,content_hash TEXT NOT NULL,
+                 path TEXT NOT NULL,PRIMARY KEY(vault,skill_id,path));
+             CREATE TABLE groups (vault TEXT NOT NULL,group_name TEXT NOT NULL,skill_id TEXT NOT NULL,
+                 PRIMARY KEY(vault,group_name,skill_id));
+             CREATE TABLE projects (vault TEXT NOT NULL,path TEXT NOT NULL,bundle TEXT,last_seen TEXT,
+                 PRIMARY KEY(vault,path));
+             CREATE TABLE activations (vault TEXT NOT NULL,project_path TEXT NOT NULL,skill_id TEXT NOT NULL,
+                 agent TEXT NOT NULL,mode TEXT NOT NULL,PRIMARY KEY(vault,project_path,skill_id,agent));";
+
 /// Create an empty cache, or validate an existing cache without changing it.
 pub fn initialize(path: &Path) -> Result<()> {
     let _state_guard = crate::state::write_guard(path, false)?;
@@ -271,30 +301,13 @@ pub fn initialize(path: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         reject_sidecars(&path)?;
         let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        connection.execute_batch(
+        connection.execute_batch(&format!(
             "BEGIN IMMEDIATE;
-             PRAGMA application_id = 1396856881;
-             PRAGMA user_version = 2;
-             CREATE TABLE skills (
-                 vault TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
-                 description TEXT NOT NULL, category TEXT NOT NULL, audit_level TEXT NOT NULL,
-                 content_hash TEXT NOT NULL, source_url TEXT, added_at TEXT NOT NULL,
-                 role TEXT NOT NULL, tags TEXT NOT NULL,
-                 when_to_use TEXT NOT NULL DEFAULT '', PRIMARY KEY(vault,id)
-             );
-             CREATE VIRTUAL TABLE skills_fts USING fts5(vault UNINDEXED,id UNINDEXED,name,description,role,tags,when_to_use);
-             CREATE TABLE locations (vault TEXT NOT NULL,skill_id TEXT NOT NULL,path TEXT NOT NULL,
-                 content_hash TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(vault,skill_id,path));
-             CREATE TABLE variants (vault TEXT NOT NULL,skill_id TEXT NOT NULL,content_hash TEXT NOT NULL,
-                 path TEXT NOT NULL,PRIMARY KEY(vault,skill_id,path));
-             CREATE TABLE groups (vault TEXT NOT NULL,group_name TEXT NOT NULL,skill_id TEXT NOT NULL,
-                 PRIMARY KEY(vault,group_name,skill_id));
-             CREATE TABLE projects (vault TEXT NOT NULL,path TEXT NOT NULL,bundle TEXT,last_seen TEXT,
-                 PRIMARY KEY(vault,path));
-             CREATE TABLE activations (vault TEXT NOT NULL,project_path TEXT NOT NULL,skill_id TEXT NOT NULL,
-                 agent TEXT NOT NULL,mode TEXT NOT NULL,PRIMARY KEY(vault,project_path,skill_id,agent));
-             COMMIT;",
-        )?;
+                 PRAGMA application_id = 1396856881;
+                 PRAGMA user_version = 2;
+                 {TABLES}
+                 COMMIT;"
+        ))?;
         check_connection(&connection).map(|_| ())
     })();
     if result.is_err() {
@@ -353,6 +366,15 @@ fn write_vault_cache(
     records: &[SkillRecord],
     bundles: &[crate::Bundle],
 ) -> Result<()> {
+    // The hash last observed at each location, kept for one that cannot be
+    // read now (a disconnected disk) instead of the vault copy's hash.
+    let stored = {
+        let mut statement = transaction
+            .prepare("SELECT skill_id,path,content_hash FROM locations WHERE vault=?1")?;
+        statement
+            .query_map([scope], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
+            .collect::<std::result::Result<LocationHashes, _>>()?
+    };
     transaction.execute("DELETE FROM skills_fts WHERE vault=?1", [scope])?;
     transaction.execute("DELETE FROM skills WHERE vault=?1", [scope])?;
     transaction.execute("DELETE FROM locations WHERE vault=?1", [scope])?;
@@ -371,6 +393,19 @@ fn write_vault_cache(
             }
         }
     }
+    write_skill_rows(transaction, scope, records)?;
+    write_location_rows(transaction, scope, records, &stored)
+}
+
+/// Content hashes in the `locations` table, by (skill id, path).
+type LocationHashes = std::collections::BTreeMap<(String, String), String>;
+
+/// The `skills` and `skills_fts` rows of one vault scope, which a search reads.
+fn write_skill_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    scope: &str,
+    records: &[SkillRecord],
+) -> Result<()> {
     for record in records {
         let tags = record.tags.join(" ");
         transaction.execute(
@@ -386,18 +421,31 @@ fn write_vault_cache(
             params![scope,record.id,record.name,record.description,record.role,tags,record.when_to_use],
         )?;
     }
+    Ok(())
+}
+
+/// The `locations` and `variants` rows of one vault scope, which `show` reads.
+/// Each found location's payload is hashed here; one that cannot be read
+/// keeps its `stored` hash, or else takes the vault copy's.
+fn write_location_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    scope: &str,
+    records: &[SkillRecord],
+    stored: &LocationHashes,
+) -> Result<()> {
     for record in records {
         for location in &record.source.found_in {
-            let observed_hash = match std::fs::symlink_metadata(location) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                    crate::hash::hash_payload_directory(location)
-                        .unwrap_or_else(|_| record.content_hash.clone())
-                }
-                _ => record.content_hash.clone(),
-            };
             let path = location
                 .to_str()
                 .ok_or_else(|| Error::new("INVALID_PATH", "Location must be valid Unicode"))?;
+            let observed_hash = match std::fs::symlink_metadata(location) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    crate::hash::hash_payload_directory(location).ok()
+                }
+                _ => None,
+            }
+            .or_else(|| stored.get(&(record.id.clone(), path.to_string())).cloned())
+            .unwrap_or_else(|| record.content_hash.clone());
             transaction.execute("INSERT OR REPLACE INTO locations (vault,skill_id,path,content_hash,kind) VALUES (?1,?2,?3,?4,?5)",
                 params![scope,record.id,path,observed_hash,record.source.kind])?;
             if observed_hash != record.content_hash {
@@ -412,20 +460,31 @@ fn write_vault_cache(
 /// Whether `path` is a schema 1 index, judged by its header alone: SQLite is
 /// not asked to open the file, so nothing can be created beside it.
 fn is_legacy_index(path: &Path) -> Result<bool> {
+    Ok(header_version(path)? == Some(LEGACY_SCHEMA_VERSION))
+}
+
+/// The schema version in the header of a Kinana SQLite file, read from its
+/// first 100 bytes; `None` for anything else or no file.
+fn header_version(path: &Path) -> Result<Option<i64>> {
     use std::io::Read;
     let path = validate_path(path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
     let mut header = Vec::with_capacity(100);
     fs::File::open(&path)?.take(100).read_to_end(&mut header)?;
-    Ok(header.len() == 100
-        && &header[..16] == b"SQLite format 3\0"
-        && header[68..72] == (APPLICATION_ID as u32).to_be_bytes()
-        && header[60..64] == (LEGACY_SCHEMA_VERSION as u32).to_be_bytes())
+    if header.len() < 100
+        || &header[..16] != b"SQLite format 3\0"
+        || header[68..72] != (APPLICATION_ID as u32).to_be_bytes()
+    {
+        return Ok(None);
+    }
+    Ok(Some(i64::from(u32::from_be_bytes([
+        header[60], header[61], header[62], header[63],
+    ]))))
 }
 
 fn has_skill_rows(path: &Path, scope: &str) -> Result<bool> {
@@ -442,8 +501,19 @@ fn has_skill_rows(path: &Path, scope: &str) -> Result<bool> {
 /// and its registered project locks, the way `doctor --rebuild-index` builds
 /// it. A second vault that shared the old file gets its rows the same way the
 /// first time it is used. Callers run this before a command that is not a
-/// preview; it never writes inside a vault. Returns whether an index was built.
+/// preview and not a read; it never writes inside a vault. Returns whether an
+/// index was built.
 pub fn ensure_built(vault: &crate::vault::Vault) -> Result<bool> {
+    if !would_build(vault)? {
+        return Ok(false);
+    }
+    Ok(recovery::rebuild(vault, false)?.rebuilt)
+}
+
+/// Whether `ensure_built` would build this vault's scope now. Reads only:
+/// the beta's file is judged by its header and both files are opened
+/// immutable, so SQLite creates no journal or shared-memory file beside them.
+fn would_build(vault: &crate::vault::Vault) -> Result<bool> {
     let index = validate_path(&vault.index_path)?;
     if index.file_name().and_then(|name| name.to_str()) != Some(FILE_NAME) {
         return Ok(false);
@@ -473,7 +543,139 @@ pub fn ensure_built(vault: &crate::vault::Vault) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(recovery::rebuild(vault, false)?.rebuilt)
+    Ok(true)
+}
+
+/// Commands that write nothing never build this version's index (owner,
+/// 2026-11-30): the read commands (`list`, `search`, `show`, `doctor`) and the
+/// previews (`adopt` without `--yes`). Where a writing command would build it
+/// first, they answer from this in-memory copy instead: the rows a rebuild
+/// would publish for this vault, beside the other vaults' rows of an existing
+/// file, so the answer is the one the built file would give. Nothing is
+/// written to disk: the existing file is attached read-only and immutable,
+/// and every row this vault gets lives in memory.
+struct Unbuilt {
+    connection: Connection,
+    scope: String,
+}
+
+impl Unbuilt {
+    /// `None` when the index on disk is the one to read.
+    fn open(vault: &crate::vault::Vault) -> Result<Option<Self>> {
+        if !would_build(vault)? {
+            return Ok(None);
+        }
+        let index = validate_path(&vault.index_path)?;
+        let scope = validate_path(&vault.root)?
+            .to_str()
+            .ok_or_else(|| Error::new("INVALID_PATH", "Vault must be Unicode"))?
+            .to_owned();
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(TABLES)?;
+        // As `recovery::rebuild` decides: a valid file keeps the other
+        // vaults' rows, which a search ranks against too, so they are copied,
+        // read-only; a damaged file of this schema is rebuilt from nothing;
+        // anything else is not built at all.
+        let keep_other_vaults = match validated_version(&index) {
+            Ok(None) => false,
+            Ok(Some(SCHEMA_VERSION)) => true,
+            Ok(Some(version)) => return Err(require_current(version).unwrap_err()),
+            Err(error) => {
+                if header_version(&index)? != Some(SCHEMA_VERSION) {
+                    return Err(error);
+                }
+                false
+            }
+        };
+        if keep_other_vaults {
+            connection.execute("ATTACH DATABASE ?1 AS disk", [immutable_uri(&index)?])?;
+            connection.execute(
+                "INSERT INTO main.skills SELECT * FROM disk.skills WHERE vault<>?1",
+                [&scope],
+            )?;
+            connection.execute(
+                "INSERT INTO main.skills_fts (vault,id,name,description,role,tags,when_to_use)
+                 SELECT vault,id,name,description,role,tags,when_to_use FROM disk.skills_fts
+                 WHERE vault<>?1",
+                [&scope],
+            )?;
+            connection.execute_batch("DETACH DATABASE disk")?;
+        }
+        Ok(Some(Self { connection, scope }))
+    }
+
+    fn write(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>, &str) -> Result<()>,
+    ) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        write(&transaction, &self.scope)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Every row `recovery::rebuild` would publish for this vault, from the
+    /// same inputs and by the same write functions: skills, groups,
+    /// locations and the registered projects' activations. `None` when there
+    /// is nothing to build, or when that build could not run: then the file
+    /// on disk answers, as it did when the build failed before the command.
+    fn as_built(vault: &crate::vault::Vault) -> Option<Self> {
+        let mut unbuilt = Self::open(vault).ok()??;
+        let records = vault.records().ok()?;
+        let definitions = crate::bundles::list(vault).ok()?;
+        let observations = crate::project_registry::inspect(vault).ok()?.projects;
+        unbuilt
+            .write(|transaction, scope| {
+                write_vault_cache(transaction, scope, &records, &definitions)?;
+                for observation in observations
+                    .iter()
+                    .filter(|observation| observation.status == "ok")
+                {
+                    if let Some(lock) = &observation.lock {
+                        write_project_cache(transaction, &observation.project, lock)?;
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+        Some(unbuilt)
+    }
+}
+
+/// Where a command that writes nothing reads this version's index from
+/// (owner, 2026-11-30: `doctor`, `outdated` and the previews do not write
+/// the index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexRead {
+    /// The file on disk as it is. A `--dry-run` preview reads it so.
+    Disk,
+    /// Where a writing command would build this vault's scope first, the
+    /// rows that build would write, in memory (`Unbuilt`); otherwise the
+    /// file on disk. The answer is the one the command gave after that build.
+    AsBuilt,
+}
+
+/// `check`, for a command that does not build the index: with `AsBuilt`,
+/// an index that a writing command would build first counts as present.
+pub fn check_read(vault: &crate::vault::Vault, read: IndexRead) -> Result<()> {
+    if read == IndexRead::AsBuilt && Unbuilt::as_built(vault).is_some() {
+        return Ok(());
+    }
+    check(&vault.index_path)
+}
+
+/// A read-only connection to the activation cache, as `activation_connection`
+/// opens it, or its in-memory copy as built (`IndexRead::AsBuilt`).
+pub(crate) fn activation_reader(
+    vault: &crate::vault::Vault,
+    read: IndexRead,
+) -> Result<Connection> {
+    if read == IndexRead::AsBuilt
+        && let Some(unbuilt) = Unbuilt::as_built(vault)
+    {
+        return Ok(unbuilt.connection);
+    }
+    activation_connection(&vault.index_path, false)
 }
 
 /// Verify the index without creating files or repairing data.
@@ -617,13 +819,42 @@ impl SearchCache {
     }
 }
 
+/// Whether this vault's rows in the index file match its metadata, as
+/// `search` checks them. Reads only; a missing or unreadable index is not
+/// current.
+pub(crate) fn current_for_vault(vault: &crate::vault::Vault) -> bool {
+    vault.records().is_ok_and(|records| {
+        SearchCache::open(vault).is_ok_and(|cache| cache.require_current(&records).is_ok())
+    })
+}
+
 /// Search one vault's scope. Reads only: neither the cache nor the vault is
 /// written, and Git is not involved.
 pub(crate) fn search(vault: &crate::vault::Vault, terms: &str) -> Result<Vec<SkillRecord>> {
     let records = vault.records()?;
-    let cache = SearchCache::open(vault)?;
+    let cache = match unbuilt_search(vault, &records) {
+        Ok(Some(cache)) => cache,
+        // As before, a build that could not run leaves the file on disk to
+        // answer, with its own codes (`INDEX_MISSING`, `INDEX_STALE`).
+        Ok(None) | Err(_) => SearchCache::open(vault)?,
+    };
     cache.require_current(&records)?;
     cache.matching(terms, &records)
+}
+
+fn unbuilt_search(
+    vault: &crate::vault::Vault,
+    records: &[SkillRecord],
+) -> Result<Option<SearchCache>> {
+    let Some(mut unbuilt) = Unbuilt::open(vault)? else {
+        return Ok(None);
+    };
+    unbuilt.write(|transaction, scope| write_skill_rows(transaction, scope, records))?;
+    Ok(Some(SearchCache {
+        connection: unbuilt.connection,
+        scope: unbuilt.scope,
+        version: SCHEMA_VERSION,
+    }))
 }
 
 /// Activation never creates or repairs an index implicitly.
@@ -733,19 +964,43 @@ pub(crate) fn remove_project_cache(
     Ok(())
 }
 
-/// Optional location details from the disposable cache; source metadata remains authoritative.
+/// Optional location details from the disposable cache; source metadata
+/// remains authoritative. Before this version's index is built for the
+/// vault they come from the in-memory copy (`Unbuilt`); nothing is written.
 pub fn detail_locations(
-    path: &Path,
-    vault_root: &Path,
+    vault: &crate::vault::Vault,
     id: &str,
 ) -> Result<(Vec<PathBuf>, Vec<crate::ScanEntry>)> {
-    check(path)?;
-    let path = validate_path(path)?;
-    let scope = validate_path(vault_root)?;
+    if let Ok(Some(mut unbuilt)) = Unbuilt::open(vault)
+        && let Ok(records) = vault.records()
+    {
+        let record = records
+            .into_iter()
+            .filter(|record| record.id == id)
+            .collect::<Vec<_>>();
+        if unbuilt
+            .write(|transaction, scope| {
+                write_location_rows(transaction, scope, &record, &LocationHashes::new())
+            })
+            .is_ok()
+        {
+            return read_locations(&unbuilt.connection, &unbuilt.scope, id);
+        }
+    }
+    check(&vault.index_path)?;
+    let path = validate_path(&vault.index_path)?;
+    let scope = validate_path(&vault.root)?;
     let scope = scope
         .to_str()
         .ok_or_else(|| Error::new("INVALID_PATH", "Vault path must be valid Unicode"))?;
-    let connection = read_only(&path)?;
+    read_locations(&read_only(&path)?, scope, id)
+}
+
+fn read_locations(
+    connection: &Connection,
+    scope: &str,
+    id: &str,
+) -> Result<(Vec<PathBuf>, Vec<crate::ScanEntry>)> {
     let mut statement = connection
         .prepare("SELECT path FROM locations WHERE vault=?1 AND skill_id=?2 ORDER BY path")?;
     let locations = statement
@@ -783,8 +1038,9 @@ pub use recovery::rebuild;
 pub(crate) fn registered_projects_match(
     vault: &crate::vault::Vault,
     observations: &[crate::RegistryObservation],
+    read: IndexRead,
 ) -> Result<bool> {
-    let connection = activation_connection(&vault.index_path, false)?;
+    let connection = activation_reader(vault, read)?;
     let scope = validate_path(&vault.root)?;
     let scope = scope
         .to_str()

@@ -1088,7 +1088,7 @@ fn audit_hides_credential_lines_for_every_matching_rule() {
         let scratch = Scratch::new();
         let skill = scratch.skill(&text);
         let audit = audit_skill(&skill).unwrap();
-        assert_eq!(audit.rules_version, 5);
+        assert_eq!(audit.rules_version, 6);
         assert_eq!(audit.level, "risky");
         assert!(
             audit.details.iter().any(|finding| {
@@ -1101,6 +1101,82 @@ fn audit_hides_credential_lines_for_every_matching_rule() {
             audit.details
         );
         assert!(!serde_json::to_string(&audit).unwrap().contains(&marker));
+    }
+}
+
+/// 0.7 item 16 (owner, 2026-12-02, option a): A1 also withholds a value
+/// after `--pass`, after `--cookie` or `-b`, in a `Cookie:` header, and in a
+/// sentence such as "password is X", on every finding of the line, in the
+/// stored excerpt read back and in agent-written text. Rules version 6.
+#[test]
+fn item16_pass_cookie_and_password_sentence_values_are_withheld() {
+    use kinana_core::Audit;
+    let marker = ["SYNTHETIC", "DO_NOT_EXPOSE", "16x"].join("_");
+    let cases = [
+        format!("curl --pass {marker} https://example.invalid"),
+        format!("curl --pass={marker} https://example.invalid"),
+        format!("mysql --passwd={marker}; curl https://example.invalid"),
+        format!("curl --cookie 'session={marker}' https://example.invalid"),
+        format!("curl --cookie=session={marker} https://example.invalid"),
+        format!("curl -b 'session={marker}' https://example.invalid"),
+        format!("curl -sb session={marker} https://example.invalid"),
+        format!("curl https://example.invalid \\\n-b session={marker}"),
+        format!("curl -H 'Cookie: session={marker}' https://example.invalid"),
+        format!("curl -H \"cookie:{marker}\" https://example.invalid"),
+        format!("curl -H 'Set-Cookie: id={marker}' https://example.invalid"),
+        format!("fetch(\"https://example.invalid\", {{headers: {{\"Cookie\": \"{marker}\"}}}})"),
+        format!("fetch(\"https://example.invalid\", {{headers: [[\"Cookie\", \"{marker}\"]]}})"),
+        format!("The password is {marker}; then curl https://example.invalid"),
+        format!("Password was {marker} before curl https://example.invalid"),
+        format!("the passphrase is {marker}, curl https://example.invalid"),
+    ];
+    for text in &cases {
+        let scratch = Scratch::new();
+        let skill = scratch.skill(text);
+        let audit = audit_skill(&skill).unwrap();
+        assert!(
+            !serde_json::to_string(&audit).unwrap().contains(&marker),
+            "{text}: {:?}",
+            audit.details
+        );
+        assert!(
+            audit
+                .details
+                .iter()
+                .any(|d| d.rule == "network" && d.line.is_some() && d.excerpt.is_none()),
+            "{text}: {:?}",
+            audit.details
+        );
+        assert_eq!(audit.rules_version, 6, "{text}");
+        // The same line stored as an excerpt that claims the current rules
+        // is withheld when it is read back.
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        for detail in stored["details"].as_array_mut().unwrap() {
+            detail.as_object_mut().unwrap().remove("excerpt");
+        }
+        stored["details"][0]["excerpt"] = serde_json::json!(text.replace("\\\n", ""));
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        assert!(
+            !serde_json::to_string(&loaded).unwrap().contains(&marker),
+            "read back: {text}"
+        );
+    }
+    // Lines A1 keeps showing: no value follows a cookie or password word.
+    for text in [
+        "curl https://example.invalid # cookies are cleared",
+        "Explain how a browser stores a cookie for https://example.invalid",
+    ] {
+        let scratch = Scratch::new();
+        let skill = scratch.skill(text);
+        let audit = audit_skill(&skill).unwrap();
+        assert!(
+            audit
+                .details
+                .iter()
+                .any(|d| d.rule == "network" && d.excerpt.is_some()),
+            "{text}: {:?}",
+            audit.details
+        );
     }
 }
 
@@ -1131,6 +1207,24 @@ fn loaded_audits_withhold_legacy_excerpts_but_keep_the_reason_and_location() {
             .contains("synthetic-old-credential")
     );
 
+    let roundtrip: Audit = serde_json::from_value(serde_json::to_value(&audit).unwrap()).unwrap();
+    assert_eq!(roundtrip.details[0].excerpt, audit.details[0].excerpt);
+}
+
+#[test]
+fn a_current_version_excerpt_that_a1_withholds_is_dropped_on_read() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let mut stored = serde_json::to_value(&audit).unwrap();
+    assert!(stored["details"][0]["excerpt"].is_string());
+    // A stored file claiming the current rules, with an excerpt they withhold.
+    stored["details"][0]["excerpt"] = "password=Fixture_value_1234".into();
+    let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+    assert_eq!(loaded.rules_version, kinana_core::audit::RULES_VERSION);
+    assert_eq!(loaded.details[0].excerpt, None);
+    assert_eq!(loaded.details[0].line, audit.details[0].line);
     let roundtrip: Audit = serde_json::from_value(serde_json::to_value(&audit).unwrap()).unwrap();
     assert_eq!(roundtrip.details[0].excerpt, audit.details[0].excerpt);
 }
@@ -1245,4 +1339,268 @@ fn a1_excerpts_are_unchanged_by_the_shared_secret_test() {
         "destructive weak:Some(5)-Some(5) Some(\"chmod 777 ./build\") []",
     ];
     assert_eq!(observed, expected);
+}
+
+/// Cross-review of 17: the other stored text of a finding, its forms, is
+/// shown in the audit details too; a stored file claiming the current rules
+/// keeps a form A1 would withhold.
+#[test]
+fn a_stored_form_the_audit_does_not_give_is_dropped_on_read() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let mut stored = serde_json::to_value(&audit).unwrap();
+    stored["details"][0]["forms"] = serde_json::json!(["password=Fixture_value_1234"]);
+    let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+    assert_eq!(loaded.rules_version, kinana_core::audit::RULES_VERSION);
+    let json = serde_json::to_string(&loaded).unwrap();
+    assert!(!json.contains("Fixture_value_1234"), "{json}");
+}
+
+/// XR round 2 (17b): the other stored text of a finding (rule, path,
+/// reason_code) and the top-level findings list are read as stored.
+#[test]
+fn xr2_17b_other_stored_finding_text_is_read_unchecked() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let mut leaked = Vec::new();
+    for field in ["rule", "path", "reason_code", "findings"] {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        if field == "findings" {
+            stored["findings"] = serde_json::json!(["password=Fixture_value_1234"]);
+        } else {
+            stored["details"][0][field] = serde_json::json!("password=Fixture_value_1234");
+        }
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(loaded.rules_version, kinana_core::audit::RULES_VERSION);
+        if serde_json::to_string(&loaded)
+            .unwrap()
+            .contains("Fixture_value_1234")
+        {
+            leaked.push(field);
+        }
+    }
+    assert!(leaked.is_empty(), "shown as stored: {leaked:?}");
+}
+
+/// XR round 2 (17b): a stored path that names a sensitive file is still
+/// shown on read; A1 withholds that file's content, never its name.
+#[test]
+fn xr2_17b_a_stored_sensitive_file_path_is_still_shown() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    for path in [
+        ".env",
+        "config/.env.local",
+        ".ssh/id_rsa",
+        "node_modules/@scope/x.js",
+    ] {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        stored["details"][0]["path"] = serde_json::json!(path);
+        let reason = format!("{path}: file name suggests secrets");
+        stored["findings"] = serde_json::json!([reason]);
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(loaded.details[0].path, std::path::Path::new(path));
+        assert_eq!(loaded.findings, [reason]);
+    }
+}
+
+/// XR round 3 (17b) hole: a finding's `strength` and `level` and the audit's
+/// top-level `level` are stored text too, and are read as stored.
+#[test]
+fn xr3_17b_stored_strength_and_level_are_read_unchecked() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    assert!(!audit.details.is_empty());
+    let mut leaked = Vec::new();
+    for field in ["strength", "level", "top-level level"] {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        if field == "top-level level" {
+            stored["level"] = serde_json::json!("password=Fixture_value_1234");
+        } else {
+            stored["details"][0][field] = serde_json::json!("password=Fixture_value_1234");
+        }
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        if serde_json::to_string(&loaded).unwrap().contains("Fixture_value_1234") {
+            leaked.push(field);
+        }
+    }
+    assert!(leaked.is_empty(), "shown as stored: {leaked:?}");
+}
+
+/// XR round 3 (17b) probe: secret forms in a stored path / findings line that
+/// stored_path_withheld lets through, next to whether the same text as a
+/// stored `secrets` excerpt is withheld on read (excerpt_withheld). Fails for
+/// URL credentials (`user:pass@`, an https token before '@'), which A1
+/// withholds from an excerpt; the provider token prefixes below A1 shows as
+/// an excerpt too, so they are listed but not failed here.
+#[test]
+fn xr3_17b_secret_forms_in_a_stored_path() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let literal_cases: [(&str, &str); 10] = [
+        ("password=Fixture_value_1234", "Fixture_value_1234"),
+        ("PASSWORD=Fixture_value_1234", "Fixture_value_1234"),
+        ("Password: Fixture_value_1234", "Fixture_value_1234"),
+        ("api_key=Fixture_value_1234", "Fixture_value_1234"),
+        ("token=Fixture_value_1234", "Fixture_value_1234"),
+        ("https://user:Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
+        ("ssh://git:Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
+        ("https://Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
+        ("https://example.invalid/x?token=Fixture_value_1234", "Fixture_value_1234"),
+        ("Authorization: Bearer Fixture_value_1234", "Fixture_value_1234"),
+    ];
+    // Provider-token shapes are built at run time, so this file holds no
+    // literal a secret scanner would take for a key (publish convention,
+    // 2026-11-25; see audit_regression.rs).
+    let mut cases: Vec<(String, &str)> = literal_cases
+        .iter()
+        .map(|(text, value)| ((*text).to_owned(), *value))
+        .collect();
+    cases.extend([
+        (["gh", "p_Fixture0value0123456789abcdefghijkl"].concat(), "Fixture0value0123456789"),
+        (["AK", "IAFIXTUREVALUE1234"].concat(), "FIXTUREVALUE1234"),
+        (["sk-", "ant-api03-Fixture_value_1234567890abcdef"].concat(), "Fixture_value_1234567890"),
+        (["xo", "xb-123456789012-Fixture_value_1234"].concat(), "Fixture_value_1234"),
+    ]);
+    let mut report = Vec::new();
+    for (text, value) in cases {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        stored["details"][0]["path"] = serde_json::json!(text);
+        stored["details"][0]["rule"] = serde_json::json!("secrets");
+        stored["details"][0]["excerpt"] = serde_json::json!(text);
+        stored["findings"] = serde_json::json!([format!("{text}: reason")]);
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        let path_shown = loaded.details[0].path.to_string_lossy().contains(value);
+        let line_shown = loaded.findings.iter().any(|f| f.contains(value));
+        let excerpt_shown = loaded.details[0]
+            .excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains(value));
+        if (path_shown || line_shown) && !excerpt_shown {
+            report.push(format!(
+                "{text:?}: path shown={path_shown} findings line shown={line_shown} | same text as secrets excerpt shown={excerpt_shown}"
+            ));
+        }
+    }
+    assert!(report.is_empty(), "stored path/findings shown:\n{}", report.join("\n"));
+}
+
+/// XR round 4 (17b-b) hole probe: URL credentials that A1 withholds from a
+/// `secrets` excerpt but stored_path_withheld still shows in a stored path or
+/// "path: reason" line: a token userinfo when the scheme is not exactly
+/// `https` (git+https, http) or when the URL does not start the line.
+#[test]
+fn xr4_17b_url_credentials_not_at_line_start_or_other_scheme() {
+    use kinana_core::Audit;
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let cases = [
+        "git+https://Fixture_value_1234@example.invalid/org/repo.git",
+        "http://Fixture_value_1234@example.invalid/x",
+        "docs/see https://Fixture_value_1234@example.invalid/x",
+        "clone https://user:Fixture_value_1234@example.invalid/x",
+        "git+ssh://git:Fixture_value_1234@example.invalid/x",
+    ];
+    let mut report = Vec::new();
+    for text in cases {
+        let value = "Fixture_value_1234";
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        stored["details"][0]["path"] = serde_json::json!(text);
+        stored["details"][0]["rule"] = serde_json::json!("secrets");
+        stored["details"][0]["excerpt"] = serde_json::json!(text);
+        stored["findings"] = serde_json::json!([format!("{text}: reason")]);
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        let path_shown = loaded.details[0].path.to_string_lossy().contains(value);
+        let line_shown = loaded.findings.iter().any(|f| f.contains(value));
+        let excerpt_shown = loaded.details[0]
+            .excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains(value));
+        println!("{text:?}: path shown={path_shown} findings line shown={line_shown} | excerpt shown={excerpt_shown}");
+        if (path_shown || line_shown) && !excerpt_shown {
+            report.push(format!(
+                "{text:?}: path shown={path_shown} findings line shown={line_shown} | same text as secrets excerpt shown={excerpt_shown}"
+            ));
+        }
+    }
+    assert!(report.is_empty(), "stored path/findings shown:\n{}", report.join("\n"));
+}
+
+/// 0.7 item N2 (owner, 2026-12-02, option a, with 16 under rules version 6):
+/// known provider-token shapes and URL forms that the 17b-b check missed are
+/// withheld in a stored path, a stored "path: reason" line and an audit
+/// excerpt. The narrower stored-path check (17b) stays: a sensitive file
+/// name, an '@' in a package path and an scp address with a plain user name
+/// are still shown.
+#[test]
+fn n2_token_shapes_and_url_forms_are_withheld_in_stored_paths_and_excerpts() {
+    use kinana_core::Audit;
+    let value = "Fixture0value0123456789";
+    // Provider-token shapes are built at run time (publish convention).
+    let cases: Vec<String> = vec![
+        ["gh", "p_", value, "abcdefghijklm"].concat(),
+        ["gh", "p_", value].concat(),
+        ["AK", "IA", "FIXTURE0VALUE0123456789"].concat(),
+        ["sk-", "ant-api03-", value].concat(),
+        ["xo", "xb-123456789012-", value].concat(),
+        format!("https://abc/{value}@example.invalid/org/repo"),
+        format!("https://ab#{value}@example.invalid/x"),
+        format!("git+https://{value}/x@example.invalid/x"),
+        format!("//{value}@example.invalid/x"),
+        format!("clone //{value}@example.invalid/x"),
+        format!("{}@github.com:org/repo", ["gh", "p_", value].concat()),
+        format!("abc/{value}@example.invalid:org/repo"),
+        format!("{value}{value}@example.invalid:org/repo"),
+    ];
+    let scratch = Scratch::new();
+    let skill = scratch.skill("curl https://example.invalid");
+    let audit = audit_skill(&skill).unwrap();
+    let mut report = Vec::new();
+    for text in &cases {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        stored["details"][0]["path"] = serde_json::json!(text);
+        stored["details"][0]["rule"] = serde_json::json!("secrets");
+        stored["details"][0]["excerpt"] = serde_json::json!(text);
+        stored["findings"] = serde_json::json!([format!("{text}: reason")]);
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        let json = serde_json::to_string(&loaded).unwrap();
+        if json.contains(value) {
+            report.push(format!("stored {text:?}: {json}"));
+        }
+        // The same text on a line the audit reports.
+        let scratch = Scratch::new();
+        let skill = scratch.skill(&format!("Use {text} then curl https://example.invalid"));
+        let fresh = serde_json::to_string(&audit_skill(&skill).unwrap()).unwrap();
+        if fresh.contains(value) {
+            report.push(format!("excerpt {text:?}: {fresh}"));
+        }
+    }
+    assert!(report.is_empty(), "shown:\n{}", report.join("\n"));
+
+    // Still shown, as 17b keeps them.
+    for text in [
+        ".env",
+        "node_modules/@scope/x.js",
+        "git@example.invalid:org/repo",
+        "docs/guide.md",
+    ] {
+        let mut stored = serde_json::to_value(&audit).unwrap();
+        stored["details"][0]["path"] = serde_json::json!(text);
+        let reason = format!("{text}: file name suggests secrets");
+        stored["findings"] = serde_json::json!([reason]);
+        let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(loaded.details[0].path, Path::new(text));
+        assert_eq!(loaded.findings, [reason]);
+    }
 }

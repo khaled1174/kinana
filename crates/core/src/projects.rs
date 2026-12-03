@@ -131,8 +131,13 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
                 (".cursor/skills", "cursor"),
             ] {
                 let parent = path.join(directory);
-                if !parent.try_exists()? {
-                    continue;
+                match parent.try_exists() {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        project.warnings.push(Error::from(error).to_string());
+                        continue;
+                    }
                 }
                 let children = (|| -> Result<Vec<PathBuf>> {
                     let parent = index::validate_path(&parent)?;
@@ -154,7 +159,13 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
                     if project.activations.iter().any(|a| a.target == child) {
                         continue;
                     }
-                    let metadata = fs::symlink_metadata(&child)?;
+                    let metadata = match fs::symlink_metadata(&child) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            project.warnings.push(Error::from(error).to_string());
+                            continue;
+                        }
+                    };
                     if metadata.file_type().is_symlink() {
                         project.warnings.push(format!(
                             "Unmanaged symbolic link preserved without following it: {}",

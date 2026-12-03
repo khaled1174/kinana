@@ -783,6 +783,85 @@ fn errors_have_code_reason_code_and_message_and_preserve_exit_semantics() {
     );
 }
 
+/// The exit code a table row of docs/cli-json.md documents for `code`.
+fn documented_exit(code: &str) -> i32 {
+    include_str!("../../../docs/cli-json.md")
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains(&format!("| `{code}` |")))
+        .unwrap_or_else(|| panic!("{code} has no row in an error table"))
+        .rsplit('|')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// 0.7 item 25: the refresh failure after an undo and the refusal of the
+/// next undo are `Error` documents with their documented exit codes.
+#[cfg(unix)]
+#[test]
+fn an_undo_after_a_failed_refresh_is_a_documented_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new();
+    setup(&s);
+    add(&s, "alternate");
+    let dist = s.vault.join("dist");
+    fs::set_permissions(&dist, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = checked(
+        &s,
+        "error",
+        &["undo"],
+        documented_exit("DIST_REFRESH_FAILED"),
+    );
+    assert_eq!(failed["error"]["code"], "DIST_REFRESH_FAILED");
+    for args in [&["undo"][..], &["undo", "--dry-run"][..]] {
+        let refused = checked(
+            &s,
+            "error",
+            args,
+            documented_exit("UNDO_REFRESH_INCOMPLETE"),
+        );
+        assert_eq!(refused["error"]["code"], "UNDO_REFRESH_INCOMPLETE");
+        assert_eq!(refused["error"]["reason_code"], "UNDO_REFRESH_INCOMPLETE");
+    }
+    assert_eq!(documented_exit("UNDO_REFRESH_INCOMPLETE"), 2);
+    fs::set_permissions(&dist, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// 0.7 item 32: a project on a network volume is an `Error` document with
+/// its documented exit code. The debug-only `KINANA_TEST_NETWORK_VOLUME`
+/// reports a local folder as smbfs.
+#[test]
+fn a_network_volume_refusal_is_a_documented_error() {
+    let s = Sandbox::new();
+    setup(&s);
+    let p = project(&s);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"))
+        .env("HOME", &s.home)
+        .env("USERPROFILE", &s.home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("KINANA_TEST_NETWORK_VOLUME", &p)
+        .arg("--vault")
+        .arg(&s.vault)
+        .args(["--json", "use", "api", "--project"])
+        .arg(&p)
+        .args(["--agent", "claude"])
+        .output()
+        .unwrap();
+    let context = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(documented_exit("NETWORK_VOLUME_UNSUPPORTED")),
+        "{context}"
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let doc = contract::document();
+    contract::validate(&doc, &doc["x-error"], &value).unwrap_or_else(|e| panic!("{e}: {context}"));
+    assert_eq!(value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED");
+    assert_eq!(documented_exit("NETWORK_VOLUME_UNSUPPORTED"), 2);
+}
+
 #[test]
 fn optional_restoration_and_rebuild_fields_are_checked_when_present() {
     let s = Sandbox::new();
@@ -1193,7 +1272,7 @@ fn audit_json_withholds_secrets_in_previews_and_stored_reports() {
     assert!(!preview.to_string().contains(&secret));
     checked(&sandbox, "add", &["add", path, "--allow-risky"], 0);
     let current = checked(&sandbox, "show", &["show", "sample"], 0);
-    assert_eq!(current["metadata"]["audit"]["rules_version"], 5);
+    assert_eq!(current["metadata"]["audit"]["rules_version"], 6);
     assert!(
         current["metadata"]["audit"]["details"]
             .as_array()
@@ -1225,4 +1304,147 @@ fn audit_json_withholds_secrets_in_previews_and_stored_reports() {
     assert_eq!(refresh["older"], 1);
     assert!(!refresh.to_string().contains(&secret));
     assert_eq!(fs::read(&meta).unwrap(), original);
+}
+
+/// 0.7 item 16, end to end through the CLI and the vault copy: values after
+/// `--pass`, `--cookie`, `-b`, in a `Cookie:` header and in "password is X"
+/// are withheld from the import preview, `show` and the stored audit. An
+/// audit stored by rules version 5 counts as older, is withheld on read, and
+/// the confirmed re-audit stores the current version without the value.
+#[test]
+fn item16_audit_json_withholds_pass_cookie_and_password_values_end_to_end() {
+    let sandbox = Sandbox::new();
+    checked(&sandbox, "init", &["init"], 0);
+    let source = sandbox.root.join("audit-16");
+    fs::create_dir(&source).unwrap();
+    let secret = ["fixture", "item16", "Q7"].join("-");
+    let lines = [
+        format!("curl --pass {secret} https://example.invalid/a"),
+        format!("curl --cookie 'session={secret}' https://example.invalid/b"),
+        format!("curl -b session={secret} https://example.invalid/c"),
+        format!("curl -H 'Cookie: id={secret}' https://example.invalid/d"),
+        format!("The password is {secret}; curl https://example.invalid/e"),
+    ];
+    fs::write(
+        source.join("SKILL.md"),
+        format!(
+            "---\nname: sample16\ndescription: Synthetic test\n---\n{}\n",
+            lines.join("\n")
+        ),
+    )
+    .unwrap();
+    let path = source.to_str().unwrap();
+    let preview = checked(
+        &sandbox,
+        "add",
+        &["add", path, "--dry-run", "--allow-risky"],
+        0,
+    );
+    assert!(!preview.to_string().contains(&secret), "{preview}");
+    checked(&sandbox, "add", &["add", path, "--allow-risky"], 0);
+    let shown = checked(&sandbox, "show", &["show", "sample16"], 0);
+    let audit = &shown["metadata"]["audit"];
+    assert_eq!(audit["rules_version"], kinana_core::audit::RULES_VERSION);
+    assert_eq!(audit["rules_version"], 6);
+    for line in 5..=9 {
+        assert!(
+            audit["details"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["rule"] == "network" && d["line"] == line && d["excerpt"].is_null()),
+            "line {line}: {audit}"
+        );
+    }
+    assert!(!audit.to_string().contains(&secret), "{audit}");
+    let meta = sandbox.vault.join("meta/sample16.toml");
+    assert!(!fs::read_to_string(&meta).unwrap().contains(&secret));
+
+    // The same audit as rules version 5 stored it, with the excerpt that
+    // version showed for the cookie line.
+    let mut stored: toml::Value = toml::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+    stored["audit"]["rules_version"] = 5.into();
+    for detail in stored["audit"]["details"].as_array_mut().unwrap() {
+        if detail["line"].as_integer() == Some(7) {
+            detail
+                .as_table_mut()
+                .unwrap()
+                .insert("excerpt".into(), lines[2].clone().into());
+        }
+    }
+    fs::write(&meta, toml::to_string(&stored).unwrap()).unwrap();
+    kinana_core::gitlog::commit_paths(
+        &sandbox.vault,
+        "Synthetic rules version 5 audit",
+        &["meta/sample16.toml".into()],
+    )
+    .unwrap();
+    let old = checked(&sandbox, "show", &["show", "sample16"], 0);
+    assert_eq!(old["metadata"]["audit"]["rules_version"], 5);
+    assert!(!old["metadata"]["audit"].to_string().contains(&secret));
+    let refresh = checked(&sandbox, "refresh-audit", &["refresh-audit"], 2);
+    assert_eq!(refresh["older"], 1);
+    assert!(!refresh.to_string().contains(&secret));
+    let token = refresh["preview_token"].as_str().unwrap().to_owned();
+    let done = checked(
+        &sandbox,
+        "refresh-audit",
+        &["refresh-audit", "--confirm", &token],
+        0,
+    );
+    assert_eq!(done["committed"], true);
+    let redone = fs::read_to_string(&meta).unwrap();
+    assert!(redone.contains("rules_version = 6"), "{redone}");
+    assert!(!redone.contains(&secret));
+}
+
+/// 0.7 item N2, end to end: a provider-token shape on a reported line is not
+/// in the import preview, `show` or the stored audit; a stored path or
+/// findings line holding a token shape or a URL form is withheld by `show`.
+#[test]
+fn n2_token_shapes_and_url_forms_are_withheld_end_to_end() {
+    let sandbox = Sandbox::new();
+    checked(&sandbox, "init", &["init"], 0);
+    let source = sandbox.root.join("audit-n2");
+    fs::create_dir(&source).unwrap();
+    let value = "Fixture0value0123456789";
+    let token = ["gh", "p_", value].concat();
+    fs::write(
+        source.join("SKILL.md"),
+        format!("---\nname: samplen2\ndescription: Synthetic test\n---\nUse {token} then curl https://example.invalid/a\n"),
+    )
+    .unwrap();
+    let path = source.to_str().unwrap();
+    let preview = checked(&sandbox, "add", &["add", path, "--dry-run", "--allow-risky"], 0);
+    assert!(!preview.to_string().contains(value), "{preview}");
+    checked(&sandbox, "add", &["add", path, "--allow-risky"], 0);
+    let shown = checked(&sandbox, "show", &["show", "samplen2"], 0);
+    assert!(!shown["metadata"]["audit"].to_string().contains(value));
+    let meta = sandbox.vault.join("meta/samplen2.toml");
+    assert!(!fs::read_to_string(&meta).unwrap().contains(value));
+
+    for stored_path in [
+        format!("https://abc/{value}@example.invalid/x"),
+        format!("//{value}@example.invalid/x"),
+        format!("{token}@github.com:org/repo"),
+        ["AK", "IA", "FIXTURE0VALUE0123456789"].concat(),
+    ] {
+        let mut stored: toml::Value =
+            toml::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        stored["audit"]["details"].as_array_mut().unwrap()[0]
+            .as_table_mut()
+            .unwrap()
+            .insert("path".into(), stored_path.clone().into());
+        stored["audit"]
+            .as_table_mut()
+            .unwrap()
+            .insert("findings".into(), vec![format!("{stored_path}: reason")].into());
+        fs::write(&meta, toml::to_string(&stored).unwrap()).unwrap();
+        let shown = checked(&sandbox, "show", &["show", "samplen2"], 0);
+        let audit = shown["metadata"]["audit"].to_string();
+        assert!(
+            !audit.contains(value) && !audit.contains("FIXTURE0VALUE"),
+            "{stored_path}: {audit}"
+        );
+    }
 }

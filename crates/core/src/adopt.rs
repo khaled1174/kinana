@@ -2,7 +2,7 @@
 use crate::activation_transaction::Snapshot;
 use crate::{
     ActivateOptions, AdoptOptions, AdoptReport, AdoptionCandidate, Error, Result, activate, agents,
-    lockfile, status, vault::Vault,
+    index::IndexRead, lockfile, status, vault::Vault,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +10,20 @@ use std::{
 };
 
 pub fn adopt(vault: &Vault, options: &AdoptOptions) -> Result<AdoptReport> {
-    let (mut report, plan) = prepare(vault, options)?;
+    adopt_with(vault, options, IndexRead::Disk)
+}
+
+/// `adopt`, reading the index as `read` says. The unconfirmed preview (no
+/// `--yes`, no `--dry-run`) does not build the index (owner, 2026-11-30)
+/// and reads it `AsBuilt`: it answers, and the A2 gate refuses, as after
+/// that build. Every other form reads the file on disk.
+pub fn adopt_with(vault: &Vault, options: &AdoptOptions, read: IndexRead) -> Result<AdoptReport> {
+    let read = if options.confirmed || options.dry_run {
+        IndexRead::Disk
+    } else {
+        read
+    };
+    let (mut report, plan) = prepare_with(vault, options, read)?;
     let Some(plan) = plan else { return Ok(report) };
     if !plan.risky.is_empty() {
         return Err(crate::activation_risk::decision(&plan.risky));
@@ -32,6 +45,25 @@ pub fn adopt(vault: &Vault, options: &AdoptOptions) -> Result<AdoptReport> {
 pub(crate) fn prepare(
     vault: &Vault,
     options: &AdoptOptions,
+) -> Result<(AdoptReport, Option<activate::Plan>)> {
+    prepare_with(vault, options, IndexRead::Disk)
+}
+
+/// The A2 gate alone, before `adopt --yes` builds this version's index; as
+/// [`activate::refuse_risk_before_index`].
+pub fn refuse_risk_before_index(vault: &Vault, options: &AdoptOptions) -> Result<()> {
+    match prepare_with(vault, options, IndexRead::AsBuilt) {
+        Ok((_, Some(plan))) if !plan.risky.is_empty() => {
+            Err(crate::activation_risk::decision(&plan.risky))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn prepare_with(
+    vault: &Vault,
+    options: &AdoptOptions,
+    read: IndexRead,
 ) -> Result<(AdoptReport, Option<activate::Plan>)> {
     let normalized = Vault::new(
         crate::index::validate_path(&vault.root)?,
@@ -155,7 +187,7 @@ pub(crate) fn prepare(
         include_secondary: vec![],
         dry_run: options.dry_run,
     };
-    let prepared = activate::prepare_adopt(vault, &activation_options, &targets, &pairs)?;
+    let prepared = activate::prepare_adopt(vault, &activation_options, &targets, &pairs, read)?;
     for candidate in &mut report.candidates {
         if let Some(item) = prepared
             .report

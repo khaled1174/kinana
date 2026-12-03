@@ -16,7 +16,7 @@ export type Groups = {candidates:{skill_ids:string[];category:string|null;reason
 export type ImportReport = {source:string;dry_run:boolean;requires_preparation:boolean;items:{id:string|null;name:string|null;path:string;status:string;content_hash:string|null;review_token:string|null;description?:string|null;audit:Audit;selected:boolean;error:string|null;reason_code?:string|null}[];imported:string[];duplicates:string[];variants:string[];committed:boolean;warnings:string[];diagnostic_codes?:string[]};
 export type ImportStatus = {prepared:boolean;stage:string;done:boolean;report:ImportReport|null;error:CoreError|null};
 export type ClaudeSettings = {model:string;effort:string};
-export type TokenEstimate = {direct_pi?:PiConfirmation;claude?:ClaudeSettings;fixed_tokens_per_call:number;fixed_tokens_total:number;skill_tokens_total:number;total_input_tokens:number;retry_limit_input_tokens:number;calibration:{source_log:string;claude_version:string}|null};
+export type TokenEstimate = {direct_pi?:PiConfirmation;prompt_digest?:string;auto_approve?:boolean;claude?:ClaudeSettings;fixed_tokens_per_call:number;fixed_tokens_total:number;skill_tokens_total:number;total_input_tokens:number;retry_limit_input_tokens:number;calibration:{source_log:string;claude_version:string}|null};
 export type ProviderStatus = {agent:string;status:string;reason_code?:string;planned_calls:number};
 export type ClassificationStop = {reason_code:string;message:string;classified:number;remaining:string[];providers?:ProviderStatus[]};
 export type PiConfirmation = {provider:string;model:string;model_default:boolean;skills:number;max_calls:number;token:string};
@@ -40,6 +40,12 @@ export type HealthItem = {id:string;agent:HealthAgent;project:string;received_at
 export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState};
 export type HealthLevelReport = {project:string;agent:HealthAgent;level:number;changed:boolean;removed_reports:number};
 export type HealthOffPreview = {project:string;agent:HealthAgent;level:number;reports:number;confirmation:string};
+// 0.7 level 1, option B: Kinana's block in the project's CLAUDE.local.md.
+export type HealthLineRecord = {project:string;agent:HealthAgent;file:string;created_file:boolean;already_present:boolean;inserted_blake3:string;inserted_bytes:number;written_at:string};
+export type HealthLineStatus = {project:string;agent:HealthAgent;file:string;offered:boolean;record:HealthLineRecord|null};
+export type HealthLinePreview = {project:string;agent:HealthAgent;file:string;action:"create"|"append"|"already_present";block:string;block_bytes:number;inserted_bytes:number;line_ending:"lf"|"crlf";utf8_bom:boolean;git_repository:boolean;confirmation:string};
+export type HealthLineRemoval = {project:string;agent:HealthAgent;file:string;action:"remove_block"|"delete_file"|"record_only";removed_bytes:number;confirmation:string};
+export type HealthLineReport = {project:string;agent:HealthAgent;file:string;action:string;file_changed:boolean};
 function reviewedItems(report:ImportReport, select:string[]) {
   const paths=new Set(select);
   return Object.fromEntries(report.items.filter(item=>paths.has(item.path)).map(item=>[item.path,[item.content_hash,item.review_token]]));
@@ -56,17 +62,22 @@ export const api = {
   raiseHealthLevel:(project:string,agent:HealthAgent,acknowledged:boolean)=>invoke<HealthLevelReport>("set_health_level",{project,agent,level:1,acknowledged}),
   previewHealthOff:(project:string,agent:HealthAgent)=>invoke<HealthOffPreview>("preview_health_off",{project,agent}),
   confirmHealthOff:(project:string,agent:HealthAgent,confirmation:string)=>invoke<HealthLevelReport>("confirm_health_off",{project,agent,confirmation}),
+  healthLineStatus:(project:string,agent:HealthAgent)=>invoke<HealthLineStatus>("health_line_status",{project,agent}),
+  previewHealthLine:(project:string,agent:HealthAgent)=>invoke<HealthLinePreview>("preview_health_line",{project,agent}),
+  confirmHealthLine:(project:string,agent:HealthAgent,confirmation:string)=>invoke<HealthLineReport>("confirm_health_line",{project,agent,confirmation}),
+  previewHealthLineRemoval:(project:string,agent:HealthAgent)=>invoke<HealthLineRemoval>("preview_health_line_removal",{project,agent}),
+  confirmHealthLineRemoval:(project:string,agent:HealthAgent,confirmation:string)=>invoke<HealthLineReport>("confirm_health_line_removal",{project,agent,confirmation}),
   category:(id:string,category:string)=>invoke<{committed:boolean}>("category_skill",{id,category}),
-  review:(id:string,decision:string)=>invoke<{committed:boolean}>("review_skill",{id,decision}),
+  review:(id:string,decision:string,shown?:string)=>invoke<{committed:boolean}>("review_skill",{id,decision,shown}),
   pendingDescriptions:()=>invoke<PendingDescription[]>("pending_descriptions"),
   previewAcceptMany:(ids:string[])=>invoke<BatchReview>("preview_accept_descriptions",{ids}),
   acceptMany:(ids:string[],token:string)=>invoke<BatchReview>("accept_descriptions",{ids,token}),
   undo:()=>invoke("undo_vault"),
   undoAutoApproval:(commit:string)=>invoke("undo_auto_approval",{commit}),
-  piModels:()=>invoke<PiModelList>("pi_models"),
+  piModels:(unreviewed?:string)=>invoke<PiModelList>("pi_models",{unreviewed:unreviewed??null}),
   answerAuditRules:()=>invoke<void>("answer_audit_rules_prompt"),
-  previewClassify:(id:string|undefined,all=false,agent?:string,ids?:string[],pending=false,batchChoice=false)=>invoke<ClassificationReport>("preview_classify",{id:id??null,all,pending,ids:ids??null,agent:agent??null,batchChoice}),
-  startClassify:(id:string|undefined,estimate:TokenEstimate,all=false,agent?:string,ids?:string[],piConfirmation?:string,pending=false,batchChoice=false)=>invoke<void>("start_classify",{id:id??null,all,pending,estimate,confirmed:true,ids:ids??null,agent:agent??null,piConfirmation:piConfirmation??null,batchChoice}),
+  previewClassify:(id:string|undefined,all=false,agent?:string,ids?:string[],pending=false,batchChoice=false,piUnreviewed?:string)=>invoke<ClassificationReport>("preview_classify",{id:id??null,all,pending,ids:ids??null,agent:agent??null,batchChoice,piUnreviewed:piUnreviewed??null}),
+  startClassify:(id:string|undefined,estimate:TokenEstimate,all=false,agent?:string,ids?:string[],piConfirmation?:string,pending=false,batchChoice=false,piUnreviewed?:string)=>invoke<void>("start_classify",{id:id??null,all,pending,estimate,confirmed:true,ids:ids??null,agent:agent??null,piConfirmation:piConfirmation??null,batchChoice,piUnreviewed:piUnreviewed??null}),
   classifyStatus:()=>invoke<{done:boolean;committing:boolean;progress:ClassificationProgress;report:ClassificationReport|null;error:CoreError|null}>("classify_status"),
   cancelClassify:()=>invoke<boolean>("cancel_classify"),
   reveal:(id:string)=>invoke<void>("reveal_skill_folder",{id}),

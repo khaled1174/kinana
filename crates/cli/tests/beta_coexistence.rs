@@ -91,19 +91,13 @@ fn the_beta_and_this_version_both_work_on_one_vault() {
     let beta_bytes = fs::read(&beta_index).unwrap();
     assert_eq!(version(&beta_index), 1);
 
-    // This version arrives: a preview builds nothing, the next command builds
-    // its own index from the vault, and the beta's file is not touched.
-    assert_eq!(
-        run(new, &s, &["search", "contracts", "--dry-run"], 1)["error"]["code"],
-        "INDEX_MISSING"
-    );
+    // Both search paths read the beta vault before the first index build.
+    let preview = run(new, &s, &["search", "contracts", "--dry-run"], 0);
+    assert_eq!(preview["items"][0]["id"], "api");
     assert!(!new_index.exists());
-    assert_eq!(
-        run(new, &s, &["search", "contracts"], 0)["items"][0]["id"],
-        "api"
-    );
-    assert_eq!(version(&new_index), 2);
-    assert!(run(new, &s, &["doctor"], 0)["healthy"].as_bool().unwrap());
+    assert_eq!(run(new, &s, &["search", "contracts"], 0), preview);
+    assert!(!new_index.exists());
+    assert_eq!(fs::read(&beta_index).unwrap(), beta_bytes);
 
     // This version changes the vault, using what the beta does not know:
     // dimensions, and a waiting proposal that carries them.
@@ -113,6 +107,8 @@ fn the_beta_and_this_version_both_work_on_one_vault() {
         &["add", &source(&s, "forms", "Build accessible React forms")],
         0,
     );
+    assert_eq!(version(&new_index), 2);
+    assert!(run(new, &s, &["doctor"], 0)["healthy"].as_bool().unwrap());
     run(
         new,
         &s,

@@ -1373,6 +1373,8 @@ struct ImportTransaction {
     expected: Tree,
     excluded: Vec<PathBuf>,
     git_paths: Vec<PathBuf>,
+    /// Source directory permissions, by their private staged copies.
+    source_modes: BTreeMap<PathBuf, fs::Permissions>,
     commit_attempted: bool,
     committed: bool,
 }
@@ -1407,6 +1409,7 @@ impl ImportTransaction {
             expected,
             excluded: excluded.to_vec(),
             git_paths: vec![],
+            source_modes: BTreeMap::new(),
             commit_attempted: false,
             committed: false,
         };
@@ -1425,7 +1428,9 @@ impl ImportTransaction {
         Ok(())
     }
 
-    fn create_directory(&mut self, path: &Path) -> Result<()> {
+    /// Create `path`; outside the stage, drop the group and other bits that
+    /// `source` lacks, so a private source does not become readable by others.
+    fn create_directory(&mut self, path: &Path, source: Option<&fs::Permissions>) -> Result<()> {
         index::validate_path(path)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -1443,6 +1448,17 @@ impl ImportTransaction {
                 error.into()
             }
         })?;
+        #[cfg(unix)]
+        if let Some(source) = source {
+            use std::os::unix::fs::PermissionsExt;
+            let created = fs::symlink_metadata(path)?.permissions().mode();
+            let narrowed = created & (source.mode() | 0o700);
+            if narrowed != created {
+                fs::set_permissions(path, fs::Permissions::from_mode(narrowed))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = source;
         self.record_directory(path)
     }
 
@@ -1453,7 +1469,15 @@ impl ImportTransaction {
         permissions: Option<fs::Permissions>,
     ) -> Result<()> {
         index::validate_path(path)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Bytes with their own mode are written private, then given that mode.
+        #[cfg(unix)]
+        if permissions.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         self.owned.insert(
             path.to_path_buf(),
             OwnedEntry {
@@ -1486,7 +1510,7 @@ impl ImportTransaction {
 
     fn copy_payload(&mut self, source: &Path, target: &Path) -> Result<()> {
         hash::checked_absolute_path(source)?;
-        self.create_directory(target)?;
+        self.create_copy(source, target)?;
         let mut stack = vec![(source.to_path_buf(), target.to_path_buf())];
         while let Some((from, to)) = stack.pop() {
             hash::checked_absolute_path(&from)?;
@@ -1506,7 +1530,7 @@ impl ImportTransaction {
                 let kind = fs::symlink_metadata(&path)?;
                 let destination = to.join(entry.file_name());
                 if kind.is_dir() {
-                    self.create_directory(&destination)?;
+                    self.create_copy(&path, &destination)?;
                     stack.push((path, destination));
                 } else if kind.is_file() {
                     self.write_new(&destination, &fs::read(&path)?, Some(kind.permissions()))?;
@@ -1519,6 +1543,20 @@ impl ImportTransaction {
             }
         }
         Ok(())
+    }
+
+    /// A directory copy: staged copies are private and remember the source's
+    /// permissions; published copies are narrowed to them.
+    fn create_copy(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if to.starts_with(&self.stage) {
+            self.create_directory(to, None)?;
+            let permissions = fs::symlink_metadata(from)?.permissions();
+            self.source_modes.insert(to.to_path_buf(), permissions);
+            Ok(())
+        } else {
+            let source = self.source_modes.get(from).cloned();
+            self.create_directory(to, source.as_ref())
+        }
     }
 
     fn require_expected_tree(&self) -> Result<()> {

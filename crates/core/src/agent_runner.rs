@@ -219,8 +219,10 @@ pub fn classify(
             guide: None,
             pi: None,
             pi_plan: None,
+            pi_unreviewed: None,
             claude: None,
             claude_events: false,
+            deadline: None,
         },
         None,
     )
@@ -239,8 +241,15 @@ pub struct ClassificationRequest<'a> {
     /// Pi settings from box.toml; Pi runs only when they are enabled.
     pub pi: Option<&'a crate::PiSettings>,
     pub(crate) pi_plan: Option<&'a std::result::Result<pi::ModelPlan, pi::Closed>>,
+    /// 0.7: the unreviewed Pi version the user confirmed to run isolated
+    /// on macOS ([`pi::unreviewed_warning`]); `None` keeps the refusal.
+    pub pi_unreviewed: Option<&'a str>,
     pub claude: Option<&'a crate::ClaudeSettings>,
     pub claude_events: bool,
+    /// The skill's deadline, shared by every provider `auto` tries for it
+    /// (item 22, owner 2026-12-02: the time limit is per skill). `None`
+    /// starts the skill's [`skill_timeout`] when this provider starts.
+    pub deadline: Option<Instant>,
 }
 pub fn classify_controlled(
     vault: &Vault,
@@ -298,13 +307,15 @@ fn classify_claude(
         guide,
         claude,
         claude_events,
+        deadline,
         ..
     } = request;
     let default = crate::ClaudeSettings::default();
     let settings = claude.unwrap_or(&default);
     validate_claude_settings(settings)?;
-    // Probes and the one permitted schema retry share the skill's total budget.
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // Probes and the one permitted schema retry share the skill's total
+    // budget, and so does Pi if `auto` tries it next for this skill.
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + skill_timeout());
     let excluded = match excluded_directories(vault, existing) {
         Ok(paths) => paths,
         Err(_) => {
@@ -422,7 +433,7 @@ fn classify_claude(
             );
             return Ok(outcome);
         }
-        let Some(timeout) = remaining_timeout(deadline, Duration::from_secs(120)) else {
+        let Some(timeout) = remaining_timeout(deadline, skill_timeout()) else {
             outcome.refuse(
                 ProcessFailure::Timeout.code(),
                 ProcessFailure::Timeout.warning(),
@@ -487,21 +498,7 @@ fn classify_claude(
         }
         match parsed {
             Ok(mut proposal) => {
-                let peers = overlap_candidates(id, existing);
-                proposal.overlaps_with = proposal
-                    .overlaps_with
-                    .iter()
-                    .filter_map(|reference| {
-                        let position = reference
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|n| n.checked_sub(1));
-                        position
-                            .and_then(|n| peers.get(n))
-                            .or_else(|| peers.iter().find(|(id, _)| id == reference))
-                            .map(|(id, _)| (*id).to_owned())
-                    })
-                    .collect();
+                resolve_overlaps(id, existing, &mut proposal);
                 outcome.proposal = Some(proposal);
                 outcome.prompt_version = Some(if guide.is_some() {
                     PROMPT_VERSION
@@ -638,6 +635,27 @@ pub(crate) fn direct_pi_prompt_digests(
         .collect()
 }
 
+/// 03 (owner, 2026-12-02): one digest of every request a Claude or `auto`
+/// batch would send (the skills' text and file names, the allowed values,
+/// the overlap peers, the guide and the schema), so the desktop
+/// confirmation binds what is sent and not only its estimated cost.
+pub(crate) fn batch_prompt_digest(
+    skills: &[(&str, &str, &[String])],
+    allowed: &AllowedValues<'_>,
+    existing: &[SkillRecord],
+    guide: Option<&str>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kinana-classify-prompts-v1\0");
+    for (id, digest) in direct_pi_prompt_digests(skills, allowed, existing, guide) {
+        for part in [id, digest] {
+            hasher.update(part.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 fn classification_data(
     id: &str,
     files: &[String],
@@ -657,6 +675,26 @@ fn overlap_inventory(id: &str, records: &[SkillRecord]) -> Vec<serde_json::Value
         .into_iter()
         .map(|(_, item)| item)
         .collect()
+}
+
+/// The prompt lists overlap peers by one-based position: turns each answer
+/// into the peer's skill id (an id given as is is kept), dropping the rest.
+pub(super) fn resolve_overlaps(id: &str, existing: &[SkillRecord], proposal: &mut ClassificationProposal) {
+    let peers = overlap_candidates(id, existing);
+    proposal.overlaps_with = proposal
+        .overlaps_with
+        .iter()
+        .filter_map(|reference| {
+            let position = reference
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1));
+            position
+                .and_then(|n| peers.get(n))
+                .or_else(|| peers.iter().find(|(id, _)| id == reference))
+                .map(|(id, _)| (*id).to_owned())
+        })
+        .collect();
 }
 
 fn overlap_candidates<'a>(
@@ -1085,24 +1123,27 @@ pub(crate) fn init_tools(event: &serde_json::Value) -> std::result::Result<(), S
         .get("tools")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "the session init event does not list its tools".to_string())?;
-    let extra: Vec<String> = tools
+    // A name A1 would withhold from an excerpt is counted, never shown.
+    let extra: Vec<Option<String>> = tools
         .iter()
         .filter(|tool| tool.as_str() != Some(ALLOWED_TOOL))
         .map(|tool| {
             let name = tool
                 .as_str()
                 .map_or_else(|| tool.to_string(), str::to_owned);
-            crate::catalog::printable(&name).chars().take(80).collect()
+            (!crate::audit::may_reveal_secret(&name))
+                .then(|| crate::catalog::printable(&name).chars().take(80).collect())
         })
         .collect();
     if extra.is_empty() {
         return Ok(());
     }
-    let shown = extra.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-    let more = if extra.len() > 5 {
-        format!(" and {} more", extra.len() - 5)
-    } else {
-        String::new()
+    let listed = extra.iter().flatten().take(5).cloned().collect::<Vec<_>>();
+    let shown = listed.join(", ");
+    let more = match extra.len() - listed.len() {
+        0 => String::new(),
+        rest if listed.is_empty() => format!("{rest} more"),
+        rest => format!(" and {rest} more"),
     };
     Err(format!(
         "the session offered tools other than {ALLOWED_TOOL}: {shown}{more}"
@@ -1177,6 +1218,21 @@ struct ProcessOutput {
     stderr_code: Option<&'static str>,
 }
 
+/// One skill's whole classification budget (SPEC §6, item 4): 120 seconds.
+/// Debug builds and the desktop test build only: KINANA_TEST_SKILL_TIMEOUT_MS
+/// shortens it so tests need no real wait; a signed release build never
+/// reads it.
+pub(crate) fn skill_timeout() -> Duration {
+    #[cfg(any(debug_assertions, feature = "test-pi-manifest"))]
+    if let Some(ms) = std::env::var("KINANA_TEST_SKILL_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(120)
+}
+
 fn remaining_timeout(deadline: Instant, maximum: Duration) -> Option<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -1192,9 +1248,22 @@ fn run_probe(
     trusted_path: &OsStr,
     control: Option<&crate::classify::ClassifyControl>,
 ) -> std::result::Result<ProcessOutput, ProcessFailure> {
+    run_probe_with(executable, args, cwd, deadline, trusted_path, control, &[])
+}
+
+/// [`run_probe`] with extra environment (the Pi sandbox, 0.7).
+fn run_probe_with(
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    deadline: Instant,
+    trusted_path: &OsStr,
+    control: Option<&crate::classify::ClassifyControl>,
+    env: &[(std::ffi::OsString, Option<std::ffi::OsString>)],
+) -> std::result::Result<ProcessOutput, ProcessFailure> {
     let timeout =
         remaining_timeout(deadline, Duration::from_secs(10)).ok_or(ProcessFailure::Timeout)?;
-    run_program(
+    run_program_env(
         executable,
         args,
         cwd,
@@ -1208,6 +1277,7 @@ fn run_probe(
         trusted_path,
         control,
         &[],
+        env,
     )
 }
 
@@ -1650,11 +1720,14 @@ fn start_io(
                 // For Pi only, the bounded text is matched against known
                 // errors here and dropped: only a fixed code leaves this
                 // thread (owner, 2026-11-19, live test report, item 1d).
+                // Pi's larger stdout limit counts the request it repeats
+                // there (item 44); stderr keeps the shared bound.
+                let limit = limits.output.min(OUTPUT_LIMIT);
                 let result = if limits.pi_gate {
-                    bounded_read(stderr, limits.output, true, None)
+                    bounded_read(stderr, limit, true, None)
                         .map(|bytes| pi::known_stderr_error(&String::from_utf8_lossy(&bytes)))
                 } else {
-                    bounded_read(stderr, limits.output, false, None).map(|_| None)
+                    bounded_read(stderr, limit, false, None).map(|_| None)
                 };
                 let _sent = sender.send(PipeEvent::Stderr(result));
             })
@@ -1685,6 +1758,34 @@ fn run_program(
     control: Option<&crate::classify::ClassifyControl>,
     // Pi's sign-in lock, for Pi runs only ([`wait_for_auth_lock`]).
     auth_locks: &[PathBuf],
+) -> std::result::Result<ProcessOutput, ProcessFailure> {
+    run_program_env(
+        executable,
+        args,
+        cwd,
+        input,
+        limits,
+        trusted_path,
+        control,
+        auth_locks,
+        &[],
+    )
+}
+
+/// [`run_program`] with `env` applied last: a value sets the variable,
+/// `None` removes it. Used by the Pi sandbox (0.7) for its temp folder and
+/// Kinana's proxy; every other run passes none.
+#[allow(clippy::too_many_arguments)]
+fn run_program_env(
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    input: Vec<u8>,
+    limits: Limits,
+    trusted_path: &OsStr,
+    control: Option<&crate::classify::ClassifyControl>,
+    auth_locks: &[PathBuf],
+    env: &[(std::ffi::OsString, Option<std::ffi::OsString>)],
 ) -> std::result::Result<ProcessOutput, ProcessFailure> {
     if control.is_some_and(|c| c.is_cancelled()) {
         return Err(ProcessFailure::Cancelled);
@@ -1734,6 +1835,12 @@ fn run_program(
         {
             command.env_remove(name);
         }
+    }
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
     }
     #[cfg(unix)]
     {
@@ -1829,6 +1936,24 @@ fn run_program(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offered_tool_name_that_a1_withholds_is_not_repeated_in_the_error() {
+        let secret = "Fixture_value_1234";
+        for tool in [
+            serde_json::json!(format!("password={secret}")),
+            serde_json::json!({"name": "tool", "password": secret}),
+        ] {
+            let event = serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "tools": [ALLOWED_TOOL, "Bash", tool],
+            });
+            let error = init_tools(&event).unwrap_err();
+            assert!(!error.contains(secret), "{error}");
+            assert!(error.contains("Bash"), "{error}");
+        }
+    }
 
     #[test]
     fn invocation_guidance_is_trusted_and_preserves_fixture_terms_as_data() {

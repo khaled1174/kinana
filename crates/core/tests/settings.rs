@@ -494,7 +494,15 @@ fn codex_cannot_be_chosen_but_a_kept_legacy_choice_still_saves() -> Result<()> {
     std::process::Command::new("git")
         .arg("-C")
         .arg(&f.vault.root)
-        .args(["commit", "-qam", "0.2 chose Codex"])
+        .args([
+            "-c",
+            "user.name=Kinana Test",
+            "-c",
+            "user.email=kinana-test@example.invalid",
+            "commit",
+            "-qam",
+            "0.2 chose Codex",
+        ])
         .status()?;
     assert_eq!(f.vault.config()?.classification_agent, "codex");
     save("codex")?;
@@ -761,6 +769,61 @@ fn remote_password_is_refused_for_every_transport_before_configuration() -> Resu
     Ok(())
 }
 
+/// 0.7 X3 (owner, 2026-12-02, option b with a strict rule): userinfo in a
+/// source URL is accepted only as a plain user name: `[A-Za-z0-9._-]`, 39
+/// characters or fewer, no ':', not starting with a known token prefix.
+/// Anything else is refused, also when the token holds '/' or '#', and an
+/// address already in Git config with it is hidden.
+#[test]
+fn x3_source_url_userinfo_is_accepted_only_as_a_plain_user_name() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let value = "Fixture0value";
+    // Provider-token shapes are built at run time (publish convention).
+    let token = ["gh", "p_", value, "0123456789abcdefghijklm"].concat();
+    let refused = [
+        format!("https://abc/{value}@example.invalid/repo"),
+        format!("https://{}@example.invalid/repo", "a".repeat(39) + value),
+        format!("https://{}{value}@example.invalid/repo", "u".repeat(27)),
+        format!("https://{token}@github.com/org/repo"),
+        format!("https://name:{value}@example.invalid/repo"),
+        format!("https://ab#{value}@example.invalid/repo"),
+        format!("https://{value}%2F1@example.invalid/repo"),
+        format!("ssh://{token}@example.invalid/repo"),
+        format!("{token}@github.com:org/repo"),
+        format!("abc/{value}@example.invalid:org/repo"),
+    ];
+    assert_eq!(("u".repeat(27) + value).len(), 40);
+    for url in &refused {
+        let action = Action::Remote { url: url.clone() };
+        let error =
+            settings::preview(&f.vault, &f.home, &action).expect_err(&format!("{url} accepted"));
+        assert_eq!(error.code, "REMOTE_CREDENTIALS_REJECTED", "{url}");
+        assert!(!error.message.contains(value));
+    }
+    let accepted = [
+        "https://org@dev.azure.com/org/project/_git/repo".to_owned(),
+        format!("https://{}@example.invalid/repo", "u".repeat(39)),
+        "https://first.last-1_x@example.invalid/repo".to_owned(),
+        "ssh://git@example.invalid/repo".to_owned(),
+        "git@example.invalid:org/repo".to_owned(),
+    ];
+    for url in &accepted {
+        settings::preview(&f.vault, &f.home, &Action::Remote { url: url.clone() })
+            .unwrap_or_else(|e| panic!("{url} refused: {}", e.code));
+    }
+    // The same rule hides an address already saved in Git config.
+    let status = std::process::Command::new("git")
+        .current_dir(&f.vault.root)
+        .args(["config", "--local", "remote.origin.url", &refused[0]])
+        .status()?;
+    assert!(status.success());
+    let snapshot = serde_json::to_value(settings::read(&f.vault, &f.home)?).unwrap();
+    assert!(!snapshot.to_string().contains(value));
+    assert_eq!(snapshot["remote_credentials_redacted"], true);
+    Ok(())
+}
+
 #[test]
 fn legacy_remote_password_is_hidden_and_settings_warn_without_changing_git() -> Result<()> {
     let f = Fixture::new();
@@ -791,5 +854,115 @@ fn legacy_remote_password_is_hidden_and_settings_warn_without_changing_git() -> 
     assert_eq!(snapshot["remote_credentials_redacted"], true);
     assert_eq!(snapshot["remote"], serde_json::Value::Null);
     assert_eq!(fs::read(config)?, before);
+    Ok(())
+}
+
+/// 51: the init preview binds the volume it would create the vault on. A
+/// target whose existing ancestor was replaced (for example a disk that was
+/// unmounted and a same-named empty directory) needs a new preview.
+#[test]
+fn initialization_refuses_a_replaced_target_volume() -> Result<()> {
+    let f = Fixture::new();
+    let volume = f.root.join("volume");
+    fs::create_dir(&volume)?;
+    let action = Action::Initialize {
+        path: volume.join("missing/KinanaVault"),
+    };
+    let plan = settings::preview(&f.vault, &f.home, &action)?;
+    fs::rename(&volume, f.root.join("volume-detached"))?;
+    fs::create_dir(&volume)?;
+    let result = settings::apply(&f.vault, &f.home, &action, &plan.token);
+    assert_eq!(
+        result.as_ref().map_err(|error| error.code.as_str()),
+        Err("SETTINGS_PREVIEW_CHANGED")
+    );
+    assert!(!volume.join("missing").exists());
+    Ok(())
+}
+
+/// 40: local paths that left the current metadata but remain in an earlier
+/// commit still give the history warning before a backup remote is set.
+#[test]
+fn remote_preview_warns_about_local_paths_only_in_history() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let action = Action::Remote {
+        url: f.root.join("backup.git").to_str().unwrap().into(),
+    };
+    let codes = |f: &Fixture| -> Result<Vec<String>> {
+        Ok(settings::preview(&f.vault, &f.home, &action)?.diagnostic_codes)
+    };
+    assert!(!codes(&f)?.contains(&"REMOTE_HISTORY_CONTAINS_LOCAL_PATHS".to_string()));
+    import_skill(&f, "located", "Has a recorded location.")?;
+    let meta = f.vault.root.join("meta/located.toml");
+    let mut value: toml::Value = toml::from_str(&fs::read_to_string(&meta)?)?;
+    assert!(!value["source"]["found_in"].as_array().unwrap().is_empty());
+    value["source"]["found_in"] = toml::Value::Array(vec![]);
+    fs::write(&meta, toml::to_string_pretty(&value)?)?;
+    kinana_core::gitlog::commit_paths(
+        &f.vault.root,
+        "Forget locations",
+        &["meta/located.toml".into()],
+    )?;
+    assert!(
+        f.vault
+            .records()?
+            .iter()
+            .all(|r| r.source.found_in.is_empty())
+    );
+    assert!(
+        codes(&f)?.contains(&"REMOTE_HISTORY_CONTAINS_LOCAL_PATHS".to_string()),
+        "{:?}",
+        codes(&f)?
+    );
+    Ok(())
+}
+
+/// 40 (cross-review): scan roots are absolute local paths that box.toml
+/// commits; they give the warning while saved and after they leave the
+/// current settings but remain in an earlier commit.
+#[test]
+fn remote_preview_warns_about_scan_paths_in_box_toml_and_its_history() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let config = f.vault.config()?;
+    let roots = f.root.join("private-projects");
+    fs::create_dir(&roots)?;
+    let save = |paths: Vec<PathBuf>| -> Result<()> {
+        let action = Action::Save {
+            classification_agent: "keywords".into(),
+            categories: config.categories.clone(),
+            stacks: None,
+            stages: None,
+            scan_paths: paths,
+            record_found_in: true,
+            definitions: None,
+            pi: None,
+            claude: None,
+            auto_approve_descriptions: None,
+        };
+        let plan = settings::preview(&f.vault, &f.home, &action)?;
+        settings::apply(&f.vault, &f.home, &action, &plan.token)?;
+        Ok(())
+    };
+    let codes = || -> Result<Vec<String>> {
+        let action = Action::Remote {
+            url: f.root.join("backup.git").to_str().unwrap().into(),
+        };
+        Ok(settings::preview(&f.vault, &f.home, &action)?.diagnostic_codes)
+    };
+    let warning = "REMOTE_HISTORY_CONTAINS_LOCAL_PATHS".to_string();
+    assert!(!codes()?.contains(&warning));
+    save(vec![roots.clone()])?;
+    assert!(!f.vault.config()?.scan_paths.is_empty());
+    let current = codes()?;
+    assert!(current.contains(&warning), "saved scan roots: {current:?}");
+    save(vec![])?;
+    assert!(f.vault.config()?.scan_paths.is_empty());
+    let history = codes()?;
+    assert!(
+        history.contains(&warning),
+        "scan roots only in box.toml history: {history:?}"
+    );
     Ok(())
 }

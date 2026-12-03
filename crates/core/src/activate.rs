@@ -66,8 +66,31 @@ pub fn activate_cli(
     execute(vault, plan, options.dry_run)
 }
 
+/// The A2 gate alone, before a writing `use` builds this version's index:
+/// the plan is read as after that build (as the unconfirmed `adopt` preview
+/// reads it), so a risky activation is refused before any write. Any other
+/// problem is left to the activation itself, which reports it as before.
+pub fn refuse_risk_before_index(vault: &Vault, options: &ActivateOptions) -> Result<()> {
+    match plan(
+        vault,
+        options,
+        &BTreeMap::new(),
+        None,
+        index::IndexRead::AsBuilt,
+    ) {
+        Ok(plan) if !plan.risky.is_empty() => Err(activation_risk::decision(&plan.risky)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn prepare(vault: &Vault, options: &ActivateOptions) -> Result<Plan> {
-    plan(vault, options, &BTreeMap::new(), None)
+    plan(
+        vault,
+        options,
+        &BTreeMap::new(),
+        None,
+        index::IndexRead::Disk,
+    )
 }
 
 fn check_staging(vault: &Vault, project: &Path, home: &Path, stages: &[PathBuf]) -> Result<()> {
@@ -112,8 +135,9 @@ pub(crate) fn prepare_adopt(
     options: &ActivateOptions,
     targets: &BTreeMap<PathBuf, Snapshot>,
     pairs: &BTreeSet<(String, String)>,
+    read: index::IndexRead,
 ) -> Result<Plan> {
-    plan(vault, options, targets, Some(pairs))
+    plan(vault, options, targets, Some(pairs), read)
 }
 
 pub(crate) fn execute(vault: &Vault, mut plan: Plan, dry_run: bool) -> Result<ActivationReport> {
@@ -186,6 +210,7 @@ fn plan(
     options: &ActivateOptions,
     adopting: &BTreeMap<PathBuf, Snapshot>,
     pairs: Option<&BTreeSet<(String, String)>>,
+    read: index::IndexRead,
 ) -> Result<Plan> {
     if options.selections.is_empty()
         || !matches!(options.mode.as_str(), "link" | "copy")
@@ -222,7 +247,7 @@ fn plan(
     vault.config()?;
     let records = vault.records()?;
     for source in records.iter().flat_map(|record| &record.source.found_in) {
-        if directory.within(source)? {
+        if directory.within_source(source)? {
             return Err(conflict(
                 "Activation must not modify an imported source tree",
             ));
@@ -784,15 +809,21 @@ fn plan(
                 path: project.clone(),
                 vault: root.clone(),
             });
+            let data = project_registry::encode_added(
+                &registry,
+                registry_before.as_ref().and_then(Snapshot::bytes),
+            )?;
             writes.push(PlannedWrite {
                 stage_parent: registry_path.parent().expect("registry parent").into(),
                 target: registry_path,
                 before: registry_before,
-                data: Data::File(toml::to_string_pretty(&registry)?.into_bytes()),
+                data: Data::File(data),
             });
         }
     }
-    let connection = index::activation_connection(&vault.index_path, false)?;
+    // `use` reads the file on disk (`IndexRead::Disk`); only an unconfirmed
+    // `adopt` preview, which used to build the index first, reads it as built.
+    let connection = index::activation_reader(vault, read)?;
     let index_changed = !index::project_cache_matches(&connection, &project, &lock)?;
     let mut anchors = BTreeMap::new();
     for path in [&project, &root, &dist, &vault.index_path] {

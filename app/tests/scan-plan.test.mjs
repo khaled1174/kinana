@@ -49,3 +49,38 @@ test('folder selection restores eligible new copies and includes drift without r
  assert.ok(!scanSelection(plan,more).select.includes('/b/design'));
  assert.deepEqual(selectScanFolder(plan,more,'/b'),more);
 });
+
+test('a copy\'s folder follows the separator of its path form',async()=>{
+ const {scanFolder}=await import('../src/lib/scan-plan.ts');
+ assert.equal(scanFolder({path:'/a/color'}),'/a');
+ assert.equal(scanFolder({path:'/top'}),'/');
+ assert.equal(scanFolder({path:'/Users/me/a\\b/color'}),'/Users/me/a\\b');
+ assert.equal(scanFolder({path:'C:\\Users\\me\\skills\\color'}),'C:\\Users\\me\\skills');
+ assert.equal(scanFolder({path:'C:/Users/me/skills\\color'}),'C:/Users/me/skills');
+ assert.equal(scanFolder({path:'\\\\server\\share\\skills\\color'}),'\\\\server\\share\\skills');
+});
+
+// Cross-review of 38: a copy directly under a Windows drive or UNC share root.
+test('xr hole 38: a copy at a Windows root keeps the root as its folder',async()=>{
+ const {scanFolder}=await import('../src/lib/scan-plan.ts');
+ assert.equal(scanFolder({path:'C:\\color'}),'C:\\');
+ assert.equal(scanFolder({path:'C:/color'}),'C:/');
+});
+
+// XR round 2 (38): a verbatim (extended-length) drive path, which windowsPath
+// accepts through its "\\" start, at the drive root.
+test('xr2 38: a copy at the root of a verbatim drive path keeps the root',async()=>{
+ const {scanFolder}=await import('../src/lib/scan-plan.ts');
+ assert.equal(scanFolder({path:'\\\\?\\C:\\color'}),'\\\\?\\C:\\');
+ assert.equal(scanFolder({path:'\\\\.\\C:\\color'}),'\\\\.\\C:\\');
+ assert.equal(scanFolder({path:'\\\\?\\C:\\x\\color'}),'\\\\?\\C:\\x');
+});
+
+// XR round 3 (38) hole: a verbatim volume GUID path, which windowsPath
+// accepts through its "\\" start; "\\?\Volume{...}" without the trailing
+// backslash names the volume device, its root folder is "\\?\Volume{...}\".
+test('xr3 38: a copy at the root of a verbatim volume path keeps the root',async()=>{
+ const {scanFolder}=await import('../src/lib/scan-plan.ts');
+ const volume='\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}';
+ assert.equal(scanFolder({path:volume+'\\color'}),volume+'\\');
+});

@@ -130,7 +130,7 @@ export function ScanDialog({t,roots,onClose,onImported,onScanned}:{t:Text;roots:
    <CodeNotices codes={report.diagnostic_codes} locale={t.locale}/>
   </>}
   <div className="scan-actions" ref={actions} data-testid="scan-actions">
-   {error&&<div data-testid="scan-error"><ErrorNotice error={error} t={t}/>{error.code==="NAME_CONFLICT"&&plan&&plan.conflicts.length>0&&<p className="settings-help" dir="auto">{p.scanConflictNames}: {plan.conflicts.map(c=>visibleName(c.name)).join("، ")}</p>}<details className="scan-error-details"><summary>{p.scanErrorDetails}</summary><p dir="auto">{visibleName(error.message)}</p></details></div>}
+   {error&&<div data-testid="scan-error"><ErrorNotice error={error} t={t} details={false}/>{error.code==="NAME_CONFLICT"&&plan&&plan.conflicts.length>0&&<p className="settings-help" dir="auto">{p.scanConflictNames}: {plan.conflicts.map(c=>visibleName(c.name)).join("، ")}</p>}<details className="scan-error-details"><summary>{p.scanErrorDetails}</summary><p dir="auto">{visibleName(error.message)}</p></details></div>}
    {descriptionError&&<ErrorNotice error={descriptionError} t={t}/>}
    {cancelled&&<p className="scan-cancelled" role="status" data-testid="scan-cancelled">{p.scanCancelled}</p>}
    {busy&&<div role="status" className="operation-progress" data-testid="scan-progress"><p>{stageText}{counted&&<>{" "}<UiMark/>{" "}<bdi data-testid="scan-progress-count">{number.format(counts.completed)} {p.scanOf} {number.format(counts.total)}</bdi></>}</p><Progress value={counted?Math.round(counts.completed*100/counts.total):null} aria-label={t.progress}/></div>}

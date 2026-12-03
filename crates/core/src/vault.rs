@@ -9,6 +9,10 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Inside the vault's `.git`: the revert commit of an undo whose refresh of
+/// `dist/` and the index failed (0.7 item 25).
+const UNFINISHED_UNDO: &str = "kinana-undo-unfinished";
+
 #[derive(Debug, Clone)]
 pub struct Vault {
     pub root: PathBuf,
@@ -109,9 +113,24 @@ impl Vault {
     }
 
     pub fn undo(&self, dry_run: bool) -> Result<crate::UndoReport> {
+        self.undo_expecting(dry_run, None)
+    }
+
+    /// Like [`Vault::undo`]; with `expected`, only while that commit is the
+    /// latest vault change.
+    pub fn undo_expecting(
+        &self,
+        dry_run: bool,
+        expected: Option<&str>,
+    ) -> Result<crate::UndoReport> {
         let _state_guard = crate::state::write_guard(&self.index_path, dry_run)?;
         self.config()?;
         gitlog::ensure_clean(&self.root)?;
+        if expected.is_some_and(|commit| gitlog::head(&self.root).is_ok_and(|head| head != commit))
+        {
+            return Err(gitlog::not_latest());
+        }
+        self.refuse_unfinished_undo(dry_run)?;
         // Reverting the commit that introduced a skill deletes it. Like
         // `remove`, refuse while a registered project still has it active.
         for id in gitlog::skills_added_by_head(&self.root)? {
@@ -136,31 +155,93 @@ impl Vault {
         crate::build::preview_skipping(self, &leftovers)?;
         let manual_ids = crate::build::manual_cache_ids(self)?;
         if !dry_run && !leftovers.is_empty() {
-            gitlog::undo(&self.root, true)?;
+            gitlog::undo_expecting(&self.root, true, expected)?;
             crate::build::remove_finder_leftovers(self, &leftovers)?;
         }
-        let mut report = gitlog::undo(&self.root, dry_run)?;
+        let mut report = gitlog::undo_expecting(&self.root, dry_run, expected)?;
         report.finder_files_removed = crate::build::leftover_names(&leftovers);
         if !dry_run {
-            crate::layout::restore(&self.root)?;
-            crate::build::build(self, &[], false)
-                .and_then(|_| crate::build::refresh_manual_cache(self, &manual_ids))
-                .map_err(|error| {
-                    Error::new(
-                        "DIST_REFRESH_FAILED",
-                        format!("Vault reverted, but dist refresh failed: {error}"),
-                    )
-                })?;
-            index::rebuild_for_vault(&self.index_path, &self.root, &self.records()?).map_err(
-                |error| {
-                    Error::new(
-                        "INDEX_REFRESH_FAILED",
-                        format!("Vault reverted, but index refresh failed: {error}"),
-                    )
-                },
-            )?;
+            let refreshed = crate::layout::restore(&self.root)
+                .and_then(|()| {
+                    crate::build::build(self, &[], false)
+                        .and_then(|_| crate::build::refresh_manual_cache(self, &manual_ids))
+                        .map_err(|error| {
+                            Error::new(
+                                "DIST_REFRESH_FAILED",
+                                format!("Vault reverted, but dist refresh failed: {error}"),
+                            )
+                        })
+                })
+                .and_then(|()| {
+                    index::rebuild_for_vault(&self.index_path, &self.root, &self.records()?)
+                        .map_err(|error| {
+                            Error::new(
+                                "INDEX_REFRESH_FAILED",
+                                format!("Vault reverted, but index refresh failed: {error}"),
+                            )
+                        })
+                });
+            if let Err(error) = refreshed {
+                self.record_unfinished_undo(report.resulting_commit.as_deref());
+                return Err(error);
+            }
         }
         Ok(report)
+    }
+
+    fn unfinished_undo_marker(&self) -> Result<PathBuf> {
+        index::validate_path(&self.root.join(".git").join(UNFINISHED_UNDO))
+    }
+
+    /// The revert is committed before `dist/` and the index are refreshed.
+    /// When that refresh fails, the revert commit is recorded inside `.git`
+    /// (never tracked), so the next `undo` can tell it apart from an undo
+    /// that finished. Best effort: the refresh error is what is reported.
+    fn record_unfinished_undo(&self, commit: Option<&str>) {
+        if let (Some(commit), Ok(path)) = (commit, self.unfinished_undo_marker()) {
+            let _ = fs::write(path, format!("{commit}\n"));
+        }
+    }
+
+    /// 0.7 item 25 (owner decision 2026-12-02, option a): while the latest
+    /// commit is an undo whose refresh failed and `dist/` or the index is
+    /// still not refreshed, another undo would revert that undo. It is
+    /// refused, in a preview too, before any write. Once both are current
+    /// (`kinana build`, `kinana doctor --rebuild-index`), the record is
+    /// dropped and undo works as before; a newer commit makes it obsolete.
+    fn refuse_unfinished_undo(&self, dry_run: bool) -> Result<()> {
+        let path = self.unfinished_undo_marker()?;
+        let recorded = match fs::read_to_string(&path) {
+            Ok(text) => text.trim().to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if recorded == gitlog::head(&self.root)? && !self.derived_files_current() {
+            return Err(Error::decision(
+                "UNDO_REFRESH_INCOMPLETE",
+                format!(
+                    "The last undo was saved as commit {}, but refreshing dist or the index failed. Run kinana build, then kinana doctor --rebuild-index, to finish it; undoing again now would reverse that undo. Nothing was changed",
+                    recorded.get(..12).unwrap_or(&recorded)
+                ),
+            ));
+        }
+        if !dry_run {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `dist/` as `kinana build` would leave it, and the index rows as
+    /// `search` checks them (`INDEX_STALE`).
+    fn derived_files_current(&self) -> bool {
+        crate::build::preview(self, &[], &BTreeMap::new()).is_ok_and(|report| {
+            report.removed.is_empty() && report.items.iter().all(|item| !item.changed)
+        }) && index::current_for_vault(self)
     }
 
     fn validate_structure(&self) -> Result<()> {
@@ -302,8 +383,7 @@ impl Vault {
     pub fn show(&self, id: &str) -> Result<SkillDetail> {
         self.config()?;
         let mut detail = self.read_detail(id)?;
-        if let Ok((locations, variants)) = index::detail_locations(&self.index_path, &self.root, id)
-        {
+        if let Ok((locations, variants)) = index::detail_locations(self, id) {
             for path in locations {
                 if !detail.locations.contains(&path) {
                     detail.locations.push(path);
@@ -315,7 +395,7 @@ impl Vault {
         Ok(detail)
     }
 
-    fn read_detail(&self, id: &str) -> Result<SkillDetail> {
+    pub(crate) fn read_detail(&self, id: &str) -> Result<SkillDetail> {
         validate_id(id)?;
         let directory = self.root.join("skills").join(id);
         require_directory(&directory)?;

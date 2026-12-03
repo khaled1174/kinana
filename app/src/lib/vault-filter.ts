@@ -55,3 +55,12 @@ export function emptyListState(total: number, filter: ActiveFilter, query: strin
   if (!total) return {kind: "empty-vault"};
   return {kind: "no-results", categories: selected, clearable: filtersActive(filter, query, selected)};
 }
+
+/** The catalog rows to list for `filter`, given the filter the catalog was
+ * last read for. While a read runs the earlier rows stay (the screen disables
+ * them). Once a read for a new search or filter has failed they no longer
+ * match what the toolbar shows, so none is listed and none can be chosen. */
+const noItems: readonly never[] = [];
+export function listedItems<T>(items: readonly T[], readFor: unknown, filter: unknown, loading: boolean): readonly T[] {
+  return loading || readFor === filter ? items : noItems;
+}

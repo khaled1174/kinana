@@ -83,27 +83,30 @@ describe('0.6 skill health and the display batch',()=>{
   const options=await browser.execute(()=>[...document.querySelectorAll('[data-testid^="category-option-"]')].map(e=>({name:e.dataset.category,count:Number(e.dataset.count)})));
   const filled=options.filter(o=>o.count>0).slice(0,2),empty=options.find(o=>o.count===0);
   assert.equal(filled.length,2,JSON.stringify(options));
+  // The fixture has empty categories (v1a.json); without one the empty state below is not checked.
+  assert.ok(empty,`no empty category: ${JSON.stringify(options)}`);
   for(const option of filled)await $(`[data-testid="category-option-${option.name}"]`).click();
   await browser.keys('Escape');
   await browser.waitUntil(async()=>Number(await $('[data-testid="result-count"]').getAttribute('data-count'))===filled[0].count+filled[1].count);
   // Only an empty category: the empty state names it and offers to remove the filters.
   await $('[data-testid="categories-entry"]').click();
   for(const option of filled)await $(`[data-testid="category-option-${option.name}"]`).click();
-  if(empty){
-   await $(`[data-testid="category-option-${empty.name}"]`).click();await browser.keys('Escape');
-   await $('[data-testid="vault-empty-filtered"]').waitForDisplayed();
-   assert.equal(await $('[data-testid="empty-categories"]').getAttribute('data-categories'),empty.name);
-   await $('[data-testid="empty-clear-filters"]').click();
-  }else await browser.keys('Escape');
+  await $(`[data-testid="category-option-${empty.name}"]`).click();await browser.keys('Escape');
+  await $('[data-testid="vault-empty-filtered"]').waitForDisplayed();
+  assert.equal(await $('[data-testid="empty-categories"]').getAttribute('data-categories'),empty.name);
+  await $('[data-testid="empty-clear-filters"]').click();
   await browser.waitUntil(async()=>(await $('[data-testid="categories-entry"]').getAttribute('data-selected-count'))==='0');
-  writeFileSync(path.join(evidence,'v1a.json'),JSON.stringify({options,chosen:filled,empty_category:empty?.name??null},null,2)+'\n');
+  writeFileSync(path.join(evidence,'v1a.json'),JSON.stringify({options,chosen:filled,empty_category:empty.name},null,2)+'\n');
  });
 
  it('V2a: each pair shows two separate skills with its reason, and the global "new bundle" stays',async()=>{
   await $('[data-testid="vault-tab-groups"]').click();
-  await browser.waitUntil(async()=>await $('[data-testid="pair-list"]').isExisting()||await $('.empty, [data-slot="empty"]').isExisting(),{timeout:15000});
+  // The fixture has overlap pairs (v2a.json): an empty state here is a failure, not a pass.
+  await $('[data-testid="pair-list"]').waitForExist({timeout:15000});
   const pairs=await browser.execute(()=>[...document.querySelectorAll('[data-testid="pair-card"]')].map(card=>({pair:card.dataset.pair,skills:[...card.querySelectorAll('[data-testid="pair-skill"]')].map(e=>e.dataset.skill),reasons:card.querySelectorAll('[data-testid="pair-reason"]').length})));
-  for(const pair of pairs){assert.equal(pair.skills.length,2);assert.notEqual(pair.skills[0],pair.skills[1]);}
+  assert.ok(pairs.length>0,'no overlap pair is shown');
+  assert.ok(pairs.some(pair=>pair.pair==='emil-color+emil-ui-review'),`the fixture pair emil-color+emil-ui-review is missing: ${JSON.stringify(pairs)}`);
+  for(const pair of pairs){assert.equal(pair.skills.length,2);assert.notEqual(pair.skills[0],pair.skills[1]);assert.ok(pair.reasons>=1,`${pair.pair} shows no reason`);}
   await $('[data-testid="vault-tab-bundles"]').click();await $('[data-testid="new-bundle"]').waitForDisplayed();
   writeFileSync(path.join(evidence,'v2a.json'),JSON.stringify({pairs,new_bundle_kept:true,candidates_in_fixture:pairs.length},null,2)+'\n');
  });

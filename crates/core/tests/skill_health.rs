@@ -333,6 +333,22 @@ fn h3_a_field_that_may_hold_a_secret_is_withheld_and_never_saved() {
     assert_eq!(preview.report.id, report.id);
 }
 
+/// 0.7 item 16: the A1 widening reaches agent-written report fields too.
+#[test]
+fn item16_a_cookie_pass_or_password_sentence_field_is_withheld() {
+    let t = Temp::new();
+    let [app] = t.register(&["app"]).try_into().unwrap();
+    t.enable(&app, "claude");
+    let mut sent = input("api-review", "claude");
+    sent.happened = format!("The password is {SECRET} and the login failed");
+    sent.expected = format!("Run curl -b session={SECRET} against the server");
+    sent.fix = Some(format!("Send the header Cookie: id={SECRET}"));
+    let report = t.submit(&app, &sent, T0).unwrap();
+    assert_eq!(report.withheld, ["expected", "happened", "fix"]);
+    let text = String::from_utf8(t.state_bytes().unwrap()).unwrap();
+    assert!(!text.contains(SECRET));
+}
+
 #[test]
 fn h4_an_oversized_field_or_report_is_refused_and_the_file_is_unchanged() {
     let t = Temp::new();
@@ -544,6 +560,25 @@ fn h8_lowering_to_zero_removes_only_that_project_and_agent() {
 }
 
 #[test]
+fn lowering_to_zero_reports_the_number_of_reports_the_preview_showed() {
+    let t = Temp::new();
+    let [app] = t.register(&["app"]).try_into().unwrap();
+    t.enable(&app, "claude");
+    t.submit(&app, &input("api-review", "claude"), T0).unwrap();
+    let later = T0 + 30 * DAY;
+    t.submit(&app, &input("ui-review", "claude"), later).unwrap();
+    // The first report is past the retention now and no longer shown.
+    let now = T0 + 91 * DAY;
+    let preview = skill_health::preview_health_off_at(&t.vault, &app, "claude", now).unwrap();
+    assert_eq!(preview.reports, 1);
+    let done =
+        skill_health::confirm_health_off_at(&t.vault, &app, "claude", &preview.confirmation, now)
+            .unwrap();
+    assert_eq!(done.removed_reports, preview.reports);
+    assert!(skill_health::reports_at(&t.vault, now).unwrap().is_empty());
+}
+
+#[test]
 fn h9_reports_older_than_90_days_are_hidden_then_removed_at_the_next_write() {
     let t = Temp::new();
     let [app] = t.register(&["app"]).try_into().unwrap();
@@ -620,6 +655,35 @@ fn crafted_state(t: &Temp, project: &Path, count: usize, field: &str, pad: usize
     let bytes = serde_json::to_vec(&state).unwrap();
     fs::write(t.state_file(), &bytes).unwrap();
     bytes.len()
+}
+
+#[test]
+fn a_saved_field_that_a1_withholds_is_withheld_again_when_read() {
+    let t = Temp::new();
+    let [app] = t.register(&["app"]).try_into().unwrap();
+    t.enable(&app, "claude");
+    t.submit(&app, &input("api-review", "claude"), T0).unwrap();
+    // The local file was edited, or written by a version with other rules.
+    let mut saved: serde_json::Value = serde_json::from_slice(&t.state_bytes().unwrap()).unwrap();
+    saved["reports"][0]["happened"] = format!("It printed password={SECRET}").into();
+    saved["reports"][0]["fix"] = format!("Use password: {SECRET}").into();
+    fs::write(t.state_file(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let before = t.state_bytes();
+    let health = skill_health::health_at(&t.vault, "api-review", true, T0 + 1).unwrap();
+    let item = &health.reports.items[0];
+    assert_eq!(item.withheld, ["happened", "fix"]);
+    let text = item.text.as_ref().unwrap();
+    assert_eq!(text.happened, None);
+    assert_eq!(text.fix, Some(None));
+    assert_eq!(
+        text.tried.as_deref(),
+        Some("Ran the review on the endpoints")
+    );
+    let json = serde_json::to_string(&health).unwrap();
+    assert!(!json.to_lowercase().contains(&SECRET.to_lowercase()), "{json}");
+    let quiet = skill_health::health_at(&t.vault, "api-review", false, T0 + 1).unwrap();
+    assert_eq!(quiet.reports.items[0].withheld, ["happened", "fix"]);
+    assert_eq!(t.state_bytes(), before, "a read writes nothing");
 }
 
 #[test]
@@ -701,4 +765,48 @@ fn an_unreadable_state_file_is_reported_and_left_as_it_is() {
         }
         assert_eq!(t.state_bytes().unwrap(), content);
     }
+}
+
+/// Cross-review of 17: health_at tests the four text fields again, but the
+/// saved `withheld` list is still shown as it is in the
+/// local file.
+#[test]
+fn a_saved_withheld_name_that_is_not_a_field_is_not_shown() {
+    let t = Temp::new();
+    let [app] = t.register(&["app"]).try_into().unwrap();
+    t.enable(&app, "claude");
+    t.submit(&app, &input("api-review", "claude"), T0).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&t.state_bytes().unwrap()).unwrap();
+    saved["reports"][0]["withheld"] = serde_json::json!([format!("password={SECRET}")]);
+    fs::write(t.state_file(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    let health = skill_health::health_at(&t.vault, "api-review", true, T0 + 1).unwrap();
+    let json = serde_json::to_string(&health).unwrap();
+    assert!(!json.to_lowercase().contains(&SECRET.to_lowercase()), "{json}");
+}
+
+/// XR round 2 (17c): the other saved text of a report that health_at returns
+/// (its id and project) is shown as it is in the local file.
+#[test]
+fn xr2_17c_saved_id_and_project_are_shown_unchecked() {
+    let mut leaked = Vec::new();
+    for field in ["id", "project"] {
+        let t = Temp::new();
+        let [app] = t.register(&["app"]).try_into().unwrap();
+        t.enable(&app, "claude");
+        t.submit(&app, &input("api-review", "claude"), T0).unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&t.state_bytes().unwrap()).unwrap();
+        saved["reports"][0][field] = serde_json::json!(format!("password={SECRET}"));
+        fs::write(t.state_file(), serde_json::to_vec(&saved).unwrap()).unwrap();
+        match skill_health::health_at(&t.vault, "api-review", true, T0 + 1) {
+            Ok(health) => {
+                let json = serde_json::to_string(&health).unwrap();
+                if json.to_lowercase().contains(&SECRET.to_lowercase()) {
+                    leaked.push(field);
+                }
+            }
+            Err(error) => eprintln!("{field}: {}", error.code),
+        }
+    }
+    assert!(leaked.is_empty(), "shown as saved: {leaked:?}");
 }

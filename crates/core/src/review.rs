@@ -9,6 +9,19 @@ pub fn review(
     decision: ReviewDecision,
     dry_run: bool,
 ) -> Result<ReviewReport> {
+    review_shown(vault, id, decision, dry_run, None)
+}
+
+/// Like [`review`]; with `shown`, an accept takes the pending description
+/// only while it is still exactly the text the user was shown, and refuses
+/// a replaced one with `REVIEW_PREVIEW_CHANGED`.
+pub fn review_shown(
+    vault: &Vault,
+    id: &str,
+    decision: ReviewDecision,
+    dry_run: bool,
+    shown: Option<&str>,
+) -> Result<ReviewReport> {
     let (mut metadata, bytes) = edit::read_snapshot(vault, id)?;
     let manifest = frontmatter::read_skill(&vault.root.join("skills").join(id).join("SKILL.md"))?;
     let current =
@@ -77,6 +90,13 @@ pub fn review(
                     "No pending description to accept",
                 )
             })?;
+            // Read in the same snapshot the commit checks against.
+            if shown.is_some_and(|text| text != proposal.improved_description) {
+                return Err(Error::decision(
+                    "REVIEW_PREVIEW_CHANGED",
+                    "The pending descriptions changed after the preview; review the new preview and confirm it",
+                ));
+            }
             crate::agent_runner::validate_proposal(&proposal, &(&vault.config()?).into())?;
             metadata.description.improved = Some(proposal.improved_description);
             metadata.description.active = "improved".into();

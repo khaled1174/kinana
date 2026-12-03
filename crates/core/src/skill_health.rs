@@ -358,6 +358,13 @@ pub fn confirm_health_off_at(
     }
     let mut next = loaded.state.clone();
     let before = next.reports.len();
+    // Counted as the preview counted them: reports past the retention were
+    // not shown, and the next write removes them anyway.
+    let shown = next
+        .reports
+        .iter()
+        .filter(|r| r.project == project && r.agent == agent && !expired(r, now))
+        .count();
     next.reports
         .retain(|r| !(r.project == project && r.agent == agent));
     let removed = before - next.reports.len();
@@ -374,7 +381,7 @@ pub fn confirm_health_off_at(
         agent: agent.into(),
         level: 0,
         changed,
-        removed_reports: removed,
+        removed_reports: shown,
     })
 }
 
@@ -578,11 +585,13 @@ fn digest(vault: &Vault, id: &str) -> Result<String> {
             format!("No skill with ID '{id}' exists in the vault"),
         ));
     }
-    Ok(vault.show(id)?.skill.content_hash)
+    // The record in the vault, not `show`: that also reads the index's
+    // locations, which before the index is built hashes each source folder.
+    Ok(vault.read_detail(id)?.skill.content_hash)
 }
 
 /// The projects registered for this vault, as recorded.
-fn registered(vault: &Vault) -> Result<Vec<PathBuf>> {
+pub(crate) fn registered(vault: &Vault) -> Result<Vec<PathBuf>> {
     let root = index::validate_path(&vault.root)?;
     Ok(project_registry::read(vault)?
         .projects
@@ -592,7 +601,7 @@ fn registered(vault: &Vault) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
-fn registered_project(registered: &[PathBuf], project: &Path) -> Result<PathBuf> {
+pub(crate) fn registered_project(registered: &[PathBuf], project: &Path) -> Result<PathBuf> {
     registered
         .iter()
         .find(|candidate| candidate.as_path() == project)
@@ -640,18 +649,8 @@ fn received(report: &HealthReport) -> u64 {
 /// replacing it (independent review §3). A second writer at the same moment,
 /// in this process or another, waits for the first instead of losing its
 /// report.
-fn writing(vault: &Vault) -> Result<(state::WriteGuard, local_state::StateLock)> {
-    let deadline = std::time::Instant::now() + local_state::LOCK_WAIT;
-    let guard = loop {
-        match state::write_guard(&vault.index_path, false) {
-            Err(error) if error.code == "STATE_BUSY" && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            guard => break guard?,
-        }
-    };
-    let lock = local_state::lock(&local_state::vault_scoped_path(vault, FILE_PREFIX)?)?;
-    Ok((guard, lock))
+pub(crate) fn writing(vault: &Vault) -> Result<(state::WriteGuard, local_state::StateLock)> {
+    local_state::writing(vault, FILE_PREFIX)
 }
 
 fn load(vault: &Vault) -> Result<Loaded> {
@@ -678,8 +677,17 @@ fn decode(bytes: &[u8]) -> Result<HealthState> {
             AGENTS.contains(&report.agent.as_str())
                 && OUTCOMES.contains(&report.outcome.as_str())
                 && parse_utc(&report.received_at).is_some()
+                && saved_id(&report.id)
         });
     if valid { Ok(state) } else { Err(unreadable()) }
+}
+
+/// Whether a saved report id has the form [`report_id`] writes: `hr1.` and
+/// 64 lowercase hex digits. The id is shown as saved, so nothing else is.
+fn saved_id(id: &str) -> bool {
+    id.strip_prefix("hr1.").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn encode(state: &HealthState) -> Result<Vec<u8>> {
@@ -913,20 +921,47 @@ pub fn health_at(vault: &Vault, id: &str, text: bool, now: u64) -> Result<Health
         .iter()
         .rev()
         .take(HEALTH_ITEMS)
-        .map(|report| HealthItem {
-            id: report.id.clone(),
-            agent: report.agent.clone(),
-            project: report.project.clone(),
-            received_at: report.received_at.clone(),
-            outcome: report.outcome.clone(),
-            same_skill_version: report.skill_digest == skill_digest,
-            withheld: report.withheld.clone(),
-            text: text.then(|| HealthText {
-                tried: report.tried.clone(),
-                expected: report.expected.clone(),
-                happened: report.happened.clone(),
-                fix: report.fix.clone(),
-            }),
+        .map(|report| {
+            // The saved text is tested again (A1): the local file may have
+            // been edited, or written under other rules. Nothing is rewritten.
+            // The saved list of withheld fields is a claim too: only the
+            // four field names are shown from it.
+            let mut withheld = report
+                .withheld
+                .iter()
+                .filter(|name| ["tried", "expected", "happened", "fix"].contains(&name.as_str()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut shown = |name: &str, value: &Option<String>| {
+                let value = value.as_ref()?;
+                if audit::may_reveal_secret(value) {
+                    if !withheld.iter().any(|field| field == name) {
+                        withheld.push(name.to_owned());
+                    }
+                    None
+                } else {
+                    Some(value.clone())
+                }
+            };
+            let tried = shown("tried", &report.tried);
+            let expected = shown("expected", &report.expected);
+            let happened = shown("happened", &report.happened);
+            let fix = report.fix.as_ref().map(|fix| shown("fix", fix));
+            HealthItem {
+                id: report.id.clone(),
+                agent: report.agent.clone(),
+                project: report.project.clone(),
+                received_at: report.received_at.clone(),
+                outcome: report.outcome.clone(),
+                same_skill_version: report.skill_digest == skill_digest,
+                withheld,
+                text: text.then_some(HealthText {
+                    tried,
+                    expected,
+                    happened,
+                    fix,
+                }),
+            }
         })
         .collect();
     let skill_dir = health_skill_dir(vault, id)?;
@@ -976,6 +1011,64 @@ mod tests {
         ] {
             assert_eq!(parse_utc(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn health_reads_the_recorded_hash_without_hashing_a_source_folder() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!(
+                "kinana-health-digest-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let state = root.join("state");
+        let vault = Vault::new(root.join("vault"), state.join(index::FILE_NAME));
+        vault.init(false).unwrap();
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: api\ndescription: Review API contracts\n---\nBody\n",
+        )
+        .unwrap();
+        crate::import::add(
+            &vault,
+            source.to_str().unwrap(),
+            &root.join("scratch"),
+            &crate::ImportOptions::default(),
+        )
+        .unwrap();
+        // After an upgrade from the beta: its index beside, this version's
+        // index not built yet, and the skill's source folder still there.
+        let _ = std::fs::remove_file(&vault.index_path);
+        rusqlite::Connection::open(state.join("index.db"))
+            .unwrap()
+            .execute_batch(
+                "PRAGMA application_id = 1396856881; PRAGMA user_version = 1;
+                 CREATE TABLE skills (vault TEXT NOT NULL, id TEXT NOT NULL);",
+            )
+            .unwrap();
+        let hashes = || crate::hash::PAYLOAD_HASHES.with(std::cell::Cell::get);
+        let start = hashes();
+        vault.show("api").unwrap();
+        assert!(hashes() > start, "the fixture must reach the source folder");
+        let start = hashes();
+        health_at(&vault, "api", false, now().unwrap()).unwrap();
+        assert_eq!(hashes(), start, "health hashed a source folder");
+        assert!(!vault.index_path.exists());
     }
 
     #[test]

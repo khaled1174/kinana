@@ -300,6 +300,15 @@ fn parse(bytes: &[u8]) -> Result<ProjectRegistry> {
     Ok(registry)
 }
 
+/// Encode a registry that gained a project, keeping the keys this version
+/// does not know from the bytes it was read from (as [`record`] does). The
+/// registry is validated first, so a path that [`read`] would refuse later is
+/// refused before anything is written.
+pub(crate) fn encode_added(registry: &ProjectRegistry, original: Option<&[u8]>) -> Result<Vec<u8>> {
+    validate(registry)?;
+    serialize_preserving(registry, original)
+}
+
 fn serialize_preserving(registry: &ProjectRegistry, original: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut document = match original {
         Some(bytes) => toml::from_str::<toml::Value>(

@@ -364,6 +364,32 @@ def system_cleanup(paths):
     return results
 
 
+def darwin_e2e_cleanup(roots, bundle, before):
+    """Removes the .e2e directories under the per-user Darwin roots that the
+    session created. Those in `before` (there when the session started, for
+    example another session's) are kept and returned, never removed (review
+    0.7, item 37)."""
+    now = darwin_paths(roots, bundle)
+    return system_cleanup(now - set(before)), sorted(map(str, now & set(before)))
+
+
+class DarwinE2E:
+    """The .e2e directories under the per-user Darwin roots, recorded when the
+    session starts; at its end `cleanup` removes only those created since.
+    run() records and cleans up through one object, so the cleanup always
+    uses the list recorded at the start (cross-review of 37)."""
+
+    def __init__(self, roots, bundle):
+        self.roots, self.bundle = roots, bundle
+        self.before = darwin_paths(roots, bundle)
+
+    def recorded(self):
+        return sorted(map(str, self.before))
+
+    def cleanup(self):
+        return darwin_e2e_cleanup(self.roots, self.bundle, self.before)
+
+
 def run(args):
     account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     system_roots = tuple(darwin_root("DARWIN_USER_" + suffix) for suffix in ("CACHE_DIR", "TEMP_DIR"))
@@ -402,10 +428,11 @@ def run(args):
         run_root.mkdir(mode=0o700, exist_ok=False)
     else:
         run_root = Path(tempfile.mkdtemp(prefix="kinana-ui-", dir=session_parent))
+    darwin = DarwinE2E(system_roots, TEST_ID)
     report = {"suite": args.suite, "uid": os.getuid(), "session": str(run_root),
               "signature": signature, "before": before, "after": None,
               "application_paths": [], "processes": {}, "archived": [], "accepted": False,
-              "darwin_e2e_before": sorted(map(str, darwin_paths(system_roots, TEST_ID)))}
+              "darwin_e2e_before": darwin.recorded()}
     if args.spec:
         report["spec"] = args.spec
     evidence = args.evidence.resolve()
@@ -517,7 +544,7 @@ def run(args):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(path), str(target))
                 report["archived"].append(str(path.relative_to(account / "Library")))
-        report["darwin_e2e_cleanup"] = system_cleanup(darwin_paths(system_roots, TEST_ID))
+        report["darwin_e2e_cleanup"], report["darwin_e2e_kept"] = darwin.cleanup()
         report["darwin_e2e_remaining"] = sorted(map(str, darwin_paths(system_roots, TEST_ID)))
         if any(exists(path) for path in app_paths(account, TEST_ID)):
             raise RuntimeError("Test Library paths were recreated after archiving")

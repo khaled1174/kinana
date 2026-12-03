@@ -53,8 +53,14 @@ pub fn validate(dimension: Dimension, values: &[String], allowed: &[String]) -> 
         Some(value) => Err(Error::new(
             dimension.invalid_value_code(),
             format!(
-                "{}: '{value}' is not in the {}s list of box.toml (allowed: {})",
+                "{}: {} is not in the {}s list of box.toml (allowed: {})",
                 dimension.key(),
+                // A value A1 would withhold from an excerpt is never repeated.
+                if crate::audit::may_reveal_secret(value) {
+                    "a value".to_string()
+                } else {
+                    format!("'{value}'")
+                },
                 dimension.key(),
                 allowed.join(", ")
             ),

@@ -23,8 +23,17 @@ pub fn hash_directory(path: &Path) -> Result<String> {
     hash_with_repository_metadata(path, false, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many payload directories this thread hashed, for tests that prove
+    /// a read path never reaches a source folder.
+    pub(crate) static PAYLOAD_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Git's private database is not part of a root-level skill's source payload.
 pub(crate) fn hash_payload_directory(path: &Path) -> Result<String> {
+    #[cfg(test)]
+    PAYLOAD_HASHES.with(|count| count.set(count.get() + 1));
     hash_with_repository_metadata(path, true, None)
 }
 

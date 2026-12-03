@@ -7,10 +7,14 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import http from 'node:http';
 import {selectClosed} from './support/select-settled.mjs';
+import {revealLog} from './support/isolated-ui.mjs';
+import {savedPrompts,readPrompts,promptDigest} from './support/prompt-digest.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));const evidence=process.env.KINANA_UI_EVIDENCE||path.join(root,'docs/evidence/phase-6/batch-4-5');
 const home=process.env.KINANA_UI_HOME;const base=process.env.KINANA_UI_BASE;const vault=path.join(home,'SkillsBox');
 function cli(args){const r=spawnSync(process.env.KINANA_TEST_CLI,['--vault',vault,'--json',...args],{env:{...process.env,HOME:home},encoding:'utf8'});assert.equal(r.status,0,r.stdout+r.stderr);return JSON.parse(r.stdout);}
 function tree(dir){return readdirSync(dir).sort().flatMap(name=>{const p=path.join(dir,name);return lstatSync(p).isDirectory()?[[name,tree(p)]]:[[name,createHash('sha256').update(readFileSync(p)).digest('hex')]];});}
+// .e2e builds log the folder reveal would show instead of opening Finder (owner, 2026-11-30).
+function revealed(){const log=revealLog({base});return existsSync(log)?readFileSync(log,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];}
 async function invoke(cmd,args={}) {return browser.tauri.execute(async ({core},command,params)=>core.invoke(command,params),cmd,args);}
 async function chooseOption(testId,label){await $(`[data-testid="${testId}"]`).click();const choices=await $$('[role="option"]');for(const choice of choices){if((await choice.getText())===label){await choice.click();await selectClosed(testId);return;}}throw new Error(`Missing option: ${label}`);}
 async function waitCount(expected){await browser.waitUntil(async()=>{const report=await invoke('catalog',{filter:{}});return report.total===expected;});}
@@ -57,7 +61,10 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   assert.ok(audit.some(a=>a.level==='clean'));assert.ok(audit.some(a=>a.level==='review'));assert.ok(audit.some(a=>a.level==='risky'));
   for(const a of audit){assert.equal(a.label,a.title);assert.ok(a.title.length>10);if(a.level==='clean')assert.equal(a.dot,false);if(a.level==='review')assert.notEqual(a.color,audit.find(i=>i.level==='risky').color);}writeFileSync(path.join(evidence,'audit-indicators.json'),JSON.stringify(audit,null,2)+'\n');cli(['undo']);await browser.refresh();await browser.waitUntil(async()=>await $('[data-testid="result-count"]').getAttribute('data-count')==='7');await $('[data-testid="classify-emil-color"]').waitForEnabled();
   const before=tree(vault);await $('[data-testid="skill-emil-color"] .skill-select').click();await $('[data-testid="detail-classify"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();
-  const preview=await invoke('preview_classify',{id:'emil-color'});const expected=cli(['classify','emil-color','--agent','claude','--dry-run']);assert.deepEqual(preview.estimated_tokens,expected.estimated_tokens);assert.equal(preview.agent_calls,0);
+  const preview=await invoke('preview_classify',{id:'emil-color'});const expected=cli(['classify','emil-color','--agent','claude','--dry-run']);
+  // 03: the desktop preview adds auto_approve and prompt_digest to the CLI estimate.
+  {const {auto_approve,prompt_digest,...cost}=preview.estimated_tokens;assert.deepEqual(cost,expected.estimated_tokens);assert.equal(auto_approve,false);assert.match(prompt_digest,/^[0-9a-f]{64}$/);}
+  assert.equal(preview.agent_calls,0);
   assert.deepEqual(tree(vault),before);await $('[data-testid="cancel-classify"]').click();assert.deepEqual(tree(vault),before);
   await invoke('start_classify',{id:'emil-color',estimate:preview.estimated_tokens,confirmed:false});await browser.waitUntil(async()=>(await invoke('classify_status')).done);const denied=await invoke('classify_status');assert.equal(denied.error.code,'CLASSIFY_CONFIRMATION_REQUIRED');assert.equal(denied.report,null);await invoke('cancel_classify');assert.deepEqual(tree(vault),before);
   await invoke('start_classify',{id:'emil-color',estimate:{...preview.estimated_tokens,total_input_tokens:preview.estimated_tokens.total_input_tokens+1},confirmed:true});await browser.waitUntil(async()=>(await invoke('classify_status')).done);const changed=await invoke('classify_status');assert.equal(changed.error.code,'CLASSIFY_ESTIMATE_CHANGED');assert.equal(changed.report,null);await invoke('cancel_classify');assert.deepEqual(tree(vault),before);
@@ -141,6 +148,7 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   for(const id of ['../outside','/tmp/never.command','https://example.invalid','emil-design-foundations/SKILL.md']) {
    const result=await browser.tauri.execute(async({core},id)=>{try{await core.invoke('reveal_skill_folder',{id});return true;}catch{return false;}},id);assert.equal(result,false,id);
   }
+  assert.deepEqual(revealed(),[]);
   const permissions=JSON.parse(readFileSync(path.join(root,'app/src-tauri/capabilities/main.json'),'utf8')).permissions;
   assert.ok(!permissions.some(p=>String(p).startsWith('opener:')));
  });
@@ -148,8 +156,11 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   const status=spawnSync('/usr/bin/git',['-C',vault,'-c','core.hooksPath=/dev/null','status','--porcelain=v1'],{env:{...process.env,HOME:home},encoding:'utf8'});writeFileSync(path.join(evidence,'before-ui-classification-git-status.txt'),status.stdout+status.stderr);
   await $('[data-testid="skill-emil-ui-review"] .skill-select').click();await $('[data-testid="detail-classify"]').waitForDisplayed();await $('[data-testid="detail-classify"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();
   assert.equal(cli(['show','emil-ui-review']).metadata.classification.classified_by,'keywords');const source=tree(path.join(vault,'skills'));const dist=tree(path.join(vault,'dist'));
+  // 03: the digest this preview shows must be the one of the request really sent.
+  const shown=await invoke('preview_classify',{id:'emil-ui-review'});assert.equal(shown.estimated_tokens.auto_approve,false);assert.match(shown.estimated_tokens.prompt_digest,/^[0-9a-f]{64}$/);
+  const prompts=path.join(base,'classification-prompts'),sentBefore=savedPrompts(prompts);
   await $('[data-testid="confirm-classify"]').click();await $('[data-testid="classification-result"]').waitForDisplayed({timeout:150000});
-  const result=cli(['show','emil-ui-review']);const text=await $('[data-testid="classification-result"]').getText();const trace=readFileSync(path.join(base,'classification-trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert.equal(trace.length,1);assert.equal(trace[0].fixture,true);assert.match(await $('[data-testid="classification-agent-calls"]').getText(),/[1١]/);const calls=trace.length;writeFileSync(path.join(evidence,'fake-ui-classification.json'),JSON.stringify({agent_calls:calls,classified_by:result.metadata.classification.classified_by,proposal_created:!!result.metadata.proposal,active:result.metadata.description.active,visible_result:text,source_unchanged:JSON.stringify(source)===JSON.stringify(tree(path.join(vault,'skills'))),dist_unchanged:JSON.stringify(dist)===JSON.stringify(tree(path.join(vault,'dist')))},null,2)+'\n');
+  const result=cli(['show','emil-ui-review']);const text=await $('[data-testid="classification-result"]').getText();const trace=readFileSync(path.join(base,'classification-trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);assert.equal(trace.length,1);assert.equal(trace[0].fixture,true);const sent=savedPrompts(prompts).filter(name=>!sentBefore.includes(name));assert.equal(sent.length,1);assert.equal(promptDigest(readPrompts(prompts,sent)),shown.estimated_tokens.prompt_digest);assert.match(await $('[data-testid="classification-agent-calls"]').getText(),/[1١]/);const calls=trace.length;writeFileSync(path.join(evidence,'fake-ui-classification.json'),JSON.stringify({agent_calls:calls,classified_by:result.metadata.classification.classified_by,proposal_created:!!result.metadata.proposal,active:result.metadata.description.active,visible_result:text,source_unchanged:JSON.stringify(source)===JSON.stringify(tree(path.join(vault,'skills'))),dist_unchanged:JSON.stringify(dist)===JSON.stringify(tree(path.join(vault,'dist')))},null,2)+'\n');
   assert.equal(result.metadata.classification.classified_by,'claude',text);assert.ok(result.metadata.proposal);assert.equal(result.metadata.description.active,'original');assert.deepEqual(tree(path.join(vault,'skills')),source);assert.deepEqual(tree(path.join(vault,'dist')),dist);
   await $('[data-testid="cancel-classify"]').click();await undoUI();await browser.waitUntil(async()=>cli(['show','emil-ui-review']).metadata.classification.classified_by==='keywords');
  });
@@ -172,10 +183,12 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
    assert.equal(actual.elements,0);assert.equal(actual.attack,false);assert.equal(actual.imageAlts,3);assert.equal(actual.literalLinks,3);assert.equal(actual.table,true);assert.equal(actual.code,true);assert.ok(actual.text.includes('<script>'));assert.equal(requests.length,0);
    await $('[data-testid="tab-raw"]').scrollIntoView();await $('[data-testid="tab-raw"]').click();await $('[data-testid="raw-skill"]').waitForDisplayed();assert.equal(await browser.execute(()=>document.querySelector('[data-testid="raw-skill"]').textContent),readFileSync(path.join(source,'SKILL.md'),'utf8'));
    assert.deepEqual(tree(path.join(vault,'skills/preview-security')),payloadBefore);assert.deepEqual(tree(path.join(vault,'dist/preview-security')),distBefore);
-   await $('[data-testid="reveal-folder"]').click();assert.equal(existsSync(marker),false);
+   await $('[data-testid="reveal-folder"]').click();await browser.waitUntil(async()=>revealed().length===1);assert.deepEqual(revealed()[0],{id:'preview-security',path:path.join(vault,'skills/preview-security')});assert.equal(existsSync(marker),false);
    writeFileSync(path.join(evidence,'safe-preview.json'),JSON.stringify({requests,dom:actual,source_unchanged:true,dist_unchanged:true,command_file_executed:existsSync(marker)},null,2)+'\n');
    await undoUI();await waitCount(total);
    await invoke('reveal_skill_folder',{id:'emil-design-foundations'});
+   assert.deepEqual(revealed(),[{id:'preview-security',path:path.join(vault,'skills/preview-security')},{id:'emil-design-foundations',path:path.join(vault,'skills/emil-design-foundations')}]);
+   writeFileSync(path.join(evidence,'reveal-requests.json'),JSON.stringify({finder_opened:false,requests:revealed().map(r=>({id:r.id,path:path.relative(home,r.path)}))},null,2)+'\n');
   }finally{await new Promise(resolve=>server.close(resolve));}
  });
 });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {displayPath} from '../src/lib/paths.ts';
-import {errorText,reasonText} from '../src/reasons.ts';
+import {errorText,reasonText,errorDetail} from '../src/reasons.ts';
 test('paths use project-relative and home-relative forms without matching sibling prefixes',()=>{
  const home='/Users/owner',project=home+'/مشروع عربي';assert.equal(displayPath(project+'/.claude/skills/مهارة',home,project),'.claude/skills/مهارة');assert.equal(displayPath(project,home,project),'.');assert.equal(displayPath(home+'/SkillsBox',home),'~/SkillsBox');assert.equal(displayPath('/Users/owner-other/file',home),'/Users/owner-other/file');assert.equal(displayPath(home+'/مشروع عربي آخر/file',home,project),'~/مشروع عربي آخر/file');assert.equal(displayPath('C:\\Users\\me\\work\\a','C:\\Users\\me','C:\\Users\\me\\work'),'a');
 });
@@ -67,4 +67,45 @@ test("Pi's connection stop and its extra instructions file have their own transl
 
 test('source updates explain why a local Git directory is preserved',()=>{
  for (const language of ['ar','en']) assert.match(reasonText('SOURCE_UPDATE_LOCAL_GIT',language),/\.git/);
+});
+
+test('the path form, not a backslash inside a name, decides the separator',()=>{
+ const home='/Users/owner';
+ assert.equal(displayPath(home+'/a\\b/project',home),'~/a\\b/project');
+ assert.equal(displayPath(home+'/work/a\\b',home,home+'/work'),'a\\b');
+ assert.equal(displayPath('C:\\Users\\me\\docs','C:\\Users\\me'),'~\\docs');
+ assert.equal(displayPath('\\\\server\\share\\me\\x','\\\\server\\share\\me'),'~\\x');
+});
+
+// N3 (owner, 2026-12-02): AGENT_OUTPUT_LIMIT said "Claude" even when Pi ran.
+test('the output-limit reason names the agent that ran',async()=>{
+ const reasons=await import('../src/reasons.ts');
+ assert.equal(typeof reasons.agentReasonText,'function');
+ for(const [agent,name,other] of [['pi','Pi','Claude'],['claude','Claude','Pi']]){
+  for(const locale of ['ar','en']){
+   const text=reasons.agentReasonText('AGENT_OUTPUT_LIMIT',agent,locale);
+   assert.ok(text.includes(name)&&!text.includes(other),`${agent} ${locale}: ${text}`);
+  }
+ }
+ assert.equal(reasons.agentReasonText('AGENT_TIMEOUT','claude','ar'),reasonText('AGENT_TIMEOUT','ar'));
+ // Where a skipped skill's reason is shown with its agent, Pi's text is used.
+ const {readFileSync}=await import('node:fs');
+ const source=name=>readFileSync(new URL(`../src/components/${name}`,import.meta.url),'utf8');
+ assert.match(source('ClassifyDialog.tsx'),/agentReason\(code, "pi"/);
+ assert.match(source('SkillDetails.tsx'),/agentReasonText\(data\.skipped_classification\.reason_code,data\.skipped_classification\.agent/);
+});
+
+test("a refused second undo after a failed refresh has its own text (0.7 item 25)",()=>{
+ assert.match(reasonText('UNDO_REFRESH_INCOMPLETE','ar'),/kinana build/);assert.match(reasonText('UNDO_REFRESH_INCOMPLETE','ar'),/لم يتغير شيء/);
+ assert.match(reasonText('UNDO_REFRESH_INCOMPLETE','en'),/doctor --rebuild-index/);
+});
+
+test("an unsupported operation or a network disk keeps its technical details (0.7 item 32)",()=>{
+ const message='fsync (F_FULLFSYNC) failed for /Volumes/share/project/.claude/skills/.skillsbox-activation-1-2/new: Operation not supported (os error 45)';
+ const unsupported={code:'IO_ERROR',reason_code:'IO_UNSUPPORTED',message};
+ assert.doesNotMatch(errorText(unsupported,'ar'),/صلاحيات/);assert.match(errorText(unsupported,'ar'),/قرص محلي/);
+ assert.equal(errorDetail(unsupported),message);
+ const network={code:'NETWORK_VOLUME_UNSUPPORTED',reason_code:'NETWORK_VOLUME_UNSUPPORTED',message:'/Volumes/share/project is on a network volume (smbfs)'};
+ assert.match(errorText(network,'ar'),/قرص شبكة/);assert.match(errorText(network,'en'),/Nothing was written/);assert.equal(errorDetail(network),network.message);
+ assert.equal(errorDetail({code:'IO_ERROR',reason_code:'IO_PERMISSION_DENIED',message:'x'}),null,'other errors keep only their translated text');
 });

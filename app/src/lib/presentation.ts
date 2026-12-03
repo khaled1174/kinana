@@ -1,3 +1,5 @@
+import { categoryExplanations } from "./taxonomy-ar.ts";
+
 export function skillCount(count: number, locale: string) {
   const form = new Intl.PluralRules(locale).select(count);
   const number = new Intl.NumberFormat(locale).format(count);
@@ -51,4 +53,23 @@ export function descriptionDiff(original: string, proposed: string) {
     }, []);
   }
   return { original: parts(a, keptA), proposed: parts(b, keptB) };
+}
+
+// The UI message whose own key is `value`, or the value itself. Inherited
+// names such as "constructor" are not messages.
+export function labelFor(t: Record<string, string>, value: string): string {
+  return Object.hasOwn(t, value) && typeof t[value] === "string" ? t[value] : value;
+}
+
+// Only the default categories have a translated label. A custom category is
+// shown as typed, even when its name is also a UI key such as "settings".
+export function categoryLabel(t: Record<string, string>, name: string): string {
+  return Object.hasOwn(categoryExplanations, name) ? labelFor(t, name) : name;
+}
+
+// The label beside a value in the classification definitions. Stacks and
+// stages are names from box.toml with no message of their own, so they are
+// shown as typed: the default stage "review" is not the state "Needs review".
+export function taxonomyLabel(t: Record<string, string>, kind: "categories" | "stacks" | "stages", value: string): string {
+  return kind === "categories" ? categoryLabel(t, value) : value;
 }

@@ -43,11 +43,31 @@ impl From<std::io::Error> for Error {
             std::io::ErrorKind::PermissionDenied => "IO_PERMISSION_DENIED",
             std::io::ErrorKind::NotFound => "IO_NOT_FOUND",
             std::io::ErrorKind::AlreadyExists => "IO_ALREADY_EXISTS",
+            // ENOTSUP and friends: the file system refuses the operation,
+            // as smbfs refuses F_FULLFSYNC (0.7 item 32).
+            std::io::ErrorKind::Unsupported => "IO_UNSUPPORTED",
             _ => "IO_ERROR",
         };
         let mut error = Self::new("IO_ERROR", e.to_string());
         error.reason_code = reason.into();
         error
+    }
+}
+impl Error {
+    /// An I/O error that names the operation and the path, beside the
+    /// operating system's own message and number (0.7 item 32).
+    pub(crate) fn io_failure(
+        operation: &str,
+        path: &std::path::Path,
+        error: std::io::Error,
+    ) -> Self {
+        let mut failure = Self::from(error);
+        failure.message = format!(
+            "{operation} failed for {}: {}",
+            path.display(),
+            failure.message
+        );
+        failure
     }
 }
 impl From<rusqlite::Error> for Error {

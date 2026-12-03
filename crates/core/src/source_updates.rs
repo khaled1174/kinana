@@ -220,9 +220,13 @@ fn local_git_directories(original: &Path) -> Result<Vec<PathBuf>> {
         .into_iter();
     while let Some(entry) = tree.next() {
         let entry = entry.map_err(|error| Error::new("IO_ERROR", error.to_string()))?;
-        if entry.file_type().is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+        // A `.git` file is a worktree or submodule pointer: local Git data too.
+        let kind = entry.file_type();
+        if (kind.is_dir() || kind.is_file()) && entry.file_name().eq_ignore_ascii_case(".git") {
+            if kind.is_dir() {
+                tree.skip_current_dir();
+            }
             retained.push(entry.into_path());
-            tree.skip_current_dir();
         }
     }
     retained.sort();
@@ -759,7 +763,11 @@ pub fn update(
     )?;
     let mut writes = vec![];
     if content_changed {
-        let write = write_tree(original.clone(), &dist, payload.clone())?;
+        let mut write = write_tree(original.clone(), &dist, payload.clone())?;
+        // Keep the mode the skill root had; the staged root is private.
+        if let Some(mode) = write.before.as_ref().and_then(Snapshot::file_mode) {
+            write.data = Data::TreeWithMode(payload.clone(), mode);
+        }
         // Bind the exclusion to the exact before-snapshot used at publication.
         // A local .git omitted by the payload adds nodes to this snapshot.
         if !write
@@ -776,11 +784,16 @@ pub fn update(
         writes.push(write);
     }
     let after_meta = patched_meta(&meta_bytes, &updated, content_changed)?;
+    let meta_before = Snapshot::read(&meta_path)?;
+    let meta_mode = meta_before
+        .as_ref()
+        .and_then(Snapshot::file_mode)
+        .unwrap_or(0o600);
     writes.push(PlannedWrite {
         target: meta_path.clone(),
         stage_parent: dist.clone(),
-        before: Snapshot::read(&meta_path)?,
-        data: Data::File(after_meta),
+        before: meta_before,
+        data: Data::FileWithMode(after_meta, meta_mode),
     });
     // Force mode changes as well as content changes into the generated payload.
     let generated = &cache.payloads[&options.id];

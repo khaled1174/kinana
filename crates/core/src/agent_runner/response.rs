@@ -188,6 +188,7 @@ pub(super) fn proposal(
             && !ARRAYS.contains(&key.as_str())
             && key != "confidence"
         {
+            let key = shown_key(key);
             return Err(invalid_proposal(&format!(
                 "{path}.{key}: unknown classification field is forbidden"
             )));
@@ -246,6 +247,16 @@ pub(super) fn proposal(
     Ok(proposal)
 }
 
+/// An object key from agent output as it may appear in an error path: a key
+/// A1 would withhold from an excerpt is never repeated.
+fn shown_key(key: &str) -> &str {
+    if crate::audit::may_reveal_secret(key) {
+        "<withheld>"
+    } else {
+        key
+    }
+}
+
 fn collect_tools(
     value: &Value,
     path: &str,
@@ -260,7 +271,7 @@ fn collect_tools(
                 _ => {}
             }
             for (key, value) in object {
-                collect_tools(value, &format!("{path}.{key}"), calls, results);
+                collect_tools(value, &format!("{path}.{}", shown_key(key)), calls, results);
             }
         }
         Value::Array(values) => {
@@ -303,15 +314,16 @@ fn validate_tools(events: &[Value], allowed: &AllowedValues<'_>) -> Result<()> {
             ));
         }
         if call["name"] != "StructuredOutput" {
-            let name = call["name"]
-                .as_str()
-                .unwrap_or("<missing>")
-                .chars()
-                .take(80)
-                .collect::<String>();
+            let name = call["name"].as_str().unwrap_or("<missing>");
+            // A name A1 would withhold from an excerpt is never repeated.
+            let received = if crate::audit::may_reveal_secret(name) {
+                String::new()
+            } else {
+                format!("; received {}", name.chars().take(80).collect::<String>())
+            };
             return Err(Error::new(
                 "AGENT_TOOL_USE",
-                format!("{path}.name: only StructuredOutput is allowed; received {name}"),
+                format!("{path}.name: only StructuredOutput is allowed{received}"),
             ));
         }
     }
@@ -413,7 +425,8 @@ impl<'de> Deserialize<'de> for UniqueJson {
                 while let Some(key) = map.next_key::<String>()? {
                     if values.contains_key(&key) {
                         return Err(serde::de::Error::custom(format!(
-                            "field {key}: duplicate object fields are forbidden"
+                            "field {}: duplicate object fields are forbidden",
+                            shown_key(&key)
                         )));
                     }
                     values.insert(key, map.next_value::<UniqueJson>()?.0);
@@ -532,7 +545,8 @@ pub(super) fn not_logged_in(stdout: &[u8]) -> Option<Error> {
 }
 
 /// `resets 5pm (asia/riyadh)` from a limit message: at most 48 characters of
-/// letters, digits, spaces and `:()/_+-.`, or nothing.
+/// letters, digits, spaces and `:()/_+-.`, or nothing; nothing too when A1
+/// would withhold it from an excerpt.
 fn reset_time(message: &str) -> Option<String> {
     let start = message.find("resets ")? + "resets ".len();
     let value: String = message[start..]
@@ -544,13 +558,25 @@ fn reset_time(message: &str) -> Option<String> {
     (!value.is_empty()
         && value
             .chars()
-            .all(|c| c.is_alphanumeric() || " :()/_+-.".contains(c)))
+            .all(|c| c.is_alphanumeric() || " :()/_+-.".contains(c))
+        && !crate::audit::may_reveal_secret(&value))
     .then_some(value)
 }
 
 #[cfg(test)]
 mod usage_limit_tests {
     use super::usage_limit;
+
+    #[test]
+    fn a_reset_text_that_a1_withholds_is_not_repeated() {
+        let limit = usage_limit(b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"You've hit your session limit \\u00b7 resets password: fixture_value_1234\"}\n").unwrap();
+        assert_eq!(limit.code, "AGENT_USAGE_LIMIT");
+        assert!(
+            !limit.message.contains("fixture_value_1234"),
+            "{}",
+            limit.message
+        );
+    }
 
     #[test]
     fn limits_and_credits_are_recognized_from_each_event_form() {

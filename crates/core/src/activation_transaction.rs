@@ -38,6 +38,8 @@ pub(crate) fn anchor_identity(metadata: &fs::Metadata) -> Option<String> {
 #[derive(Clone)]
 pub(crate) enum Data {
     Tree(ActivationPayload),
+    /// A tree whose root directory gets this mode instead of the private one.
+    TreeWithMode(ActivationPayload, u32),
     Link(PathBuf),
     File(Vec<u8>),
     FileWithMode(Vec<u8>, u32),
@@ -268,6 +270,12 @@ pub(crate) fn preflight(
     observations: &[(PathBuf, Option<Snapshot>)],
     anchors: &[(PathBuf, fs::Metadata)],
 ) -> Result<()> {
+    // Before any write, and in previews: no target or staging folder on a
+    // network volume (0.7 item 32).
+    for plan in plans {
+        crate::volumes::refuse_network(&plan.target)?;
+        crate::volumes::refuse_network(&plan.stage_parent)?;
+    }
     for (path, expected) in anchors {
         index::validate_path(path)?;
         if !same_entry(expected, &fs::symlink_metadata(path)?) {
@@ -404,7 +412,7 @@ impl ActivationTransaction {
                 check_stage(&last.plan.target, &last.stage)?;
                 let new = last.stage.join("new");
                 match &last.plan.data {
-                    Data::Tree(payload) => {
+                    Data::Tree(payload) | Data::TreeWithMode(payload, _) => {
                         private_directory(&new)?;
                         last.partial_directories
                             .push((new.clone(), fs::symlink_metadata(&new)?));
@@ -441,6 +449,18 @@ impl ActivationTransaction {
                                 .find(|(path, _)| *path == new.join(&entry.relative))
                             {
                                 *metadata = fs::symlink_metadata(path)?;
+                            }
+                        }
+                        #[cfg(unix)]
+                        if let Data::TreeWithMode(_, mode) = &last.plan.data {
+                            use std::os::unix::fs::PermissionsExt;
+                            fs::set_permissions(&new, fs::Permissions::from_mode(*mode))?;
+                            if let Some((_, metadata)) = last
+                                .partial_directories
+                                .iter_mut()
+                                .find(|(path, _)| *path == new)
+                            {
+                                *metadata = fs::symlink_metadata(&new)?;
                             }
                         }
                         if hash::hash_directory(&new)? != payload.content_hash {
@@ -646,7 +666,20 @@ impl ActivationTransaction {
 
     pub(crate) fn abort(&mut self, mut error: Error) -> Error {
         self.rollback();
-        let warnings = self.cleanup();
+        // A target rollback could not reach (or found replaced) keeps what
+        // is there now; name it beside any preserved staging.
+        let mut warnings = self
+            .writes
+            .iter()
+            .filter(|write| write.published || write.backed_up)
+            .map(|write| {
+                format!(
+                    "Activation target was not restored: {}",
+                    write.plan.target.display()
+                )
+            })
+            .collect::<Vec<_>>();
+        warnings.extend(self.cleanup());
         if !warnings.is_empty() {
             error
                 .message
@@ -712,16 +745,26 @@ impl ActivationTransaction {
     fn cleanup(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for write in &self.writes {
-            if !write.stage.exists() {
+            // Only a stage that is gone needs nothing; one that cannot be
+            // inspected (permission denied, a disk that went away) is reported.
+            if fs::symlink_metadata(&write.stage)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
                 continue;
             }
             if self.check_stage(write).is_ok() {
                 if write.after.is_none() {
                     let mut directories = Vec::new();
+                    // This write was never prepared, so never published. Its
+                    // stage holds only what it created; a file system that
+                    // reports another mode or time between two reads (smbfs)
+                    // must not make it stay (0.7 item 32). A directory is
+                    // matched by identity alone, since only an empty one is
+                    // removed; a file by identity and the bytes written.
                     for (path, expected) in &write.partial_directories {
-                        if fs::symlink_metadata(path).is_ok_and(|actual| {
-                            same_entry(expected, &actual) && same_permissions(expected, &actual)
-                        }) {
+                        if fs::symlink_metadata(path)
+                            .is_ok_and(|actual| same_entry(expected, &actual))
+                        {
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::PermissionsExt;
@@ -738,14 +781,16 @@ impl ActivationTransaction {
                         }
                     }
                     for (path, expected) in &write.partial_files {
-                        if matches(path, Some(expected)).unwrap_or(false) {
+                        if matches(path, Some(expected)).unwrap_or(false)
+                            || written_by_us(path, expected)
+                        {
                             let _ = fs::remove_file(path);
                         }
                     }
                     for (path, expected) in directories.into_iter().rev() {
-                        if fs::symlink_metadata(path).is_ok_and(|actual| {
-                            same_entry(&expected, &actual) && same_permissions(&expected, &actual)
-                        }) {
+                        if fs::symlink_metadata(path)
+                            .is_ok_and(|actual| same_entry(&expected, &actual))
+                        {
                             let _ = fs::remove_dir(path);
                         }
                     }
@@ -801,6 +846,17 @@ impl Drop for ActivationTransaction {
     }
 }
 
+/// The same file (device and inode) holding exactly the bytes written to it,
+/// whatever mode or time the file system reports now.
+fn written_by_us(path: &Path, expected: &Snapshot) -> bool {
+    let Contents::File(bytes) = &expected.contents else {
+        return false;
+    };
+    fs::symlink_metadata(path)
+        .is_ok_and(|actual| actual.is_file() && same_entry(&expected.nodes[Path::new("")], &actual))
+        && fs::read(path).is_ok_and(|actual| actual == *bytes)
+}
+
 fn private_directory(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -825,7 +881,9 @@ fn write_tracked(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    let mut file = options
+        .open(path)
+        .map_err(|error| Error::io_failure("create", path, error))?;
     owned.push((
         path.into(),
         Snapshot {
@@ -852,9 +910,27 @@ fn write_tracked(
     }
     snapshot.nodes.insert(PathBuf::new(), file.metadata()?);
     if sync {
-        file.sync_all()?;
+        sync_file(&file).map_err(|error| Error::io_failure("fsync (F_FULLFSYNC)", path, error))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the next `sync_file` on this thread fails as smbfs does
+    /// (ENOTSUP for F_FULLFSYNC) and the file's reported mode changes, as
+    /// smbfs reports it differently between two reads (0.7 item 32).
+    static SMB_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_file(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(all(test, unix))]
+    if SMB_SYNC.with(|fault| fault.replace(false)) {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o770))?;
+        return Err(std::io::Error::from_raw_os_error(45));
+    }
+    file.sync_all()
 }
 
 fn remove_node(path: &Path) -> std::io::Result<()> {
@@ -913,7 +989,11 @@ fn rename_exclusive(source: &Path, target: &Path) -> Result<()> {
         ) {
             changed(format!("Exclusive activation publication refused: {error}"))
         } else {
-            error.into()
+            Error::io_failure(
+                &format!("exclusive rename to {}", target.display()),
+                source,
+                error,
+            )
         }
     })
 }
@@ -1038,6 +1118,38 @@ mod tests {
             assert!(!project.join("new").exists());
             assert!(!project.join(".claude").exists());
         }
+    }
+
+    /// 47: a rollback that cannot reach the stage or the target (the disk
+    /// went away) names both in the error instead of passing silently.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_rollback_names_the_target_and_the_stage() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new();
+        let volume = temp.0.join("volume");
+        fs::create_dir(&volume).unwrap();
+        let target = volume.join("item");
+        fs::write(&target, "old bytes").unwrap();
+        let plans = vec![file(target.clone(), volume.clone(), "new bytes")];
+        let mut transaction = ActivationTransaction::prepare(plans, vec![], vec![]).unwrap();
+        transaction.apply().unwrap();
+        let stage = transaction.writes[0].stage.clone();
+        fs::set_permissions(&volume, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::symlink_metadata(&stage).is_ok() {
+            fs::set_permissions(&volume, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: permissions are not enforced (running as root)");
+            return;
+        }
+        let error = transaction.abort(changed("injected disconnect"));
+        fs::set_permissions(&volume, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            error.message.contains(&stage.display().to_string())
+                && error.message.contains(&target.display().to_string()),
+            "{}",
+            error.message
+        );
+        assert_eq!(fs::read_to_string(stage.join("old")).unwrap(), "old bytes");
     }
 
     #[test]
@@ -1379,6 +1491,41 @@ mod tests {
             "keep foreign bytes"
         );
         assert!(!stage.join("new/asset").exists());
+    }
+
+    /// 0.7 item 32 (owner decision 2026-12-02, options 1 and 3 and the
+    /// staging leak): smbfs refuses F_FULLFSYNC with ENOTSUP. The error names
+    /// the operation, the path and the OS error under `IO_UNSUPPORTED`, and
+    /// the staging folder it was preparing does not stay in the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_sync_names_operation_and_path_and_leaves_no_staging() {
+        let temp = Temp::new();
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        SMB_SYNC.with(|fault| fault.set(true));
+        let result = ActivationTransaction::prepare(
+            vec![file(parent.join("item"), parent.clone(), "lock text")],
+            vec![],
+            vec![],
+        );
+        SMB_SYNC.with(|fault| fault.set(false));
+        let error = result.err().expect("the sync was refused");
+        assert_eq!(error.code, "IO_ERROR");
+        assert_eq!(error.reason_code, "IO_UNSUPPORTED", "{}", error.message);
+        assert!(error.message.contains("F_FULLFSYNC"), "{}", error.message);
+        assert!(error.message.contains("os error 45"), "{}", error.message);
+        assert!(
+            error.message.contains(&parent.display().to_string())
+                && error.message.contains(".skillsbox-activation-"),
+            "{}",
+            error.message
+        );
+        let left = fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert!(left.is_empty(), "staging left in the project: {left:?}");
     }
 
     #[cfg(unix)]

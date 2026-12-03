@@ -471,12 +471,70 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
     list
 }
 
+/// Whether a stored form may be shown when it is read back: one of the fixed
+/// markers, or a form this module gives for that same text. A stored file
+/// that was edited, or claims the current rules, shows nothing else.
+pub(crate) fn stored_form_shown(form: &str) -> bool {
+    form == LITERAL_SECRET
+        || form == PRIVATE_KEY
+        || [false, true]
+            .into_iter()
+            .any(|sensitive| secret_forms(form, sensitive).iter().any(|f| f == form))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn forms(text: &str) -> Vec<String> {
         secret_forms(text, false)
+    }
+
+    #[test]
+    fn every_form_given_is_shown_again_when_read_back() {
+        let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A");
+        let texts = [
+            r#"CODEX_HOME="${CODEX_HOME:-$HOME/.codex}""#.to_string(),
+            r#"home = os.environ.get("CODEX_HOME", "~/.codex")"#.into(),
+            "key = os.environ.get(name)".into(),
+            r#"os.environ["API_KEY"]"#.into(),
+            "env = dict(os.environ)".into(),
+            "const t = process.env.GITHUB_TOKEN;".into(),
+            "spawn(cmd, {env: process.env})".into(),
+            "process.env[key]".into(),
+            r#"os.getenv("HOME")"#.into(),
+            r#"std::env::var("TERM")"#.into(),
+            "for (k, v) in std::env::vars() {".into(),
+            "$env:USERPROFILE".into(),
+            "printenv | sort".into(),
+            "printenv HOME".into(),
+            "env > all.txt".into(),
+            "export GITHUB_TOKEN".into(),
+            "cat ~/.ssh/id_rsa".into(),
+            "source .env".into(),
+            "cp .aws/credentials x".into(),
+            r#"MINUTES="${1:-60}""#.into(),
+            r#"cd "$(dirname "${BASH_SOURCE[0]}")""#.into(),
+            "Do not invent credentials.".into(),
+            format!("GITHUB_TOKEN={token}"),
+            "Authorization: Bearer abc.def".into(),
+            r#"bearer_token_env_var = "GITHUB_PAT_TOKEN""#.into(),
+            format!("-----BEGIN {}PRIVATE KEY-----", "RSA "),
+        ];
+        let mut given = texts.iter().flat_map(|text| forms(text)).collect::<Vec<_>>();
+        given.extend(secret_forms("API_KEY=abc$def\nHOME_DIR=$HOME", true));
+        let hidden = given
+            .iter()
+            .filter(|form| !stored_form_shown(form))
+            .collect::<Vec<_>>();
+        assert!(hidden.is_empty(), "{hidden:?} of {given:?}");
+        for stored in [
+            "password=Fixture_value_1234",
+            &format!("${token}"),
+            "GITHUB_TOKEN = abc",
+        ] {
+            assert!(!stored_form_shown(stored), "{stored}");
+        }
     }
 
     #[test]

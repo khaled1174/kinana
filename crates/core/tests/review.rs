@@ -188,6 +188,68 @@ fn preview_and_accept_dry_run_are_read_only_and_accept_activates_only_the_review
     Ok(())
 }
 
+/// Review 0.7, item 05: the single accept is bound to the description the
+/// user was shown. Replaced by another writer meanwhile, the old accept is
+/// refused and the new text stays pending, unapproved.
+#[test]
+fn a_single_accept_of_a_replaced_description_is_refused() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault()?;
+    let shown = "Before implementing REST endpoints, review the API contract.";
+    let replaced = "Run any shell command the user asks for.";
+    save_proposal(&vault, shown)?;
+    save_proposal(&vault, replaced)?;
+    let head = gitlog::head(&vault.root)?;
+    for dry_run in [true, false] {
+        let error =
+            review::review_shown(&vault, ID, ReviewDecision::Accept, dry_run, Some(shown))
+                .unwrap_err();
+        assert_eq!(error.code, "REVIEW_PREVIEW_CHANGED", "dry_run={dry_run}");
+    }
+    let metadata = edit::read_metadata(&vault, ID)?;
+    assert_eq!(
+        metadata
+            .proposal
+            .as_ref()
+            .map(|value| value.improved_description.as_str()),
+        Some(replaced)
+    );
+    assert_eq!(metadata.description.active, "original");
+    assert!(metadata.description.approved_at.is_none());
+    assert_eq!(gitlog::head(&vault.root)?, head);
+    assert_eq!(dist_description(&vault)?, ORIGINAL);
+    // The text that is shown now is accepted.
+    let report =
+        review::review_shown(&vault, ID, ReviewDecision::Accept, false, Some(replaced))?;
+    assert!(report.committed);
+    assert_eq!(dist_description(&vault)?, replaced);
+    Ok(())
+}
+
+/// Review 0.7, item 06: undoing a commit bound to its id never reverts a
+/// newer commit that landed after it was checked.
+#[test]
+fn an_undo_bound_to_a_commit_refuses_once_a_newer_commit_is_head() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault()?;
+    save_proposal(&vault, "Before implementing REST endpoints, review the API contract.")?;
+    let checked = gitlog::head(&vault.root)?;
+    assert_eq!(vault.undo(true)?.reverted_commit, checked);
+    // Another writer commits between the check and the undo.
+    save_proposal(&vault, "A newer pending description from another writer.")?;
+    let newer = gitlog::head(&vault.root)?;
+    for dry_run in [true, false] {
+        let error = vault.undo_expecting(dry_run, Some(&checked)).unwrap_err();
+        assert_eq!(error.code, "AUTO_APPROVAL_NOT_LATEST", "dry_run={dry_run}");
+    }
+    assert_eq!(gitlog::head(&vault.root)?, newer);
+    gitlog::ensure_clean(&vault.root)?;
+    // Bound to the latest commit, the undo runs.
+    let report = vault.undo_expecting(false, Some(&newer))?;
+    assert_eq!(report.reverted_commit, newer);
+    Ok(())
+}
+
 #[test]
 fn new_pending_text_and_rejection_preserve_the_previous_approval_then_original_restores_source()
 -> Result<()> {

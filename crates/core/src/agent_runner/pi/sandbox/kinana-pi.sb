@@ -1,0 +1,78 @@
+;; Kinana 0.7: system-level isolation for an unreviewed Pi version on macOS
+;; (proposal docs/0.7-pi-sandbox-proposal.md, plan/0.7 686ab61, and the
+;; owner's decisions of 2026-11-29). Passed to /usr/bin/sandbox-exec with -p
+;; for the node process that runs Pi, and inherited by anything it tries to
+;; start. Kinana runs its self-check (probe.mjs) with this same text and the
+;; same node before it relies on it.
+;;
+;; Parameters (sandbox-exec -D NAME=value):
+;;   NODE       resolved path of the node binary that runs Pi
+;;   PI_ROOT    the Pi package folder (its package.json and dist)
+;;   AGENT_DIR  Pi's agent folder (models.json, auth.json, settings)
+;;   TASK_DIR   the task folder Pi may read (Kinana's empty working directory)
+;;   TMP        the only folder Pi may write freely (its TMPDIR)
+;;   PROXY      "localhost:<port>" of Kinana's provider-only CONNECT proxy;
+;;              only in a run that may reach the provider (the NETWORK marker)
+;; Kinana replaces the ANCESTORS marker line with one file-read-metadata literal per parent
+;; folder of the allowed paths (node resolves real paths by lstat on each).
+
+(version 1)
+(deny default)
+
+;; Processes: only the node binary itself, once, by sandbox-exec. No fork, so
+;; no command, shell or second node can start.
+(allow process-exec (literal (param "NODE")))
+(deny process-fork)
+(allow signal (target self))
+(allow process-info* (target self))
+(allow sysctl-read)
+
+;; Reads: the system libraries node links against, the node binary, Pi's
+;; package, four named files of its agent folder and its sign-in lock (not
+;; the folder or its listing: it also holds Pi's past sessions), the task
+;; folder and the temp folder. Not "/System" as a whole:
+;; /System/Volumes/Data is the user's data volume.
+(allow file-read-metadata (literal (param "AGENT_DIR")))
+(allow file-read*
+  (literal (string-append (param "AGENT_DIR") "/auth.json.lock"))
+  (subpath (string-append (param "AGENT_DIR") "/auth.json.lock"))
+  (literal (string-append (param "AGENT_DIR") "/auth.json"))
+  (literal (string-append (param "AGENT_DIR") "/models.json"))
+  (literal (string-append (param "AGENT_DIR") "/models-store.json"))
+  (literal (string-append (param "AGENT_DIR") "/settings.json")))
+(allow file-read*
+  (literal "/")
+  (literal (param "NODE"))
+  (subpath "/usr/lib")
+  (subpath "/System/Library")
+  (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/private/var/db/timezone")
+  (literal "/private/etc/localtime")
+  (literal "/dev/null")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (subpath (param "PI_ROOT"))
+  (subpath (param "TASK_DIR"))
+  (subpath (param "TMP")))
+@ANCESTORS@
+
+;; Writes: the temp folder, and Pi's sign-in lock (Pi reads its credentials
+;; under a proper-lockfile lock, the folder auth.json.lock, even with an API
+;; key). auth.json itself stays read-only, as in the tested experiment. The
+;; owner allowed writing it (2026-11-29, question 2), but Pi treats a value
+;; starting with "!" as a command (parseConfigValueReference in 1.7.0): an
+;; unreviewed Pi could leave one that a later, unsandboxed Pi runs. Kinana
+;; never reads auth.json, so it cannot check what was written. Held back
+;; and returned to the owner (0.7 run log, 2026-11-30); a sign-in refresh is
+;; not saved, which fails closed.
+(allow file-write* (subpath (param "TMP")))
+(allow file-write*
+  (literal (string-append (param "AGENT_DIR") "/auth.json.lock"))
+  (subpath (string-append (param "AGENT_DIR") "/auth.json.lock")))
+(allow file-write-data (literal "/dev/null"))
+
+;; Network: at most one outbound TCP address, the local proxy. No DNS (the
+;; proxy resolves the provider), no listening, no Unix socket, no Mach
+;; service (so no Keychain, no pasteboard).
+@NETWORK@

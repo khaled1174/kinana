@@ -33,6 +33,14 @@ fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
+        // The test sets its own Git identity; it never depends on the
+        // computer's name (owner, 2026-11-30).
+        .args([
+            "-c",
+            "user.name=Kinana Test",
+            "-c",
+            "user.email=kinana-test@example.invalid",
+        ])
         .args(args)
         .output()
         .unwrap();

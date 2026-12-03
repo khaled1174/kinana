@@ -50,7 +50,15 @@ impl Fixture {
             let status = Command::new("git")
                 .arg("-C")
                 .arg(&s.vault)
-                .args(["commit", "-qam", "Enable Pi for the test"])
+                .args([
+                    "-c",
+                    "user.name=Kinana Test",
+                    "-c",
+                    "user.email=kinana-test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "Enable Pi for the test",
+                ])
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -77,6 +85,11 @@ impl Fixture {
         let script = r#"#!/usr/bin/python3
 import json, os, sys, time
 mode = @MODE@
+# A mode ending in _exit1 is the same run, ending with exit status 1 and
+# nothing on stderr.
+exit_code = 1 if mode.endswith('_exit1') else 0
+if exit_code:
+    mode = mode[:-len('_exit1')]
 record = {'argv': sys.argv[1:], 'offline': os.environ.get('PI_OFFLINE'), 'package_dir': os.environ.get('PI_PACKAGE_DIR'), 'cwd_entries': os.listdir('.')}
 if sys.argv[1:] == ['--version']:
     if mode == 'switch_settings_at_probe':
@@ -88,6 +101,9 @@ record['stdin'] = sys.stdin.read()
 if mode == 'switch_settings_at_probe':
     os.replace(@FIXTURE@ + '/box.original', @FIXTURE@ + '/vault/box.toml')
 with open(@TRACE@, 'a') as f: f.write(json.dumps(record) + '\n')
+if mode == 'slow':
+    # Answers like 'ok', three seconds after the request.
+    time.sleep(3)
 def out(event):
     print(json.dumps(event), flush=True)
 out({'type': 'session', 'version': 3, 'id': 'x', 'timestamp': 't', 'cwd': os.getcwd()})
@@ -160,7 +176,7 @@ if mode == 'retry':
     time.sleep(20)
     open(@MARKER@, 'w').write('ran on')
     sys.exit(0)
-if mode.startswith('system') or mode == 'two_users':
+if mode.startswith('system') or mode in ('two_users', 'echo_prompt'):
     user = {'role': 'user', 'content': [{'type': 'text', 'text': record['stdin']}], 'timestamp': 2}
     for _ in range(2 if mode == 'two_users' else 1):
         out({'type': 'message_start', 'message': user})
@@ -206,21 +222,32 @@ errors = {
     'unknown_error': 'Stream ended without finish_reason',
 }
 if mode in errors:
-    sys.stderr.write('Warning: Model "test-model" not found for provider "test-provider". Using custom model id.\n')
+    if not exit_code:
+        sys.stderr.write('Warning: Model "test-model" not found for provider "test-provider". Using custom model id.\n')
     failed = {'role': 'assistant', 'content': [], 'stopReason': 'error', 'errorMessage': errors[mode]}
     out({'type': 'message_start', 'message': failed})
     out({'type': 'message_end', 'message': failed})
     out({'type': 'agent_end', 'messages': [], 'willRetry': False})
+    sys.exit(exit_code)
+if mode == 'flood_marked' and 'FLOOD-THIS-SKILL' in record['stdin']:
+    # An answer far past any limit, for this one skill only.
+    out({'type': 'message_update', 'usage': {}, 'assistantMessageEvent': {'type': 'text_delta', 'contentIndex': 0, 'delta': 'x' * (4 * 1024 * 1024)}})
     sys.exit(0)
 text = 'not json' if mode == 'invalid' else @PROPOSAL@
+if mode == 'overlap_position':
+    # The prompt asks for one-based positions in the peer list.
+    text = text.replace('"overlaps_with":[]', '"overlaps_with":["1"]')
 content = [{'type': 'text', 'text': text}]
 if mode == 'toolcall_block':
     content.append({'type': 'toolCall', 'id': 'c', 'name': 'read', 'arguments': {}})
 out({'type': 'message_update', 'usage': {}, 'assistantMessageEvent': {'type': 'text_delta', 'contentIndex': 0, 'delta': text}})
 out({'type': 'message_end', 'message': {'role': 'assistant', 'content': content, 'stopReason': 'stop'}})
 out({'type': 'turn_end', 'message': {'role': 'assistant', 'content': content}, 'toolResults': []})
-out({'type': 'agent_end', 'messages': [], 'willRetry': False})
+# Pi 1.7.0 in --mode json repeats the whole request three times: the user
+# message's start and end, and agent_end's list (diagnosis KIN-20).
+out({'type': 'agent_end', 'messages': [system, user] if mode == 'echo_prompt' else [], 'willRetry': False})
 out({'type': 'agent_settled', 'aborted': False})
+sys.exit(exit_code)
 "#
         .replace("@MODE@", &serde_json::to_string(mode).unwrap())
         .replace("@FIXTURE@", &serde_json::to_string(&self.s.root).unwrap())
@@ -307,6 +334,25 @@ out({'type': 'agent_settled', 'aborted': False})
             )
         });
         (out.status.code(), value)
+    }
+
+    /// The CLI's stdout for a run without `--json`.
+    fn stdout(&self, args: &[&str]) -> String {
+        let path =
+            std::env::join_paths([self.bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &self.s.home)
+            .env("PATH", path)
+            .env("PI_PACKAGE_DIR", "/nonexistent-pi-package")
+            .env("KINANA_TEST_PI_PACKAGE_MANIFEST", self.manifest())
+            .env_remove("PI_CODING_AGENT_DIR")
+            .arg("--vault")
+            .arg(&self.s.vault)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     /// The CLI's stderr for a run without `--json`.
@@ -570,12 +616,164 @@ fn check_equal_cost_prompt_edits(
         serde_json::to_value(&guide_a).unwrap(),
         serde_json::to_value(&guide_b).unwrap()
     );
-    assert_ne!(
-        guide_a.direct_pi.unwrap().token,
-        guide_b.direct_pi.unwrap().token
-    );
+    assert_ne!(prompt_binding(guide_a), prompt_binding(guide_b));
     fs::write(&config, original).unwrap();
     gitlog::commit(&vault.root, "Restore the previewed taxonomy").unwrap();
+}
+
+/// What binds the text a desktop confirmation sends: direct Pi's token, or
+/// the prompt digest of a Claude or `auto` run (03).
+fn prompt_binding(estimate: kinana_core::TokenEstimate) -> Option<String> {
+    estimate.direct_pi.map(|pi| pi.token).or(estimate.prompt_digest)
+}
+
+/// 03 (owner, 2026-12-02): the desktop confirmation of a Claude or `auto`
+/// run binds the text it would send, not only its estimated cost, and the
+/// automatic approval setting as the preview read it. Each change after
+/// the preview is refused before Claude starts. The CLI Estimate keeps its
+/// published fields.
+#[test]
+fn a_claude_or_auto_desktop_confirmation_binds_the_text_sent_and_the_approval_setting() {
+    use kinana_core::{ClassifyOptions, TokenEstimate, classify, gitlog, vault::Vault};
+    const NAME: &str =
+        "a_claude_or_auto_desktop_confirmation_binds_the_text_sent_and_the_approval_setting";
+    let Some(root) = std::env::var_os("KINANA_CLAUDE_PREVIEW_TEST_ROOT") else {
+        let f = Fixture::new(true);
+        f.s.seed("peer", "Peer review", "other");
+        gitlog::commit(&f.s.vault, "Add an overlap candidate").unwrap();
+        f.pi("ok");
+        // Every start of Claude is recorded; it never classifies here.
+        let started = f.s.root.join("claude-started");
+        write_script(
+            &f.bin.join("claude"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+                started.display()
+            ),
+        );
+        for agent in ["claude", "auto"] {
+            let (code, preview) = f.run(&["classify", "ui", "--agent", agent, "--dry-run"]);
+            assert_eq!(code, Some(0), "{preview}");
+            let mut keys = preview["estimated_tokens"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    "calibration",
+                    "fixed_tokens_per_call",
+                    "fixed_tokens_total",
+                    "retry_limit_input_tokens",
+                    "skill_tokens_total",
+                    "total_input_tokens"
+                ],
+                "{agent}"
+            );
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("KINANA_CLAUDE_PREVIEW_TEST_ROOT", &f.s.root)
+            .env("HOME", &f.s.home)
+            .env(
+                "PATH",
+                std::env::join_paths([f.bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .env("KINANA_TEST_PI_PACKAGE_MANIFEST", f.manifest())
+            .env_remove("PI_CODING_AGENT_DIR")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        assert!(f.calls().is_empty(), "Pi was started");
+        return;
+    };
+    let root = PathBuf::from(root);
+    let vault = Vault::new(
+        root.join("vault"),
+        kinana_core::state::index_path(&root.join("home")).unwrap(),
+    );
+    let started = || {
+        fs::read_to_string(root.join("claude-started"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+    for agent in ["claude", "auto"] {
+        let options = ClassifyOptions {
+            ids: vec!["ui".into()],
+            agent: agent.into(),
+            confirmed: true,
+            ..Default::default()
+        };
+        let preview = classify::classify(
+            &vault,
+            &ClassifyOptions {
+                dry_run: true,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        // What the window shows and sends back at the start.
+        let shown = kinana_core::diagnostics::classification_preview(&preview, agent).unwrap();
+        assert!(
+            shown["estimated_tokens"]["prompt_digest"].is_string(),
+            "{agent}"
+        );
+        assert_eq!(shown["estimated_tokens"]["auto_approve"], true, "{agent}");
+        let estimate: TokenEstimate =
+            serde_json::from_value(shown["estimated_tokens"].clone()).unwrap();
+        assert_eq!(estimate, preview.estimated_tokens, "{agent}");
+        let before = started();
+        let start = || classify::classify_confirmed(&vault, &options, &estimate, &Default::default());
+        // Peer names and descriptions, allowed values and the guide.
+        check_equal_cost_prompt_edits(&vault, &options, &estimate, &root);
+        // The skill's own text, at the same cost.
+        let skill = vault.root.join("skills/ui/SKILL.md");
+        let input = fs::read_to_string(&skill).unwrap();
+        fs::write(&skill, input.replace("# Body", "# Edit")).unwrap();
+        gitlog::commit(&vault.root, "Change equal-length fixture text").unwrap();
+        assert_eq!(
+            start().unwrap_err().code,
+            "CLASSIFY_ESTIMATE_CHANGED",
+            "{agent}: skill text"
+        );
+        fs::write(&skill, &input).unwrap();
+        gitlog::commit(&vault.root, "Restore fixture text").unwrap();
+        // Automatic approval turned off after the preview.
+        let config = vault.root.join("box.toml");
+        let original = fs::read_to_string(&config).unwrap();
+        let mut manual = vault.config().unwrap();
+        manual.auto_approve_descriptions = false;
+        fs::write(&config, toml::to_string(&manual).unwrap()).unwrap();
+        gitlog::commit(&vault.root, "Review descriptions by hand").unwrap();
+        assert_eq!(
+            start().unwrap_err().code,
+            "CLASSIFY_ESTIMATE_CHANGED",
+            "{agent}: approval setting"
+        );
+        fs::write(&config, original).unwrap();
+        gitlog::commit(&vault.root, "Approve automatically again").unwrap();
+        assert_eq!(
+            started(),
+            before,
+            "{agent}: Claude was started with a stale confirmation"
+        );
+        // Unchanged again, the same confirmation starts the run.
+        let report = start().unwrap();
+        assert_eq!(
+            report.stopped.map(|stop| stop.reason_code).as_deref(),
+            Some(if agent == "claude" {
+                "AGENT_CLAUDE_UNAVAILABLE"
+            } else {
+                "PI_CONFIRMATION_REQUIRED"
+            }),
+            "{agent}"
+        );
+        assert!(started() > before, "{agent}");
+    }
 }
 
 #[test]
@@ -633,6 +831,39 @@ fn a_valid_pi_answer_is_used_with_every_isolating_flag_and_template_one() {
     assert_eq!(
         shown["metadata"]["classification_context"]["category_reason"],
         "Reviews browser components."
+    );
+}
+
+/// Review 0.7, item 21: Pi's overlap answer names peers by their one-based
+/// position, like Claude's; it is saved as the peer's id, never as "1".
+#[test]
+fn a_pi_overlap_position_is_saved_as_the_peer_skill_id() {
+    let f = Fixture::new(true);
+    let source = f.s.root.join("source-peer");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: peer\ndescription: Review React components too\n---\n# Body\n",
+    )
+    .unwrap();
+    assert!(
+        f.s.run(&["add", source.to_str().unwrap(), "--json"])
+            .status
+            .success()
+    );
+    let shown = |id: &str| f.run(&["show", id]).1;
+    assert_eq!(
+        shown("ui")["category"],
+        shown("peer")["category"],
+        "the peer must be in the prompt's peer list"
+    );
+    f.pi("overlap_position");
+    let (code, report) = f.run(&["classify", "ui", "--agent", "pi"]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "pi");
+    assert_eq!(
+        shown("ui")["metadata"]["classification"]["overlaps_with"],
+        json!(["peer"])
     );
 }
 
@@ -821,6 +1052,43 @@ fn known_pi_errors_stop_with_fixed_codes_and_no_raw_text() {
         .unwrap()
         .clone();
     assert_eq!(pi["reason_code"], "AGENT_NOT_LOGGED_IN", "{report}");
+}
+
+/// Review 0.7, item 55: a known error in Pi's answer keeps its fixed code
+/// when Pi also exits nonzero with nothing on stderr, as with exit 0; an
+/// unknown error, or an answer from a failed exit, stays an exit failure.
+#[test]
+fn a_known_pi_error_keeps_its_code_when_pi_exits_nonzero() {
+    for (mode, stopped, provider) in [
+        ("login_error_exit1", "AGENT_NOT_LOGGED_IN", "AGENT_NOT_LOGGED_IN"),
+        ("usage_error_exit1", "AGENT_USAGE_LIMIT", "AGENT_USAGE_LIMIT"),
+        (
+            "unknown_error_exit1",
+            "AGENT_PI_UNAVAILABLE",
+            "AGENT_EXIT_FAILED",
+        ),
+        ("ok_exit1", "AGENT_PI_UNAVAILABLE", "AGENT_EXIT_FAILED"),
+    ] {
+        let f = Fixture::new(true);
+        f.pi(mode);
+        let before = snapshot(&f.s.vault);
+        let (code, report) = f.run(&["classify", "ui", "--agent", "pi"]);
+        assert_eq!(code, Some(2), "{mode}: {report}");
+        assert_eq!(
+            report["stopped"]["reason_code"], stopped,
+            "{mode}: {report}"
+        );
+        assert_eq!(
+            report["stopped"]["providers"][0]["reason_code"], provider,
+            "{mode}: {report}"
+        );
+        let text = report.to_string();
+        for raw in ["refresh_token", "signing in", "plus plan", "finish_reason"] {
+            assert!(!text.contains(raw), "{mode}: Pi's text leaked: {raw}");
+        }
+        assert_eq!(report["agent_calls"], 1, "{mode}: no retry");
+        assert_eq!(snapshot(&f.s.vault), before, "{mode}: nothing is saved");
+    }
 }
 
 /// Review of 2a9ab86, M1: Pi failing before its run (header only, exit 1)
@@ -1095,6 +1363,94 @@ fn an_unreviewed_version_gets_no_prompt() {
     assert_eq!(snapshot(&f.s.vault), before);
 }
 
+/// Item 44, option 1 (owner, 2026-12-02): Pi repeats the request three
+/// times in its JSON output, so a large skill passed the shared 256 KiB
+/// limit before any answer (KIN-20: a 66 KB request). Pi's limit is an
+/// allowance for the answer plus three times the request.
+#[test]
+fn a_large_request_repeated_three_times_by_pi_stays_within_its_limit() {
+    let f = Fixture::new(true);
+    let source = f.s.root.join("source-big");
+    fs::create_dir(&source).unwrap();
+    let line = "Review each changed component for labels, focus order and contrast. ".repeat(14);
+    fs::write(
+        source.join("SKILL.md"),
+        format!(
+            "---\nname: big\ndescription: Review large React screens\n---\n# Body\n{}",
+            format!("{line}\n").repeat(120)
+        ),
+    )
+    .unwrap();
+    assert!(
+        f.s.run(&["add", source.to_str().unwrap(), "--json"])
+            .status
+            .success()
+    );
+    f.pi("echo_prompt");
+    let (code, report) = f.run(&["classify", "big", "--agent", "pi"]);
+    let prompt = f.calls()[1]["stdin"].as_str().unwrap().len();
+    // Three copies alone pass the old shared limit; Claude's stays 256 KiB.
+    assert!(3 * prompt > 256 * 1024, "{prompt}");
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "pi", "{report}");
+    assert_eq!(report["agent_calls"], 1);
+}
+
+/// Item 44, option 3 (owner, 2026-12-02): a skill whose Pi output still
+/// passes the limit is skipped like a timeout (SPEC §6, 8 هـ), by name in
+/// `skipped`, and the batch goes on without resending earlier skills.
+#[test]
+fn a_skill_past_pi_s_output_limit_is_skipped_and_the_batch_goes_on() {
+    let f = Fixture::new(true);
+    // The marker is in the body only: a peer's description reaches every
+    // other skill's prompt.
+    for (id, body) in [("alpha", "Plain notes"), ("flood", "FLOOD-THIS-SKILL")] {
+        let source = f.s.root.join(format!("source-{id}"));
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: Write {id} notes\n---\n# Body\n{body}\n"),
+        )
+        .unwrap();
+        assert!(
+            f.s.run(&["add", source.to_str().unwrap(), "--json"])
+                .status
+                .success()
+        );
+    }
+    f.pi("flood_marked");
+    let (code, report) = f.run(&["classify", "--all", "--agent", "pi", "--yes"]);
+    assert_eq!(code, Some(2), "{report}");
+    assert!(report.get("stopped").is_none(), "{report}");
+    assert_eq!(
+        report["skipped"],
+        json!([{"id":"flood","agent":"pi","reason_code":"AGENT_OUTPUT_LIMIT","attempts":1}])
+    );
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| (i["id"].as_str().unwrap(), i["classified_by"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [("alpha", "pi"), ("ui", "pi")]
+    );
+    assert_eq!(report["committed"], true);
+    assert_eq!(report["agent_calls"], 3);
+    // One prompt per skill, in order: no retry and nothing sent twice.
+    let sent = f
+        .calls()
+        .iter()
+        .filter_map(|c| c["stdin"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(sent.len(), 3);
+    for (prompt, id) in sent.iter().zip(["alpha", "flood", "ui"]) {
+        assert!(prompt.contains(&format!("name: {id}\n")), "{id}");
+    }
+    // The text report names it too.
+    let text = f.stdout(&["classify", "flood", "--agent", "pi"]);
+    assert!(text.contains("Skipped flood (pi: AGENT_OUTPUT_LIMIT, 1 attempts)"), "{text}");
+}
+
 #[test]
 fn an_invalid_answer_is_retried_once_then_skips_the_skill() {
     let f = Fixture::new(true);
@@ -1168,6 +1524,35 @@ fn auto_uses_claude_then_pi_then_stops_and_asks() {
     );
     assert_eq!(stopped["providers"][2]["status"], "unsupported");
     assert_eq!(snapshot(&f.s.vault), before);
+}
+
+/// Item 22 (owner, 2026-12-02): the time limit is per skill, not per
+/// provider. Under `auto`, Pi gets only what Claude left of the skill's
+/// budget (shortened to 5 s here; 120 s in a release build). With its own
+/// budget, Pi's 3-second answer would fit.
+#[test]
+fn auto_gives_pi_only_what_is_left_of_the_skill_s_time_limit() {
+    let f = Fixture::new(true);
+    // Claude takes 2 s to fail its capability probe, a provider failure,
+    // so `auto` moves on to Pi for the same skill.
+    write_script(
+        &f.bin.join("claude"),
+        "#!/bin/sh\n[ \"$1\" = --help ] && /bin/sleep 2\nexit 1\n",
+    );
+    f.pi("slow");
+    let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("5000"))];
+    let token = f.run_with(&["classify", "ui", "--dry-run"], &limit).1["pi_confirmation"]
+        ["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, report) = f.run_with(&["classify", "ui", "--confirm", &token], &limit);
+    assert_eq!(code, Some(2), "{report}");
+    let stopped = &report["stopped"];
+    assert_eq!(stopped["reason_code"], "AGENT_AUTO_UNAVAILABLE", "{report}");
+    assert_eq!(stopped["providers"][0]["reason_code"], "AGENT_CAPABILITY_UNPROVEN");
+    assert_eq!(stopped["providers"][1]["reason_code"], "AGENT_TIMEOUT", "{report}");
+    assert_eq!(f.prompts(), 1, "Pi was started with what was left");
 }
 
 /// Owner, 2026-11-18: before `auto` makes its first Pi call, the user
@@ -1245,7 +1630,15 @@ fn auto_asks_before_its_first_pi_call_and_writes_nothing_until_confirmed() {
         Command::new("git")
             .arg("-C")
             .arg(&f.s.vault)
-            .args(["commit", "-qam", "Change the Pi model"])
+            .args([
+                "-c",
+                "user.name=Kinana Test",
+                "-c",
+                "user.email=kinana-test@example.invalid",
+                "commit",
+                "-qam",
+                "Change the Pi model"
+            ])
             .status()
             .unwrap()
             .success()
@@ -1259,7 +1652,15 @@ fn auto_asks_before_its_first_pi_call_and_writes_nothing_until_confirmed() {
         Command::new("git")
             .arg("-C")
             .arg(&f.s.vault)
-            .args(["commit", "-qam", "Restore the Pi model"])
+            .args([
+                "-c",
+                "user.name=Kinana Test",
+                "-c",
+                "user.email=kinana-test@example.invalid",
+                "commit",
+                "-qam",
+                "Restore the Pi model"
+            ])
             .status()
             .unwrap()
             .success()
@@ -1271,6 +1672,129 @@ fn auto_asks_before_its_first_pi_call_and_writes_nothing_until_confirmed() {
     assert_eq!(report["items"][0]["classified_by"], "pi");
     assert_eq!(report["items"][1]["classified_by"], "pi");
     assert_eq!(f.prompts(), 2);
+}
+
+/// 02 (owner, 2026-12-02): «وافق وصنّف عبر Pi» in the window, after
+/// `PI_CONFIRMATION_REQUIRED`, resumes the remaining skills through Pi
+/// directly, with no second confirmation. Claude is not started again, even
+/// if it would work by then (review of next/0.7, finding 02). The desktop
+/// core entry point runs in its own process with the fixture's HOME and PATH.
+#[test]
+fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
+    use kinana_core::{ClassifyOptions, classify, vault::Vault};
+    const NAME: &str = "a_resume_approved_for_pi_goes_to_pi_without_starting_claude";
+    let Some(root) = std::env::var_os("KINANA_PI_RESUME_TEST_ROOT") else {
+        let f = Fixture::new(true);
+        f.pi("ok");
+        let source = f.s.root.join("source-zz");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: zz\ndescription: Write release notes\n---\n# Body\n",
+        )
+        .unwrap();
+        assert!(
+            f.s.run(&["add", source.to_str().unwrap(), "--json"])
+                .status
+                .success()
+        );
+        let (code, report) = f.run(&["classify", "--all", "--yes"]);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(report["stopped"]["reason_code"], "PI_CONFIRMATION_REQUIRED");
+        assert_eq!(report["stopped"]["remaining"], json!(["ui", "zz"]));
+        let token = report["pi_confirmation"]["token"].as_str().unwrap();
+        assert!(f.calls().is_empty());
+        // From here on every start of Claude is recorded.
+        let started = f.s.root.join("claude-started");
+        write_script(
+            &f.bin.join("claude"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+                started.display()
+            ),
+        );
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("KINANA_PI_RESUME_TEST_ROOT", &f.s.root)
+            .env("KINANA_PI_RESUME_TOKEN", token)
+            .env("HOME", &f.s.home)
+            .env(
+                "PATH",
+                std::env::join_paths([f.bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .env("KINANA_TEST_PI_PACKAGE_MANIFEST", f.manifest())
+            .env_remove("PI_CODING_AGENT_DIR")
+            .status()
+            .unwrap();
+        assert!(
+            !started.exists(),
+            "Claude was started in a resume approved for Pi: {}",
+            fs::read_to_string(&started).unwrap_or_default()
+        );
+        assert!(result.success());
+        assert_eq!(f.prompts(), 2, "Pi classifies each remaining skill once");
+        return;
+    };
+    let root = PathBuf::from(root);
+    let vault = Vault::new(
+        root.join("vault"),
+        kinana_core::state::index_path(&root.join("home")).unwrap(),
+    );
+    let token = std::env::var("KINANA_PI_RESUME_TOKEN").unwrap();
+    let options = ClassifyOptions {
+        ids: vec!["ui".into(), "zz".into()],
+        agent: "auto".into(),
+        confirmed: true,
+        pi_confirmation: Some(token),
+        pi_resume: true,
+        ..Default::default()
+    };
+    // The window's preview of the remaining skills, as before the start.
+    let preview = classify::classify(
+        &vault,
+        &ClassifyOptions {
+            dry_run: true,
+            pi_confirmation: None,
+            pi_resume: false,
+            ..options.clone()
+        },
+    )
+    .unwrap();
+    let estimate = preview.estimated_tokens;
+    let start = |options: &ClassifyOptions| {
+        classify::classify_confirmed(&vault, options, &estimate, &Default::default())
+    };
+    // A resume is only for `auto` with its own Pi confirmation.
+    for (agent, confirmation, code) in [
+        ("auto", Some("pc3.0"), "PI_CONFIRMATION_CHANGED"),
+        ("auto", None, "INVALID_ARGUMENTS"),
+        ("claude", None, "INVALID_ARGUMENTS"),
+    ] {
+        let refused = start(&ClassifyOptions {
+            agent: agent.into(),
+            pi_confirmation: confirmation.map(str::to_owned),
+            ..options.clone()
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, code, "{agent} {confirmation:?}");
+    }
+    let report = start(&options).unwrap();
+    assert!(
+        report.stopped.is_none(),
+        "{:?}",
+        report.stopped.map(|s| (s.reason_code, s.message))
+    );
+    assert_eq!(report.agent_calls, 2);
+    assert_eq!(
+        report
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item.classified_by.as_str()))
+            .collect::<Vec<_>>(),
+        [("ui", "pi"), ("zz", "pi")]
+    );
+    assert!(report.committed);
 }
 
 /// Owner, 2026-11-19, item 2: the Pi confirmation binds `--full` and what
@@ -1447,7 +1971,15 @@ fn hand_edited_pi_settings_are_checked_before_pi_is_started() {
             Command::new("git")
                 .arg("-C")
                 .arg(&f.s.vault)
-                .args(["commit", "-qam", "Hand edit"])
+                .args([
+                    "-c",
+                    "user.name=Kinana Test",
+                    "-c",
+                    "user.email=kinana-test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "Hand edit"
+                ])
                 .status()
                 .unwrap()
                 .success()
@@ -1768,7 +2300,15 @@ fn pi_default_passes_the_provider_default_and_the_confirmation_binds_it() {
             Command::new("git")
                 .arg("-C")
                 .arg(&f.s.vault)
-                .args(["commit", "-qam", "Pi settings"])
+                .args([
+                    "-c",
+                    "user.name=Kinana Test",
+                    "-c",
+                    "user.email=kinana-test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "Pi settings"
+                ])
                 .status()
                 .unwrap()
                 .success()
@@ -1878,7 +2418,15 @@ fn bind_each_versions_own_default(versions: [&str; 2], cases: &[(&str, [&str; 2]
             assert!(
                 Command::new("git")
                     .current_dir(&f.s.vault)
-                    .args(["commit", "-qam", "Change fixture provider settings"])
+                    .args([
+                        "-c",
+                        "user.name=Kinana Test",
+                        "-c",
+                        "user.email=kinana-test@example.invalid",
+                        "commit",
+                        "-qam",
+                        "Change fixture provider settings"
+                    ])
                     .status()
                     .unwrap()
                     .success()

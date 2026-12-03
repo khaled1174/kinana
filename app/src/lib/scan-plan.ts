@@ -1,4 +1,5 @@
 import type {ImportReport} from "../bridge";
+import {windowsPath} from "./paths.ts";
 
 export type ScanItem = ImportReport["items"][number];
 export type ScanVersion = {hash:string;items:ScanItem[]};
@@ -62,6 +63,12 @@ export function scanSelection(plan:ScanPlan,choice:ScanChoice){
 }
 
 export function scanFolder(item: ScanItem): string {
+ if(windowsPath(item.path)){
+  const end=Math.max(item.path.lastIndexOf("\\"),item.path.lastIndexOf("/"));
+  // A copy directly under a drive or verbatim/device root keeps the root
+  // (C:\, \\?\C:\, \\?\Volume{…}\), not the bare drive or device (C:).
+  return /^(?:[A-Za-z]:|\\\\[?.]\\[^\\/]+)$/.test(item.path.slice(0,end))?item.path.slice(0,end+1):item.path.slice(0,end);
+ }
  return item.path.slice(0,item.path.lastIndexOf("/"))||"/";
 }
 
