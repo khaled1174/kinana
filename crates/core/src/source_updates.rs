@@ -744,6 +744,20 @@ pub fn update(
     }
     report.preview_token = format!("u1.{new_commit}.{}", digest.finalize().to_hex());
     if !changed {
+        // 0.8 item 24 (a) (owner, 2026-12-02): a confirmation from another
+        // preview when no change is left is stale (exit 2), not an unchanged
+        // success; the token of this very preview still confirms nothing.
+        if !options.dry_run
+            && options
+                .confirm
+                .as_deref()
+                .is_some_and(|token| token != report.preview_token)
+        {
+            return Err(Error::decision(
+                "SOURCE_PREVIEW_STALE",
+                "No change is left since that preview; review a fresh preview",
+            ));
+        }
         return Ok(report);
     }
     // Preflight generated outputs for preview too. Use an owned materialized copy

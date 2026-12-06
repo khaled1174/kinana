@@ -69,6 +69,7 @@ fn classify_as_03(vault: &Vault, id: &str) {
         overlaps_with: vec![],
         confidence: 0.8,
         category_reason: "The output is visual layout decisions.".into(),
+        description_support: Vec::new(),
     };
     metadata.classification.category = proposal.category.clone();
     metadata.classification.role = proposal.role.clone();

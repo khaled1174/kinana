@@ -3,11 +3,12 @@
 // No agent is started: reports are sent with the CLI from a synthetic
 // project, exactly as an agent would.
 import assert from 'node:assert/strict';
-import {mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync} from 'node:fs';
+import {mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync, existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {selectClosed} from './support/select-settled.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const evidence=process.env.KINANA_UI_EVIDENCE||path.join(root,'docs/evidence/0.6/skill-health');
 const home=process.env.KINANA_UI_HOME,base=process.env.KINANA_UI_BASE,vault=path.join(home,'SkillsBox');
@@ -18,7 +19,15 @@ function ok(args,cwd){const r=cli(args,cwd);assert.equal(r.status,0,JSON.stringi
 function tree(dir){return readdirSync(dir).sort().flatMap(name=>{const p=path.join(dir,name);return lstatSync(p).isDirectory()?[[name,tree(p)]]:[[name,createHash('sha256').update(readFileSync(p)).digest('hex')]];});}
 async function invoke(cmd,args={}){return browser.tauri.execute(async({core},command,params)=>core.invoke(command,params),cmd,args);}
 async function openSkill(id){await $('[data-testid="nav-vault"]').click();await $('[data-testid="vault-tab-skills"]').click();const row=$(`[data-testid="skill-${id}"] .skill-select`);await row.waitForDisplayed();await row.click();await $('[data-testid="skill-health"]').waitForDisplayed();await browser.waitUntil(async()=>(await $('[data-testid="skill-health"]').getAttribute('aria-busy'))!=='true');}
-async function selectProject(p){await $('[data-testid="nav-projects"]').click();await $('[data-testid="refresh-projects"]').click();const row=$(`[data-testid="project-row"][data-path="${p}"]`);await row.waitForDisplayed();await row.click();await $('[data-testid="project-health"]').waitForDisplayed();}
+// The projects list, not the skill spread an earlier test may have left open.
+async function projectsList(){await $('[data-testid="nav-projects"]').click();if(await $('[data-testid="open-skill-spread"]').getAttribute('aria-pressed')==='true'){await $('[data-testid="open-skill-spread"]').click();await $('[data-testid="skill-spread"]').waitForExist({reverse:true});}}
+async function selectProject(p){await projectsList();await $('[data-testid="refresh-projects"]').click();const row=$(`[data-testid="project-row"][data-path="${p}"]`);await row.waitForDisplayed();await row.click();await $('[data-testid="project-health"]').waitForDisplayed();}
+// KIN-26: activation from the projects window, as projects.e2e does it.
+async function choose(testId,label){await $(`[data-testid="${testId}"]`).click();const option=$(`//*[@role="option" and normalize-space(.)=${JSON.stringify(label)}]`);await option.waitForDisplayed();await option.click();await selectClosed(testId);}
+async function activateColor(){await $('[data-testid="activate-project"]').click();await $('[data-testid="select-emil-color"]').waitForDisplayed();await choose('project-agent','Claude Code');await choose('project-mode','ربط');await $('[data-testid="select-emil-color"]').click();await $('[data-testid="preview-project"]').click();await $('[data-testid="project-preview"]').waitForDisplayed();await $('[data-testid="confirm-project"]').scrollIntoView();await $('[data-testid="confirm-project"]').click();await browser.waitUntil(async()=>!await $('.project-dialog').isExisting(),{timeout:30000});await $('[data-testid="activation-claude-emil-color"]').waitForDisplayed();}
+// The registry of projects for this vault (SPEC: ~/.kinana/projects.toml).
+const registry=path.join(home,'.kinana','projects.toml');
+const NOT_REGISTERED_LINE={ar:'فعّل مهارة من كنانة أولاً عشان يتسجّل المشروع',en:'Activate a skill from Kinana first so the project is registered.'};
 const secret=['Fixture','ui','health','4321'].join('_');
 const hostile='Click [here](https://example.invalid/x) and <b>bold</b>\nthen ‮evil';
 
@@ -122,4 +131,71 @@ describe('0.6 skill health and the display batch',()=>{
   writeFileSync(path.join(evidence,'v3a.json'),JSON.stringify({spread:await invoke('project_spread',{selected:[]}),agents},null,2)+'\n');
   ok(['unuse','emil-color','--project',shared,'--agent','codex']);ok(['unuse','emil-color','--project',shared,'--agent','cursor']);
  });
+
+ // KIN-26 (owner, RC2 notes; SPEC §1.1, «المشروع غير المسجّل»). The window
+ // lists a project that is not registered only after the folder picker
+ // (ProjectsScreen choose-project). The regular .e2e build opens the system
+ // picker, which a test cannot drive; the test picker of the parity-picker
+ // build answers from the session. Without it this test is skipped, and says so.
+ it('KIN-26: «تفعيل» is disabled in a project that is not registered, with its line, until a skill is activated there',async function(){
+  if(!readFileSync(process.env.KINANA_E2E_BINARY).includes(Buffer.from('picker result outside the synthetic session'))){
+   console.log('SKIPPED: KIN-26 unregistered project: this .e2e build has no test folder picker (feature parity-picker); the system picker cannot be driven.');
+   this.skip();
+  }
+  const fresh=path.join(base,'kin26-unregistered');mkdirSync(fresh,{recursive:true});writeFileSync(path.join(fresh,'README.md'),'synthetic\n');
+  assert.ok(!existsSync(registry)||!readFileSync(registry,'utf8').includes(fresh),'the project starts unregistered');
+  writeFileSync(path.join(process.env.KINANA_UI_TMP,'picker-response.json'),JSON.stringify(fresh));
+  await projectsList();await $('[data-testid="choose-project"]').click();
+  await $(`[data-testid="project-row"][data-path="${fresh}"]`).waitForDisplayed();await $('[data-testid="project-health"]').waitForDisplayed();
+  const line=$('[data-testid="project-health"] [data-testid="health-not-registered"]');
+  for(const locale of ['ar','en']){
+   assert.equal(await $('html').getAttribute('lang'),locale);
+   await line.waitForDisplayed();assert.equal(await line.getText(),NOT_REGISTERED_LINE[locale]);
+   for(const agent of ['claude','codex','cursor'])assert.equal(await $(`[data-testid="health-raise-${agent}"]`).isEnabled(),false,agent);
+   assert.equal(await $('[data-testid="health-consent"]').isExisting(),false);
+   await $('[data-testid="project-health"]').scrollIntoView({block:'center'});await browser.execute(()=>document.activeElement?.blur());
+   await browser.saveScreenshot(path.join(evidence,`kin26-not-registered-${locale}.png`));
+   await $('[data-testid="language"]').click();
+  }
+  // The first activation from Kinana registers it: the line goes and «تفعيل» works.
+  await activateColor();
+  await browser.waitUntil(()=>existsSync(registry)&&readFileSync(registry,'utf8').includes(fresh),{timeoutMsg:'the activation did not register the project'});
+  await line.waitForExist({reverse:true});
+  await $('[data-testid="health-raise-claude"]').waitForEnabled();
+  ok(['unuse','emil-color','--project',fresh,'--agent','claude']);
+ });
+
+ // KIN-26: the PROJECT_NOT_REGISTERED notice goes after a successful change
+ // in the project. The window still lists the project as registered when its
+ // entry leaves projects.toml behind it; the raise is then refused by core.
+ it('KIN-26: the PROJECT_NOT_REGISTERED notice goes after a successful change in the project',async()=>{
+  const anchor=path.join(base,'kin26-anchor'),stale=path.join(base,'kin26-stale');
+  for(const p of [anchor,stale]){mkdirSync(p,{recursive:true});writeFileSync(path.join(p,'README.md'),'synthetic\n');}
+  // A registry without the project, written by Kinana itself.
+  ok(['use','emil-ui-review','--project',anchor,'--agent','claude']);ok(['unuse','emil-ui-review','--project',anchor,'--agent','claude']);
+  assert.ok(existsSync(registry),registry);const without=readFileSync(registry);
+  assert.ok(!without.toString('utf8').includes(stale));
+  ok(['use','emil-ui-review','--project',stale,'--agent','claude']);ok(['unuse','emil-ui-review','--project',stale,'--agent','claude']);
+  assert.ok(readFileSync(registry,'utf8').includes(stale),'the project is registered');
+  await selectProject(stale);
+  if(await $('html').getAttribute('lang')!=='ar')await $('[data-testid="language"]').click();
+  const raise=$('[data-testid="health-raise-claude"]');await raise.waitForEnabled();
+  assert.equal(await $('[data-testid="project-health"] [data-testid="health-not-registered"]').isExisting(),false);
+  // The entry goes behind the window's back; the window is not refreshed.
+  writeFileSync(registry,without);
+  await raise.click();await $('[data-testid="health-consent"]').waitForDisplayed();await $('[data-testid="health-consent-confirm"]').click();
+  const notice=$('[data-testid="project-health"] [data-testid="error"]');await notice.waitForDisplayed();
+  const text=await notice.getText();assert.match(text,/PROJECT_NOT_REGISTERED/);assert.match(text,/المشروع غير مسجّل بعد/);
+  assert.equal(await $('[data-testid="health-level-claude"]').getAttribute('data-level'),'0');
+  await notice.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'kin26-not-registered-notice-ar.png'));
+  // A successful change from the projects window: the notice goes.
+  await activateColor();
+  await notice.waitForExist({reverse:true,timeoutMsg:'the PROJECT_NOT_REGISTERED notice stayed after a successful activation'});
+  assert.ok(readFileSync(registry,'utf8').includes(stale),'the activation registered the project again');
+  await raise.waitForEnabled();
+  await browser.saveScreenshot(path.join(evidence,'kin26-notice-cleared-ar.png'));
+  writeFileSync(path.join(evidence,'kin26-notice.json'),JSON.stringify({project:stale,notice:text,cleared_after:'activation of emil-color from the projects window'},null,2)+'\n');
+  ok(['unuse','emil-color','--project',stale,'--agent','claude']);
+ });
+
 });

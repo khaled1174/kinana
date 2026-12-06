@@ -4,10 +4,10 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.7.0 beta](https://img.shields.io/badge/version-0.7.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.7.0-beta)
+[![Version 0.8.0 beta](https://img.shields.io/badge/version-0.8.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.8.0-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.7.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.8.0-beta.md)
 
 ## What is Kinana?
 
@@ -18,8 +18,9 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 - **Scan and import.** Find skills in known agent folders, review duplicates and competing versions, then choose what to add. When you add a project, you can review and import its local skills without changing the project.
 - **Review security findings.** See a risk level and inspect the file, line, and short excerpt behind a finding. Audit excerpts hide detected secret values. Preview imported skill text without running it.
 - **Classify with your local agent.** Use Claude Code or opt in to experimental Pi support. Review the model and estimated input before confirming a run. Offline keyword classification is also available.
-- **Approve descriptions.** Eligible proposals for clean skills and skills that need review are approved automatically by default. High-risk proposals wait for you. You can turn automatic approval off or approve selected proposals together.
+- **Approve descriptions.** Every suggested description waits for your review by default. If you turn automatic approval on in **Settings**, a description is approved only when every new sentence is copied word for word from the skill. High-risk proposals wait for you. You can approve selected proposals together.
 - **Activate by project.** Link skills to the vault or copy them into a project. Save sets as bundles and reuse them across projects. Approve high-risk activations in the app.
+- **Projects on network disks.** Activate, update and remove skills in a project on a network disk (SMB, NFS, AFP or WebDAV) after you consent for that project. **Copy** is the default there. The vault stays on your Mac.
 - **Use the optional router.** Ask Claude Code or Codex for suggestions from the vault and approve activation when you need it.
 - **Check skill health.** See which agents can load each skill, its `evals.json` tests (listed, never run), and failure reports an agent sent with `kinana report` after you turned skill health on for a project (experimental, off by default).
 - **Undo vault changes.** Git records changes to the vault so you can undo the last one. Use deactivation to remove Kinana-managed links and copies from a project.
@@ -90,7 +91,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.7.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.7.0-beta), download `Kinana-0.7.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.8.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.8.0-beta), download `Kinana-0.8.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -134,10 +135,10 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 - A suggested description can contain restrictions that are not in the skill. Review the differences before you accept it, or turn off automatic approval.
 - The skill health line for Claude Code is experimental and its live acceptance test has not run yet.
 - A Claude reply about a too-long input can be shown as a used-up usage limit, which stops the batch. A fix waits for real Claude Code error messages.
-- Network drives (SMB/NFS/AFP) are not supported in 0.7 for projects or the vault; support for projects is planned for 0.8.
-- Windows is not part of this release. Kinana 0.7 is for Apple Silicon Macs only.
+- A vault on a network disk is not supported. On a network disk, a lost connection in the middle of a write was simulated; the full cycle was tested on one real SMB share.
+- Windows is not part of this release. Kinana 0.8 is for Apple Silicon Macs only.
 
-[Full 0.7.0 beta release notes](RELEASE_NOTES_0.7.0-beta.md)
+[Full 0.8.0 beta release notes](RELEASE_NOTES_0.8.0-beta.md)
 
 ## Roadmap
 

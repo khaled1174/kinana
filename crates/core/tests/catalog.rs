@@ -224,6 +224,7 @@ fn detail_names_a_project_it_could_not_inspect_and_keeps_the_others() {
                 mode: "link".into(),
                 include_secondary: vec![],
                 dry_run: false,
+                accept_network: false,
             },
         )
         .unwrap();
@@ -246,4 +247,33 @@ fn detail_names_a_project_it_could_not_inspect_and_keeps_the_others() {
         value["diagnostic_codes"],
         serde_json::json!(["PROJECT_INSPECTION_NOTICE"])
     );
+}
+#[test]
+fn catalog_reads_the_approval_history_only_when_a_skill_could_be_automatic() {
+    // KIN-27 item 5: the history walk grows with the vault and made every
+    // list slower (0.8 e2e, vault.e2e bundle edit). A vault where no skill
+    // has an active improved description must not read it at all: here the
+    // history cannot be read, and the catalog still answers without a
+    // warning, with or without the filter.
+    let f = Fixture::new();
+    fs::write(f.vault.root.join(".git/HEAD"), "ref: refs/heads/no-such-branch\n").unwrap();
+    let listed = catalog::list(&f.vault, &Default::default()).unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert!(
+        listed
+            .warnings
+            .iter()
+            .all(|warning| !warning.starts_with("AUTO_APPROVAL_HISTORY_UNAVAILABLE")),
+        "{:?}",
+        listed.warnings
+    );
+    let filtered = catalog::list(
+        &f.vault,
+        &catalog::CatalogFilter {
+            state: Some(catalog::AUTO_UNREVIEWED.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(filtered.items.is_empty());
 }

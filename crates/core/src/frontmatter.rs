@@ -65,6 +65,27 @@ pub(crate) fn parse_skill_mapping(text: &str) -> Result<(SkillManifest, Yaml)> {
     Ok((manifest, docs.swap_remove(0)))
 }
 
+/// The Markdown body of SKILL.md: what follows the closing `---` of the
+/// frontmatter, delimited as [`parse_skill_mapping`] reads it; `None` when
+/// there is no closed frontmatter. Quotes are searched for here only, so
+/// the original description in the frontmatter is never its own source
+/// (automated security review of the 0.8 fixes).
+pub(crate) fn body(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim_end) != Some("---") {
+        return None;
+    }
+    let mut offset = text.find('\n')? + 1;
+    for line in lines {
+        offset += line.len();
+        if line.trim_end() == "---" {
+            return Some(&text[offset..]);
+        }
+    }
+    None
+}
+
 /// The shared single-component rule used by manifests and project lock names.
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     let mut parts = Path::new(name).components();

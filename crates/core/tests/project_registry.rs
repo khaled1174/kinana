@@ -511,6 +511,7 @@ fn use_options(temp: &Temp, project: &Path, id: &str, dry_run: bool) -> Activate
         mode: "link".into(),
         include_secondary: vec![],
         dry_run,
+        accept_network: false,
     }
 }
 

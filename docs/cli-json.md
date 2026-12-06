@@ -56,6 +56,8 @@
 
 تقييم `doctor` وإعادة البناء مستقلان: معاينة إعادة بناء صالحة قد تنجح برمز0 رغم `healthy: false` للفهرس الحالي؛ التنفيذ قد يعيد `rebuilt: true` ورمز1 إذا بقي عطل في مشروع. تحقّق من الحقلين، لا من أحدهما وحده.
 
+**`scan` (0.8، قرار المالك 2026-12-02 على البند 20):** `content_hash` في `ScanEntry` تجزئة المهارة بلا `.git` في جذرها، كما في `Import` والفهرس، فالمهارة التي هي مستودع Git بنفسها `duplicate` لنسختها في المخزن لا `variant`. الشكل لا يتغير، والتجزئة تتغير لهذه المهارات وحدها.
+
 `category <id> <category>` يضبط تصنيفًا من box.toml دون اعتماد الوصف أو حذف اقتراحه، ويقبل المعاينة. `list --query <text>` يطبق بحث core الحرفي ثم مرشحات القائمة، و`list --state` يقبل pending/proposal/approved/original؛ شكل الناتج نفسه.
 
 `list --stack <value>` و`list --stage <value>` يعرضان المهارات التي تحمل القيمة، ويجتمعان مع `--category` وبقية المرشحات (كلها مطلوبة معًا)؛ شكل الناتج نفسه. قيمة ليست في قائمتها في box.toml خطأ `INVALID_STACK` / `INVALID_STAGE` برمز1، وقيمة صحيحة لا تحملها أي مهارة تعيد `[]`. تفاصيل الأبعاد في قسم «أبعاد التصنيف — عقد إصدار6» أدناه.
@@ -77,7 +79,7 @@
 
 إضافة3 المعتمدة: `outdated` يجمع حسب المستودع والمرجع ونوعه، بسحب واحد للمجموعة، ويعيد Outdated برمز0 إذا complete=true وبرمز1 عند أخطاء العناصر مع بقائها في التقرير. الحالات: unchanged، source_advanced، outdated، tracking_required، unsupported_source، error. complete تعني اكتمال الفحص دون خطأ؛ tracking_required وunsupported_source حالتا معلومة دون سحب، ولا تعنيان أن المهارة محدثة.
 
-`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي أو عدم الحاجة لتغيير رمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله.
+`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي رمز0، وكذلك عدم الحاجة لتغيير مع رمز المعاينة الحالية أو بلا `--confirm`. **0.8، البند 24 (أ):** `--confirm` برمز معاينة أخرى حين لم يبقَ تغيير (مثل تكرار تأكيد طُبّق) Error ‏`SOURCE_PREVIEW_STALE` برمز2 بلا كتابة، لا Update برمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله.
 
 FileDiff يعلن نوع وحجم وصلاحيات وتجزئة الطرفين، وunified_diff للنص المعروض. diff_byte_limit=524288، والملف النصي الذي يتجاوز مجموع نصه القديم والجديد65536 بايت لا يُعرض نصه، مع truncated=true وزيادة omitted_files؛ تبقى تجزئاته ومعلوماته. null في unified_diff قد يعني ثنائيًا أو تغيير صلاحية/نوع بلا فرق نصي، أو نصًا لم يُعرض؛ truncated يميز الحذف بسبب الحد.
 
@@ -93,13 +95,16 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.7.0-beta",
+  "x-development-release": "0.8.0-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
     },
     "pin": {
       "$ref": "#/$defs/Pin"
+    },
+    "network-project": {
+      "$ref": "#/$defs/NetworkProject"
     },
     "remove": {
       "$ref": "#/$defs/Remove"
@@ -255,6 +260,9 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "evals": {
           "$ref": "#/$defs/Evals"
+        },
+        "eval_guide": {
+          "$ref": "#/$defs/EvalGuide"
         }
       },
       "required": [
@@ -263,7 +271,8 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "levels",
         "reports",
         "agent_load",
-        "evals"
+        "evals",
+        "eval_guide"
       ],
       "additionalProperties": false
     },
@@ -570,12 +579,33 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
           "items": {
             "$ref": "#/$defs/EvalItem"
           }
+        },
+        "file": {
+          "type": "string",
+          "enum": [
+            "evals/evals.json",
+            "evals.json"
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "EVALS_ROOT_FILE",
+              "EVALS_BOTH_FILES",
+              "EVALS_EXPECTATIONS_FIELD",
+              "EVALS_BOTH_FIELDS"
+            ]
+          }
         }
       },
       "required": [
         "status",
         "count",
-        "items"
+        "items",
+        "file",
+        "warnings"
       ],
       "additionalProperties": false
     },
@@ -598,11 +628,32 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
             "EVALS_DUPLICATE_ID",
             "EVALS_FILE_MISSING"
           ]
+        },
+        "file": {
+          "type": "string",
+          "enum": [
+            "evals/evals.json",
+            "evals.json"
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "EVALS_ROOT_FILE",
+              "EVALS_BOTH_FILES",
+              "EVALS_EXPECTATIONS_FIELD",
+              "EVALS_BOTH_FIELDS"
+            ]
+          }
         }
       },
       "required": [
         "status",
-        "reason_code"
+        "reason_code",
+        "file",
+        "warnings"
       ],
       "additionalProperties": false
     },
@@ -631,6 +682,113 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "has_expected_output",
         "files",
         "expectations"
+      ],
+      "additionalProperties": false
+    },
+    "EvalGuide": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EvalGuideAbsent"
+        },
+        {
+          "$ref": "#/$defs/EvalGuidePresent"
+        },
+        {
+          "$ref": "#/$defs/EvalGuideInvalid"
+        }
+      ]
+    },
+    "EvalGuideAbsent": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "absent"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "EvalGuidePresent": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "present"
+          ]
+        },
+        "bytes": {
+          "type": "integer"
+        },
+        "lines": {
+          "type": "integer"
+        },
+        "substantive": {
+          "type": "boolean"
+        },
+        "sections": {
+          "$ref": "#/$defs/EvalGuideSections"
+        }
+      },
+      "required": [
+        "status",
+        "bytes",
+        "lines",
+        "substantive",
+        "sections"
+      ],
+      "additionalProperties": false
+    },
+    "EvalGuideSections": {
+      "type": "object",
+      "properties": {
+        "questions": {
+          "type": "integer"
+        },
+        "behaviors": {
+          "type": "integer"
+        },
+        "negatives": {
+          "type": "integer"
+        },
+        "notes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "questions",
+        "behaviors",
+        "negatives",
+        "notes"
+      ],
+      "additionalProperties": false
+    },
+    "EvalGuideInvalid": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "invalid"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "EVAL_MD_TOO_LARGE",
+            "EVAL_MD_NOT_UTF8",
+            "EVAL_MD_NOT_REGULAR"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "reason_code"
       ],
       "additionalProperties": false
     },
@@ -874,6 +1032,45 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "id",
         "from",
         "to"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkProject": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "network": {
+          "type": "boolean"
+        },
+        "volume": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "consented": {
+          "type": "boolean"
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "project",
+        "network",
+        "volume",
+        "consented",
+        "changed",
+        "dry_run"
       ],
       "additionalProperties": false
     },
@@ -1301,6 +1498,12 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "category_reason": {
           "type": "string"
+        },
+        "description_support": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SupportClaim"
+          }
         }
       },
       "required": [
@@ -1313,6 +1516,22 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "overlaps_with",
         "confidence"
       ],
+      "additionalProperties": false
+    },
+    "SupportClaim": {
+      "type": "object",
+      "properties": {
+        "sentence": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "quote": {
+          "type": "string"
+        }
+      },
+      "required": ["sentence", "file", "quote"],
       "additionalProperties": false
     },
     "Metadata": {
@@ -2023,6 +2242,9 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "estimated_skill_tokens": {
           "type": "integer"
+        },
+        "auto_approval_refused": {
+          "$ref": "#/$defs/AutoApprovalRefusal"
         }
       },
       "required": [
@@ -2035,6 +2257,86 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "classified_from",
         "estimated_skill_tokens"
       ],
+      "additionalProperties": false
+    },
+    "AutoApprovalRefusal": {
+      "type": "object",
+      "properties": {
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "PROPOSAL_SOURCE_CHANGED",
+            "ORIGINAL_DESCRIPTION_CHOSEN",
+            "AUDIT_RISKY",
+            "INVALID_AGENT_PROPOSAL",
+            "DESCRIPTION_INVALID_TEXT",
+            "DESCRIPTION_DOES_NOT_FIT",
+            "DESCRIPTION_UNSUPPORTED",
+            "DESCRIPTION_DROPS_ORIGINAL",
+            "SKILL_MD_UNREADABLE"
+          ]
+        },
+        "sentences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SentenceSupport"
+          }
+        }
+      },
+      "required": ["reason_code"],
+      "additionalProperties": false
+    },
+    "SentenceSupport": {
+      "type": "object",
+      "properties": {
+        "sentence": {
+          "type": "string"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "QUOTE_MISSING",
+            "QUOTE_FILE_NOT_ALLOWED",
+            "QUOTE_TOO_SHORT",
+            "QUOTE_NOT_FOUND",
+            "QUOTE_UNRELATED",
+            "QUOTE_NOT_WHOLE_SENTENCE",
+            "NEGATION_NEEDS_REVIEW",
+            "ORIGINAL_SENTENCE_DROPPED"
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["NEGATION", "RESTRICTION", "CONDITION", "UNUSUAL_CHARACTERS"]
+          }
+        },
+        "file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["sentence", "supported", "file", "quote"],
       "additionalProperties": false
     },
     "Classify": {
@@ -2165,6 +2467,12 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "build": {
           "$ref": "#/$defs/Build"
+        },
+        "support": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SentenceSupport"
+          }
         }
       },
       "required": [
@@ -2632,6 +2940,9 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "preview_token": {
           "type": "string"
+        },
+        "network": {
+          "$ref": "#/$defs/NetworkUse"
         }
       },
       "required": [
@@ -2643,6 +2954,22 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "lock",
         "gitignore_suggestions",
         "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "NetworkUse": {
+      "type": "object",
+      "properties": {
+        "volume": {
+          "type": "string"
+        },
+        "links_local_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "volume",
+        "links_local_only"
       ],
       "additionalProperties": false
     },
@@ -4500,7 +4827,7 @@ cargo test --locked -p kinana --test json_contract
 - `Classify.providers` (`ProviderStatus[]`، يغيب مع `keywords`): المزوّدون بالترتيب. لكل واحد `agent` و`status` (`planned` أو `failed` أو `disabled` أو `unsupported`) و`reason_code` الاختياري و`planned_calls`. مع `auto`: Claude `planned`، ثم Codex `unsupported` بـ`AGENT_CODEX_UNSUPPORTED` و0 استدعاءات.
 - `ClassifyStop.providers` (يظهر مع `AGENT_AUTO_UNAVAILABLE`): الحالة نفسها، وClaude `failed` (و`planned_calls` فيه خطة الدفعة كما عُرضت، لا الاستدعاءات الفعلية؛ الفعلية في `agent_calls`) مع رمز سبب إخفاقه، مثل `AGENT_EXECUTABLE_NOT_FOUND` أو `AGENT_CAPABILITY_UNPROVEN` أو `AGENT_TOOLS_NOT_ISOLATED`.
 - `estimated_agent_calls` يحسب استدعاءات Claude مع `auto` أيضًا، فتأكيد الدفعة (`--yes`) يُطلب كما مع `claude`.
-- `Classify.skipped` (العقد 10): يظهر إن بقيت مهارات دون تصنيف بسبب `INVALID_AGENT_PROPOSAL` بعد المحاولة الثانية أو `AGENT_TIMEOUT`، أو `AGENT_OUTPUT_LIMIT` من Pi بلا إعادة (قرار المالك 2026-12-02، البند 44؛ القيمة جديدة والشكل كما هو). لكل عنصر `id` و`agent` و`reason_code` و`attempts`، بالترتيب الذي عولجت به المهارات. لا يُحفظ اقتراح أو تعديل لها، وتبقى النجاحات في `items` وتُحفظ في commit واحد. إذا بلغ التشغيل نهايته وفيه عناصر متخطّاة، يعيد تقرير `Classify` ورمز2 دون `stopped`. إذا توقّف لاحقًا، تشمل `stopped.remaining` كل المهارات التي لم تُصنّف، ومنها المتخطّاة، و`stopped.classified` عدد المهارات التي حُفظت. تُحتسب محاولات المتخطّاة في `agent_calls`.
+- `Classify.skipped` (العقد 10): يظهر إن بقيت مهارات دون تصنيف بسبب `INVALID_AGENT_PROPOSAL` بعد المحاولة الثانية أو `AGENT_TIMEOUT`، أو `AGENT_OUTPUT_LIMIT` من Pi بلا إعادة (قرار المالك 2026-12-02، البند 44؛ القيمة جديدة والشكل كما هو)، ومن 0.8 من Claude كذلك (`agent: "claude"`، `attempts: 1`) مع `--agent claude` و`auto`، بدل التوقف بـ`AGENT_CLAUDE_UNAVAILABLE` أو `AGENT_AUTO_UNAVAILABLE`. لكل عنصر `id` و`agent` و`reason_code` و`attempts`، بالترتيب الذي عولجت به المهارات. لا يُحفظ اقتراح أو تعديل لها، وتبقى النجاحات في `items` وتُحفظ في commit واحد. إذا بلغ التشغيل نهايته وفيه عناصر متخطّاة، يعيد تقرير `Classify` ورمز2 دون `stopped`. إذا توقّف لاحقًا، تشمل `stopped.remaining` كل المهارات التي لم تُصنّف، ومنها المتخطّاة، و`stopped.classified` عدد المهارات التي حُفظت. تُحتسب محاولات المتخطّاة في `agent_calls`.
 - رموز `stopped.reason_code` التي يسأل بعدها المستخدم (رمز الخروج2، وزرا الاختيار في النافذة): `AGENT_AUTO_UNAVAILABLE` و`AGENT_PI_UNAVAILABLE` و`AGENT_CLAUDE_UNAVAILABLE` و`PI_CONFIRMATION_REQUIRED` و`AGENT_USAGE_LIMIT` و`AGENT_CREDIT_EXHAUSTED` و`AGENT_NOT_LOGGED_IN` و`AGENT_MODEL_UNAVAILABLE` (Pi فقط، 2026-11-19) (`STOPS_THAT_ASK` في core). `CANCELLED` يبقى برمز0. CLI يطبع تحذيرًا ثابتًا على stderr، والنافذة تعرض السبب.
 - `ClassifiedItem.attempts` صار مجموع استدعاءات المزوّدين للمهارة (Claude ثم Pi)، و`agent_calls` مجموع التشغيل كله.
 - **الإعدادات:** `classification_agent` يقبل `claude` و`auto` و`keywords`. القيمة `codex` في `box.toml` قديم تُقرأ كما هي، ويبقى حفظها ممكنًا ما دامت لم تتغير. اختيارها من جديد يُرفض بـ`AGENT_CODEX_UNSUPPORTED`.
@@ -4525,7 +4852,7 @@ cargo test --locked -p kinana --test json_contract
 - `classified_by` قد يكون `"pi"`.
 - `estimated_tokens.calibration` يكون `null` مع `--agent pi`: التقدير نص الطلب وحده، غير معايَر.
 - **تأكيد Pi في `auto` (2026-11-18):** `classify [--confirm <token>]`. قبل أول استدعاء لـPi في التشغيل يلزم تأكيد صريح:
-  - المعاينة (`--dry-run`) لتشغيل `auto` وPi مفعّل تحمل `pi_confirmation` (`PiConfirmation`): `provider` و`model` و`model_default` (العقد 11، أدناه) و`skills` و`max_calls` (ضعف عدد المهارات: استدعاء ومحاولة إضافية) و`token` بصيغة `pc3.<64 hex>` (كان `pc2.` قبل العقد 11). الرمز يربط إعدادات Pi و`--full` وكل مهارة بمعرّفها وتجزئة ما سيُرسل منها إلى Pi (النص المختار وأسماء الملفات)، ولا يتغير بترتيب المهارات (قرار المالك 2026-11-19).
+  - المعاينة (`--dry-run`) لتشغيل `auto` وPi مفعّل تحمل `pi_confirmation` (`PiConfirmation`): `provider` و`model` و`model_default` (العقد 11، أدناه) و`skills` و`max_calls` (ضعف عدد المهارات: استدعاء ومحاولة إضافية) و`token` بصيغة `pc3.<64 hex>` (كان `pc2.` قبل العقد 11؛ ومن 0.8 `pc3.<الوكيل>.<64 hex>`، انظر «البند 02» أدناه). الرمز يربط إعدادات Pi و`--full` وكل مهارة بمعرّفها وتجزئة ما سيُرسل منها إلى Pi (النص المختار وأسماء الملفات)، ولا يتغير بترتيب المهارات (قرار المالك 2026-11-19).
   - تشغيل بلا `--confirm` يصل إلى مهارة لم يصنّفها Claude: يتوقف قبل تشغيل Pi بـ`stopped.reason_code = "PI_CONFIRMATION_REQUIRED"` ورمز2، و`pi_confirmation` للمهارات الباقية (`stopped.remaining`)، وPi في `stopped.providers` بحالة `fallback` وسبب `PI_CONFIRMATION_REQUIRED`. المكتمل قبلها محفوظ، والباقي بلا أي كتابة. عدم التأكيد هو الرفض.
   - `--confirm` لرمز لا يطابق الإعدادات والمهارات ومحتواها و`--full` الحالية: خطأ `PI_CONFIRMATION_CHANGED` برمز2 قبل أي استدعاء. `--confirm` مع غير `auto` أو مع Pi مطفأ: `INVALID_ARGUMENTS` برمز1.
   - `--agent pi` الصريح لا يحتاج هذا التأكيد: هو اختيار المستخدم نفسه.
@@ -4546,7 +4873,7 @@ cargo test --locked -p kinana --test json_contract
   - **`classify --json`:** حقل اختياري جديد `auto_approved: {ids: string[], commit: string}`، يظهر فقط حين اعتُمد وصف واحد على الأقل. `ids` بترتيب التقرير، و`commit` هو commit الاعتماد (بعد commit التصنيف إن وُجد). قد تحمل `warnings` سطرًا يبدأ بـ`AUTO_APPROVAL_FAILED:`. باقي الحقول كما هي، و`committed` يخص commit التصنيف: قد يكون `false` مع `auto_approved` حين لم يغيّر التصنيف ملفًا (اقتراح مطابق للمنتظر). لم يعد CLI يكتب تنبيه `AUTO_APPROVED:`؛ الناتج النصي يذكر الاعتماد بسطر `Approved automatically: …`.
   - **إعادة تصنيف مهارة لها وصف معتمد (r6):** المقترح المطابق للوصف المختار لا يحتاج حقلًا جديدًا: `proposal_created = false` لمهارة صنّفها مزوّد (`classified_by` ليس `keywords`)، وفي `warnings` الخاصة بها `The proposed description matches the one you chose; nothing waits for review.`
   - **سلوك:** `classify` غير الجاف بمزوّد قد ينتهي بـcommit للاعتماد بعد commit التصنيف. `undo` بعده يتراجع عن الاعتماد وحده.
-  - **`box.toml`:** مفتاح أعلى جديد `auto_approve_descriptions` (منطقي، افتراضي true، لا يُكتب إلا false). يقرأ بيتا 0.2 المخزن معه (اختبار التعايش)، ويحذفه إن حفظ إعداداته فيعود مفعّلًا.
+  - **`box.toml`:** مفتاح أعلى جديد `auto_approve_descriptions` (منطقي، افتراضي true، لا يُكتب إلا false). يقرأ بيتا 0.2 المخزن معه (اختبار التعايش)، ويحذفه إن حفظ إعداداته فيعود مفعّلًا. **منذ 2026-12-05 (KIN-27، قرار المالك):** الافتراضي false، ولا يُكتب إلا true. المخزن الذي لم يكتبه يصير مطفأً بعد التحديث. والإصدار الأقدم (0.7 وما قبله) يقرأ غيابه مفعّلًا (حد معروف، ينتظر المالك).
   - **حفظ الإعدادات (سطح المكتب):** `auto_approve_descriptions?: boolean` في فعل `save`؛ الغياب يبقي الحالي.
   - **سطح المكتب:** أمر جسر `undo_auto_approval(commit)` يتراجع فقط إذا كان `commit` هو HEAD، وإلا `AUTO_APPROVAL_NOT_LATEST`.
 
@@ -4661,7 +4988,7 @@ cargo test --locked -p kinana --test json_contract
 
 `kinana report --help` يحمل التعليمات التي يحيل إليها الموجّه: الحقول المطلوبة والاختيارية، و«Short facts only, never the request or file contents.»، والتوقف عند `SKILL_HEALTH_OFF`.
 
-`health <skill-id> [--text]` يعيد Health، وهو قراءة فقط: لا يكتب شيئًا، ولا يبدأ عملية، ولا يعتمد على المستوى. `levels` فيها كل مشروع مسجّل ووكيل مستواه 1، ومستوى 0 فقط لمشروع ووكيل لهما تقارير محفوظة لهذه المهارة. `reports.total` و`by_outcome` لتقارير المهارة في مدة الاحتفاظ من المشاريع المسجّلة، و`items` حتى 10 تقارير، الأحدث أولًا. `same_skill_version` يقارن `skill_digest` وقت التقرير ببصمة المهارة الحالية. بلا `--text` لا تظهر `tried` و`expected` و`happened` و`fix`؛ ومعه تظهر بشكلها في Report. `agent_load` و`evals` يُقرآن من النسخة المبنية في `dist` إن وُجدت، وإلا من المصدر. الخطأ الجديد الوحيد `REPORT_STATE_UNREADABLE` (خروج 1)، والمهارة غير الموجودة `SKILL_NOT_FOUND`.
+`health <skill-id> [--text]` يعيد Health، وهو قراءة فقط: لا يكتب شيئًا، ولا يبدأ عملية، ولا يعتمد على المستوى. `levels` فيها كل مشروع مسجّل ووكيل مستواه 1، ومستوى 0 فقط لمشروع ووكيل لهما تقارير محفوظة لهذه المهارة. `reports.total` و`by_outcome` لتقارير المهارة في مدة الاحتفاظ من المشاريع المسجّلة، و`items` حتى 10 تقارير، الأحدث أولًا. `same_skill_version` يقارن `skill_digest` وقت التقرير ببصمة المهارة الحالية. بلا `--text` لا تظهر `tried` و`expected` و`happened` و`fix`؛ ومعه تظهر بشكلها في Report. `agent_load` و`evals` و`eval_guide` تُقرأ من النسخة المبنية في `dist` إن وُجدت، وإلا من المصدر. الخطأ الجديد الوحيد `REPORT_STATE_UNREADABLE` (خروج 1)، والمهارة غير الموجودة `SKILL_NOT_FOUND`.
 
 ### L1 — توافق التحميل (0.6)
 
@@ -4705,3 +5032,72 @@ cargo test --locked -p kinana --test json_contract
 | --- | --- | --- |
 | الهدف أو مجلد تجهيزه على قرص شبكة | `NETWORK_VOLUME_UNSUPPORTED` | 2 |
 | نظام الملفات رفض العملية (ENOTSUP)؛ `reason_code` هو `IO_UNSUPPORTED` | `IO_ERROR` | 1 |
+
+### KIN-28 — المشاريع على أقراص الشبكة (0.8، المرحلة 1)
+
+بقرار المالك في 2026-12-04 (خطة 0.8، المرحلة 1). يحل محل رفض البند 32 للمشاريع وحدها؛ المخزن يبقى على قرص الجهاز ورفضه بـ`NETWORK_VOLUME_UNSUPPORTED` باقٍ. أمر جديد وخيار جديد ورمز خطأ جديد وحقل اختياري جديد `network` في تقرير `use` (يظهر لمشروع على قرص شبكة وحده)؛ لا يتغير حقل قائم ولا رقم العقد، كما في H19: الإضافة اختيارية، وقارئ 0.7 لا يراها في مشروع محلي.
+
+- **الموافقة لكل مشروع:** مشروع على `smbfs` أو `afpfs` أو `nfs` أو `webdav` (ومعها `ftp` و`cifs`) يُكتب فيه بعد موافقة المستخدم لهذا المشروع، لأن الحفظ هناك أضعف من قرص الجهاز. بلا موافقة تُرفض `use` و`unuse` و`adopt`، ومعايناتها و`--dry-run` أيضًا، بـ`NETWORK_PROJECT_CONSENT_REQUIRED` ورمز2، والرسالة تذكر المسار ونوع القرص والخيار. لا يُكتب شيء.
+- **الخيار `--accept-network-project`** على `use` و`unuse` و`adopt`: موافقة صريحة من سطر الأوامر. في أمر يكتب تُسجَّل الموافقة للمشروع بعد نجاح الأمر، فلا يحتاجها الأمر التالي، والأمر المرفوض لأي سبب لا يسجّل شيئًا (المراجعة الأمنية لـ0.8، P1-a)؛ في المعاينة (`--dry-run`، و`adopt` بلا `--yes`) يسمح بالمعاينة ولا يسجّل شيئًا. على مشروع محلي لا يفعل شيئًا. (توصية المنفّذ، تنتظر المالك: أن يسجّل الخيار الموافقة كما تسجّلها نافذة التطبيق. البديل: موافقة للأمر وحده، والتسجيل بـ`network-project --accept` فقط.)
+- **`network-project --project <path>`** يعرض الحالة بلا كتابة؛ `--accept` يسجّل الموافقة، و`--revoke` يسحبها، و`--dry-run` يعرض النتيجة بلا كتابة. `network` هل المشروع على قرص شبكة، و`volume` نوعه أو null، و`consented` هل الموافقة مسجّلة، و`changed` هل غيّر الأمر شيئًا. الموافقة على مشروع محلي لا تُسجَّل. تُحفظ الموافقة في الحالة المحلية بجانب الفهرس، `network-projects-<blake3(جذر المخزن)>.json` بصلاحية 0600، لا في المشروع ولا في `projects.toml`.
+- **الوضع (قرار المالك 2026-12-04):** `use` بلا `--mode` ينسخ (`copy`) في مشروع على قرص شبكة، ويربط (`link`) في غيره كما كان. `--mode link` مسموح على قرص الشبكة، مع تحذير في `warnings` يبدأ بـ`This project is on a network volume: a linked skill points to the vault on this Mac` لأن الرابط يشير إلى مخزن هذا الجهاز فيكون مكسورًا من أي جهاز آخر ومن الخادم نفسه. تقرير `use` (وتقرير التفعيل داخل `adopt`) لمشروع على قرص شبكة فيه `network`: `volume` نوع القرص، و`links_local_only` هل في التفعيل رابط. `adopt` يربط كما كان، فيحمل التحذير على قرص الشبكة (توصية المنفّذ، تنتظر المالك؛ البديل: أن ينسخ `adopt` على قرص الشبكة).
+- **المخزن:** يبقى على قرص الجهاز. التفعيل (`use` و`adopt`) يُرفض إذا كان جذر المخزن على قرص شبكة، ولو كان المشروع محليًا أو موافقًا عليه، وتبقى كتابات المخزن في معاملة التفعيل (`remove` و`bundle delete` و`update` ونسخ manual في `build`) مرفوضة كما في البند 32.
+
+- **الحفظ على قرص الشبكة:** القرص يرفض `F_FULLFSYNC` وإعادة التسمية الحصرية (ENOTSUP)، فيُستعمل `fsync` العادي ونشر نسبةً لواصفَي مجلدين فُتحا بلا اتباع رابط (الرابط الرمزي يُنشأ في مكانه، والملف بوصلة صلبة حيث يقبلها القرص، وإلا إعادة تسمية بعد التحقق أن الهدف فارغ)، ثم `fsync` للمجلد وقراءة كل عقدة منشورة مرة ثانية ومطابقتها بما كُتب. عدم التطابق `IO_ERROR` برمز1 و`reason_code` هو `IO_VERIFY_MISMATCH`، والرسالة تبدأ بـ`verify (re-read) failed for <path>`. أي فشل يرجّع ما كان ويحذف مجلدات التجهيز، ورسالة خطأ النظام فيها العملية (`fsync` أو `rename` أو `verify (re-read)`) والمسار ورقم الخطأ (`os error N`). بصمة `ownership` في القفل لمشروع على قرص شبكة تُحسب من الـinode والنوع والحجم (والرابط الرمزي من وجهته بدل الـinode، لأنه يُنشأ في مكانه)، وهوية المجلد المملوك `0:<inode>:0`؛ الشكل والأنواع لا تتغير. انقطاع الاتصال في الاختبارات **محاكاة** (`KINANA_TEST_NETWORK_FAULT` في نسخ التطوير وحدها، لا يُقرأ في نسخ الإصدار)، وشكل خطئه هو نفسه: `IO_ERROR` برمز1 والرسالة فيها العملية والمسار و`os error 57`. شيء يظهر في الهدف أثناء النشر، أو مجلد حاوٍ يُستبدل، يُرفض بـ`ACTIVATION_CONFLICT` برمز2 (الرسالة تبدأ بـ`Exclusive activation publication refused:`)، ولا يُستبدل ما يُكتشف في الهدف (تبقى نافذة قصيرة للملف على قرص يرفض الوصلات الصلبة، كما في SPEC)؛ والسباق في الاختبارات **محاكاة** (`KINANA_TEST_NETWORK_RACE` في نسخ التطوير وحدها).
+
+| الحالة | `code` | رمز الخروج |
+| --- | --- | --- |
+| المشروع على قرص شبكة ولا موافقة له | `NETWORK_PROJECT_CONSENT_REQUIRED` | 2 |
+| ما قُرئ بعد النشر على قرص الشبكة لا يطابق ما كُتب؛ `reason_code` هو `IO_VERIFY_MISMATCH` | `IO_ERROR` | 1 |
+
+### البند 45 — مكان `evals.json` وحقله (0.8)
+
+بقرار المالك (KIN-16 البند 1). يضيف `EvalsValid` و`EvalsInvalid` الحقلين `file` و`warnings`، ولا يتغير أي حقل قائم ولا رقم العقد. `file` هو `evals/evals.json` (الرسمي، يُقرأ أولًا) أو `evals.json` (الجذر، حين لا يوجد الرسمي). `warnings` قائمة رموز، مرتبة بلا تكرار، وقد تكون فارغة:
+
+- `EVALS_ROOT_FILE`: قُرئ ملف الجذر لأن الرسمي غير موجود.
+- `EVALS_BOTH_FILES`: الاثنان موجودان، وقُرئ الرسمي وحده. الرسمي غير الصالح لا يحل محله ملف الجذر.
+- `EVALS_EXPECTATIONS_FIELD` (في `valid` وحدها): اختبار فيه `expectations` بلا `assertions`، فعُدّت.
+- `EVALS_BOTH_FIELDS` (في `valid` وحدها): اختبار فيه الحقلان، فعُدّت `assertions` وحدها.
+
+`EvalItem.expectations` يبقى باسمه، وهو عدد `assertions` أو `expectations` حين تغيب. `evals` الذي هو رابط رمزي `invalid` برمز `EVALS_SCHEMA` و`file: "evals/evals.json"`، ولا يُتبع.
+
+### H19 — دليل الاختبارات `evals/EVAL.md` (0.8)
+
+بقرار المالك في 2026-11-30. يضيف Health الحقل `eval_guide` بجانب `evals`، ولا يتغير أي حقل قائم ولا رقم العقد. يُقرأ `evals/EVAL.md` بهذا الاسم بالضبط كما يظهر في سرد المجلد، من النسخة نفسها التي يُقرأ منها `evals`، بلا تشغيل شيء ولا كتابة.
+
+- `absent`: لا مجلد `evals`، أو لا `EVAL.md` فيه.
+- `present`: `bytes` حجم الملف، و`lines` عدد أسطره، و`substantive` هل بقي فيه شيء غير العناوين والتعليقات، و`sections` عدد البنود تحت كل نوع من الأقسام (`questions` و`behaviors` و`negatives` و`notes`) بقواعد محلل NVIDIA SkillEvaluator 1.2.1.
+- `invalid` برمز سبب: `EVAL_MD_TOO_LARGE` فوق 256 KiB، و`EVAL_MD_NOT_UTF8`، و`EVAL_MD_NOT_REGULAR` حين يكون `EVAL.md` أو `evals` رابطًا رمزيًا أو مجلدًا مكان ملف أو ملفًا مكان مجلد أو ملفًا خاصًا. الرابط لا يُتبع.
+
+لا يُرجع نص الملف ولا عناوينه ولا بنوده؛ الأعداد فقط.
+
+### البند 02 — رمز تأكيد Pi يسمّي الوكيل (0.8)
+
+بقرار المالك في 2026-12-02 («02 في CLI: الرمز يحمل اسم الوكيل»). يتغير نص `pi_confirmation.token` وحده: لا حقل جديد ولا محذوف، ولا رقم العقد. يبقى الرمز قيمة مبهمة تُمرَّر كما هي إلى `--confirm`.
+
+- رمز المعاينة (`--dry-run` لتشغيل `auto`) صيغته `pc3.auto.<64 hex>`: Pi إن لم يصنّف Claude. `classify --confirm` به يجرّب Claude أولًا لكل مهارة، كما في 0.7.
+- رمز التوقف `PI_CONFIRMATION_REQUIRED` صيغته `pc3.pi.<64 hex>`: استئناف المهارات الباقية عبر Pi. `classify --confirm` به يرسلها إلى Pi مباشرة، ولا يُشغَّل Claude ولا يُبحث عنه، كاستئناف النافذة. فلا تظهر في عناصر النتيجة تحذيرات «claude did not classify»، وإجابة Pi غير الصالحة مرتين تتخطى المهارة باسمها في `skipped` (قاعدة Pi في 0.7) بدل `AGENT_AUTO_UNAVAILABLE`. و`providers` في هذا الاستئناف Pi وحده.
+- الوكيل داخل التجزئة أيضًا: تغيير `pi` إلى `auto` في الرمز أو العكس يُرفض بـ`PI_CONFIRMATION_CHANGED` برمز2 قبل أي استدعاء. ورمز 0.7 (`pc3.<64 hex>` بلا وكيل) يُرفض كذلك.
+- `estimated_tokens.direct_pi.token` (تشغيل `--agent pi` في النافذة) صيغته `pc3.pi.<64 hex>`، ويبقى للمقارنة بين المعاينة والبدء وحدها.
+
+### KIN-27 — الوصف المقترح مرتبط بنص المهارة (0.8)
+
+بقرار المالك في 2026-12-04. كل الحقول التالية إضافات اختيارية. لا يتغير أي حقل قائم، ولا يتغير `x-development-contract` (يبقى 13؛ هذا توصية المنفّذ، تنتظر المالك).
+
+- **`Proposal.description_support`:** قائمة `SupportClaim`. كل عنصر فيه `sentence` و`file` و`quote`، وهي ما أرجعه الوكيل لكل جملة جديدة. تظهر حين لا تكون فارغة.
+- **محارف اتجاه النص والمحارف المخفية (المراجعة الأمنية لـ0.8):** وصف مقترح أو جملة أو اقتباس فيه U+202A إلى U+202E أو U+2066 إلى U+2069 أو U+200E أو U+200F، أو محرف مخفي آخر بقاعدة الأسماء (U+200B وU+2060 وU+FEFF وغيرها، عدا فاصل السطر وTab وCR في الاقتباس)، يأخذ `DESCRIPTION_INVALID_TEXT`. لا رمز جديد.
+- **`ClassifiedItem.auto_approval_refused` (`AutoApprovalRefusal`):** يظهر حين لم يُعتمد الوصف المقترح في هذا التشغيل تلقائيًا، والاعتماد التلقائي مفعّل. فيه:
+  - `reason_code` من قائمة مغلقة: `PROPOSAL_SOURCE_CHANGED` و`ORIGINAL_DESCRIPTION_CHOSEN` و`AUDIT_RISKY` و`INVALID_AGENT_PROPOSAL` و`DESCRIPTION_INVALID_TEXT` و`DESCRIPTION_DOES_NOT_FIT` و`DESCRIPTION_UNSUPPORTED` و`DESCRIPTION_DROPS_ORIGINAL` (المراجعة الأمنية لـ0.8، I2، وإعادة المراجعة، N1: المقترح يحذف جملة من الوصف النشط، أيًّا كانت؛ توصية المنسّق، تنتظر المالك). إن اجتمع السببان يأتي `DESCRIPTION_UNSUPPORTED`. و`SKILL_MD_UNREADABLE` (المراجعة الأمنية لـ0.8: SKILL.md في المخزن لا يُقرأ بالقارئ المثبّت؛ توصية المنفّذ، تنتظر المالك).
+  - `sentences` مع `DESCRIPTION_UNSUPPORTED` و`DESCRIPTION_DROPS_ORIGINAL` فقط: الجمل الجديدة ونتائج اقتباساتها، ثم كل جملة محذوفة من الوصف النشط: الذي اختاره المستخدم (التحسين المعتمد أو الأصل)، وإلا وصف SKILL.md، كل جملة مرة.
+- **`Review.support`:** في معاينة `review <id>` لمهارة لها اقتراح منتظر. قائمة `SentenceSupport` لكل جملة في المقترح ليست واحدة من جمل وصف SKILL.md حرفيًا (جزء من جملة أصلية جملة جديدة)، ثم لكل جملة من الوصف النشط حذفها المقترح (`ORIGINAL_SENTENCE_DROPPED`). تغيب حين لا جملة جديدة.
+- **`SentenceSupport`:**
+  - `sentence` بعد توحيد المسافات، و`supported`.
+  - `reason_code` حين لا تكون مدعومة: `QUOTE_MISSING` أو `QUOTE_FILE_NOT_ALLOWED` أو `QUOTE_TOO_SHORT` أو `QUOTE_NOT_FOUND` أو `QUOTE_UNRELATED` أو `QUOTE_NOT_WHOLE_SENTENCE`، أو `ORIGINAL_SENTENCE_DROPPED` لجملة من الأصل حذفها المقترح (بلا `file` ولا `quote`). قاعدة المالك (2026-12-05): الجملة الجديدة مدعومة فقط حين يكون اقتباسها هو الجملة نفسها حرفيًا وتكون جملة كاملة من الملف المذكور بعد توحيد المسافات فقط. `QUOTE_UNRELATED`: الاقتباس موجود في الملف لكنه ليس الجملة نفسها حرفيًا (قبل 2026-12-05 كان يعني أن كلمة من الجملة ليست في الاقتباس؛ السجلات القديمة تبقى برمزها). `QUOTE_NOT_WHOLE_SENTENCE`: الاقتباس هو الجملة وموجود حرفيًا، لكنه جزء من جملة أطول في الملف (بعد علامة قائمة `- ` أو بعد عنوان بلا علامة نهاية مثلًا). `NEGATION_NEEDS_REVIEW` لا يُعطى منذ 2026-12-05، ويبقى في القائمة لأن السجلات الأقدم قد تحمله. `QUOTE_NOT_FOUND` يشمل اقتباسًا لا يوجد إلا في الواجهة الأمامية لـ SKILL.md: يُبحث في متنه وحده.
+  - `hints` (اختياري، يغيب حين يكون فارغًا؛ المالك 2026-12-05): تلميحات «إظهار الفروق» عن الجملة نفسها، بالترتيب: `NEGATION` (كلمة نفي أو علامة ❌ ✗ ✘ 🚫 ⛔)، `RESTRICTION` (كلمة نهي)، `CONDITION` (كلمة شرط)، `UNUSUAL_CHARACTERS` (محرف لا يقرؤه Kinana قراءة عادية قد يخفي كلمة). لا تقرر الاعتماد أبدًا.
+  - `file`: اسم الملف الذي ذكره الوكيل حين يكون `SKILL.md` أو مسارًا تحت `references/`، و`null` لغير ذلك، ومنه اسم فيه محرف اتجاه نص (المراجعة الأمنية لـ0.8).
+  - `quote`: اقتباس الوكيل بعد توحيد المسافات، و`null` حين يكون فارغًا.
+  - لا يُرجع شيء مما قُرئ من ملفات المهارة.
+- **`list --state auto_unreviewed`:** المهارات التي وصفها النشط اعتُمد تلقائيًا ولم يُراجع بعد، كما في SPEC §5.3 4ب. شكل الناتج لا يتغير.
+- **`review <id> --keep`:** قرار `keep`. شكله شكل `Review` نفسه، مع `decision: "keep"`.
+  - بلا وصف محسّن معتمد يُرفض بـ`NO_APPROVED_DESCRIPTION` (رمز خروج 2).
+  - يكتب، فيلزمه مخزن نظيف كبقية القرارات.

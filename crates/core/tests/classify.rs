@@ -531,6 +531,7 @@ fn keyword_reclassification_preserves_approved_description_and_unknown_metadata(
         overlaps_with: vec![],
         confidence: 0.8,
         category_reason: String::new(),
+        description_support: Vec::new(),
     });
     let original_metadata = metadata.clone();
     let path = vault.root.join("meta/fixture.toml");

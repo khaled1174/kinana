@@ -85,7 +85,9 @@ pub enum Commands {
         page: Option<u32>,
         #[arg(long)]
         query: Option<String>,
-        #[arg(long, value_parser = ["pending", "proposal", "approved", "original"])]
+        /// `auto_unreviewed` (KIN-27): approved automatically and not
+        /// reviewed since, whatever the other state.
+        #[arg(long, value_parser = ["pending", "proposal", "approved", "original", "auto_unreviewed"])]
         state: Option<String>,
         /// Show only pinned skills.
         #[arg(long)]
@@ -179,15 +181,18 @@ pub enum Commands {
     Review {
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
-        #[arg(long, conflicts_with_all = ["reject", "original"])]
+        #[arg(long, conflicts_with_all = ["reject", "original", "keep"])]
         accept: bool,
         /// Accept exactly the previewed batch (token from the preview).
         #[arg(long, requires = "accept")]
         confirm: Option<String>,
-        #[arg(long, conflicts_with = "original")]
+        #[arg(long, conflicts_with_all = ["original", "keep"])]
         reject: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "keep")]
         original: bool,
+        /// Keep the approved description as it is, as reviewed (KIN-27).
+        #[arg(long)]
+        keep: bool,
     },
     /// Generate ready-to-use copies from immutable originals and approved metadata.
     Build { id: Option<String> },
@@ -219,6 +224,11 @@ pub enum Commands {
         project: PathBuf,
         #[arg(long, value_parser = ["claude", "codex", "cursor", "all"])]
         agent: Option<String>,
+        /// The project is on a network volume: consent to Kinana's weaker
+        /// saving there and record that consent for the project (a preview
+        /// records nothing).
+        #[arg(long)]
+        accept_network_project: bool,
     },
     /// Preview or confirm replacement of identical project skill copies with links.
     Adopt {
@@ -228,6 +238,11 @@ pub enum Commands {
         agent: String,
         #[arg(long)]
         yes: bool,
+        /// The project is on a network volume: consent to Kinana's weaker
+        /// saving there and record that consent for the project (a preview
+        /// records nothing).
+        #[arg(long)]
+        accept_network_project: bool,
     },
     /// Activate a bundle or explicitly selected skills in a project.
     Use {
@@ -237,14 +252,34 @@ pub enum Commands {
         project: PathBuf,
         #[arg(long, value_parser = ["claude", "codex", "cursor", "all"])]
         agent: String,
-        #[arg(long, default_value = "link", value_parser = ["link", "copy"])]
-        mode: String,
+        /// Without it: copy in a project on a network volume (a link there
+        /// points to this Mac's vault), link elsewhere.
+        #[arg(long, value_parser = ["link", "copy"])]
+        mode: Option<String>,
         /// Explicitly activate a secondary bundle member in manual mode.
         #[arg(long)]
         include_secondary: Vec<String>,
         /// Confirm a previously previewed non-risky plan.
         #[arg(long)]
         confirm: Option<String>,
+        /// The project is on a network volume: consent to Kinana's weaker
+        /// saving there and record that consent for the project (a preview
+        /// records nothing).
+        #[arg(long)]
+        accept_network_project: bool,
+    },
+    /// Show, record or withdraw the consent to write in a project on a
+    /// network volume (SMB, NFS, AFP, WebDAV), where saving is weaker than on
+    /// this Mac's disk. The vault always stays on this Mac's disk.
+    NetworkProject {
+        #[arg(long)]
+        project: PathBuf,
+        /// Record the consent for this project.
+        #[arg(long, conflicts_with = "revoke")]
+        accept: bool,
+        /// Withdraw the consent for this project.
+        #[arg(long)]
+        revoke: bool,
     },
     /// Manage bundle membership and primary/secondary priorities.
     Bundle {

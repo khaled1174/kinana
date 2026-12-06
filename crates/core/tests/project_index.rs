@@ -65,6 +65,7 @@ impl Temp {
                 mode: "link".into(),
                 include_secondary: vec![],
                 dry_run: false,
+                accept_network: false,
             },
         )
         .unwrap();

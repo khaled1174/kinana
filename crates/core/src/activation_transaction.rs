@@ -1,7 +1,7 @@
 //! Private activation-only publication. Never remove a changed or replaced node.
 use crate::{Error, Result, build::ActivationPayload, hash, index};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,20 @@ pub(crate) fn directory_identity(path: &Path) -> Result<Option<String>> {
     if !metadata.is_dir() {
         return Ok(None);
     }
-    Ok(anchor_identity(&metadata))
+    Ok(path_identity(path, &metadata))
+}
+
+/// `anchor_identity`, but on a network volume (0.8 phase 1) the inode alone:
+/// the share reports another mode for a node between two reads, and another
+/// device number after it is mounted again. Digits and colons, as a lock's
+/// owned directory identity must be.
+pub(crate) fn path_identity(path: &Path, metadata: &fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    if crate::volumes::is_network(path) {
+        use std::os::unix::fs::MetadataExt;
+        return Some(format!("0:{}:0", metadata.ino()));
+    }
+    anchor_identity(metadata)
 }
 
 pub(crate) fn anchor_identity(metadata: &fs::Metadata) -> Option<String> {
@@ -59,6 +72,10 @@ enum Contents {
 pub(crate) struct Snapshot {
     nodes: BTreeMap<PathBuf, fs::Metadata>,
     contents: Contents,
+    /// Read on a network volume (0.8 phase 1): the share reports another
+    /// mode and time for a node after a rename or between two reads, so a
+    /// node is the same one by its inode, type and size, and its contents.
+    relaxed: bool,
 }
 
 impl Snapshot {
@@ -82,20 +99,48 @@ impl Snapshot {
         Ok(Self {
             nodes: BTreeMap::from([(PathBuf::new(), metadata)]),
             contents: Contents::Directory,
+            relaxed: crate::volumes::is_network(path),
         })
     }
 
     pub(crate) fn ownership(&self) -> String {
         let mut hash = blake3::Hasher::new();
+        if self.relaxed {
+            // A network volume: the inode, type and size of each node, not
+            // the device, mode or time the share reports (0.8 phase 1).
+            hash.update(b"network\0");
+        }
         for (path, metadata) in &self.nodes {
             hash.update(path.as_os_str().as_encoded_bytes());
             hash.update(&[0]);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                hash.update(&metadata.dev().to_le_bytes());
-                hash.update(&metadata.ino().to_le_bytes());
-                hash.update(&metadata.mode().to_le_bytes());
+                if !self.relaxed {
+                    hash.update(&metadata.dev().to_le_bytes());
+                }
+                // A link on a network volume is made in place (0.8 review
+                // I3), so its inode is not the staged one's.
+                if !(self.relaxed && metadata.file_type().is_symlink()) {
+                    hash.update(&metadata.ino().to_le_bytes());
+                }
+                if !self.relaxed {
+                    hash.update(&metadata.mode().to_le_bytes());
+                }
+            }
+            if self.relaxed {
+                hash.update(&[u8::from(metadata.is_dir()), u8::from(metadata.is_file())]);
+                if metadata.is_file() {
+                    hash.update(&metadata.len().to_le_bytes());
+                }
+                if metadata.file_type().is_symlink()
+                    && let Contents::Link(destination) = &self.contents
+                {
+                    // Without its inode, a link is known by its destination.
+                    hash.update(b"link\0");
+                    hash.update(destination.as_os_str().as_encoded_bytes());
+                }
+                continue;
             }
             hash.update(&metadata.len().to_le_bytes());
             if let Ok(time) = metadata.modified() {
@@ -187,10 +232,15 @@ impl Snapshot {
                 path.display()
             )));
         };
-        if !same_stamp(&metadata, &fs::symlink_metadata(path)?) {
+        let relaxed = crate::volumes::is_network(path);
+        if !same_stamp(&metadata, &fs::symlink_metadata(path)?, relaxed) {
             return Err(changed("Target changed while being inspected"));
         }
-        Ok(Some(Self { nodes, contents }))
+        Ok(Some(Self {
+            nodes,
+            contents,
+            relaxed,
+        }))
     }
 
     pub(crate) fn digest(&self) -> Option<&str> {
@@ -219,13 +269,14 @@ impl Snapshot {
             (Contents::Link(left), Contents::Link(right)) => left == right,
             _ => false,
         };
+        let relaxed = self.relaxed || other.relaxed;
         contents
             && self.nodes.len() == other.nodes.len()
             && self.nodes.iter().all(|(path, metadata)| {
                 other
                     .nodes
                     .get(path)
-                    .is_some_and(|other| same_stamp(metadata, other))
+                    .is_some_and(|other| same_stamp(metadata, other, relaxed))
             })
     }
 }
@@ -237,7 +288,12 @@ pub(crate) fn matches(path: &Path, expected: Option<&Snapshot>) -> Result<bool> 
         let actual = Snapshot::directory(path)?;
         return Ok(
             same_entry(&expected.nodes[Path::new("")], &actual.nodes[Path::new("")])
-                && same_permissions(&expected.nodes[Path::new("")], &actual.nodes[Path::new("")]),
+                && (expected.relaxed
+                    || actual.relaxed
+                    || same_permissions(
+                        &expected.nodes[Path::new("")],
+                        &actual.nodes[Path::new("")],
+                    )),
         );
     }
     if expected.is_none() {
@@ -270,11 +326,32 @@ pub(crate) fn preflight(
     observations: &[(PathBuf, Option<Snapshot>)],
     anchors: &[(PathBuf, fs::Metadata)],
 ) -> Result<()> {
+    preflight_with(plans, observations, anchors, &[])
+}
+
+/// Whether `path` may be written on a network volume: only inside a project
+/// root the user consented for (0.8 phase 1). Everything else, the vault
+/// first, stays refused (0.7 item 32).
+fn refuse_network_outside(path: &Path, network: &[PathBuf]) -> Result<()> {
+    if network.iter().any(|root| path.starts_with(root)) {
+        return Ok(());
+    }
+    crate::volumes::refuse_network(path)
+}
+
+/// `preflight`, where the targets and staging folders inside the `network`
+/// roots (consented network projects) may be on a network volume.
+pub(crate) fn preflight_with(
+    plans: &[PlannedWrite],
+    observations: &[(PathBuf, Option<Snapshot>)],
+    anchors: &[(PathBuf, fs::Metadata)],
+    network: &[PathBuf],
+) -> Result<()> {
     // Before any write, and in previews: no target or staging folder on a
-    // network volume (0.7 item 32).
+    // network volume (0.7 item 32), but in a consented network project.
     for plan in plans {
-        crate::volumes::refuse_network(&plan.target)?;
-        crate::volumes::refuse_network(&plan.stage_parent)?;
+        refuse_network_outside(&plan.target, network)?;
+        refuse_network_outside(&plan.stage_parent, network)?;
     }
     for (path, expected) in anchors {
         index::validate_path(path)?;
@@ -300,6 +377,10 @@ pub(crate) fn preflight(
 
 struct PreparedWrite {
     plan: PlannedWrite,
+    /// The target is in a consented network project (0.8 phase 1): plain
+    /// fsync and checked renames where the volume refuses the full ones, and
+    /// every published node is read back.
+    network: bool,
     stage: PathBuf,
     identity: fs::Metadata,
     after: Option<Snapshot>,
@@ -314,6 +395,8 @@ pub(crate) struct ActivationTransaction {
     observations: Vec<(PathBuf, Option<Snapshot>)>,
     anchors: Vec<(PathBuf, fs::Metadata)>,
     created: Vec<(PathBuf, fs::Metadata)>,
+    /// Consented network project roots this transaction may write in.
+    network: Vec<PathBuf>,
     finished: bool,
 }
 
@@ -332,15 +415,33 @@ impl ActivationTransaction {
         anchors: Vec<(PathBuf, fs::Metadata)>,
         check_stage: &impl Fn(&Path, &Path) -> Result<()>,
     ) -> Result<Self> {
+        Self::prepare_network(plans, observations, anchors, check_stage, Vec::new())
+    }
+
+    /// `prepare_guarded`, allowed to write inside the consented network
+    /// project roots `network` (0.8 phase 1).
+    pub(crate) fn prepare_network(
+        plans: Vec<PlannedWrite>,
+        observations: Vec<(PathBuf, Option<Snapshot>)>,
+        anchors: Vec<(PathBuf, fs::Metadata)>,
+        check_stage: &impl Fn(&Path, &Path) -> Result<()>,
+        network: Vec<PathBuf>,
+    ) -> Result<Self> {
         let mut transaction = Self {
             writes: Vec::new(),
             observations,
             anchors,
             created: Vec::new(),
+            network,
             finished: false,
         };
         let result = (|| {
-            preflight(&plans, &transaction.observations, &transaction.anchors)?;
+            preflight_with(
+                &plans,
+                &transaction.observations,
+                &transaction.anchors,
+                &transaction.network,
+            )?;
             for mut plan in plans {
                 if !matches(&plan.target, plan.before.as_ref())? {
                     return Err(changed("Target changed after preflight"));
@@ -398,8 +499,14 @@ impl ActivationTransaction {
                     }
                 };
                 let identity = fs::symlink_metadata(&stage)?;
+                let network = transaction
+                    .network
+                    .iter()
+                    .any(|root| plan.target.starts_with(root))
+                    && crate::volumes::is_network(&plan.target);
                 transaction.writes.push(PreparedWrite {
                     plan,
+                    network,
                     stage,
                     identity,
                     after: None,
@@ -420,11 +527,13 @@ impl ActivationTransaction {
                         for entry in &payload.entries {
                             let path = index::validate_path(&new.join(&entry.relative))?;
                             if let Some(bytes) = &entry.bytes {
+                                // On a network volume every file is synced.
                                 write_tracked(
                                     &path,
                                     bytes,
                                     Some(&entry.permissions),
-                                    false,
+                                    last.network,
+                                    last.network,
                                     &mut last.partial_files,
                                 )?;
                             } else {
@@ -483,6 +592,7 @@ impl ActivationTransaction {
                             bytes,
                             permissions.as_ref(),
                             true,
+                            last.network,
                             &mut last.partial_files,
                         )?;
                     }
@@ -498,7 +608,8 @@ impl ActivationTransaction {
                 }
                 for (path, expected) in &last.partial_directories {
                     if !fs::symlink_metadata(path).is_ok_and(|actual| {
-                        same_entry(expected, &actual) && same_permissions(expected, &actual)
+                        same_entry(expected, &actual)
+                            && (last.network || same_permissions(expected, &actual))
                     }) {
                         return Err(changed("Staged directory was replaced or modified"));
                     }
@@ -630,7 +741,7 @@ impl ActivationTransaction {
                 {
                     return Err(changed("Owned directory gained contents; it was preserved"));
                 }
-                rename_exclusive(&write.plan.target, &write.stage.join("old"))?;
+                rename_exclusive(&write.plan.target, &write.stage.join("old"), write.network)?;
                 write.backed_up = true;
                 if !matches(&write.stage.join("old"), write.plan.before.as_ref())? {
                     return Err(changed(
@@ -646,8 +757,27 @@ impl ActivationTransaction {
             if !matches(&write.stage.join("new"), write.after.as_ref())? {
                 return Err(changed("Staged activation data changed"));
             }
-            rename_exclusive(&write.stage.join("new"), &write.plan.target)?;
+            let staged = write.stage.join("new");
+            if crate::volumes::fault("rename", &write.plan.target) {
+                return Err(rename_failure(&staged, &write.plan.target, disconnected()));
+            }
+            if let (true, Data::Link(destination)) = (write.network, &write.plan.data) {
+                // 0.8 review I3: on a network volume a link is made in place,
+                // which is exclusive there, instead of renamed. It is the
+                // staged one by its destination (`same_stamp`); the staged
+                // one is removed with the staging.
+                link_pinned(destination, &write.plan.target)?;
+            } else {
+                rename_exclusive(&staged, &write.plan.target, write.network)?;
+            }
             write.published = true;
+            if write.network {
+                // Saved where the volume allows (plain fsync), so the folder
+                // is synced and the node read back against what was written.
+                let parent = write.plan.target.parent().expect("target parent");
+                sync_directory(parent, true)?;
+                verify_published(&write.plan.target, write.after.as_ref())?;
+            }
             after(index)?;
         }
         self.verify()
@@ -697,7 +827,7 @@ impl ActivationTransaction {
         self.finished = true;
         let mut warnings = self.cleanup();
         for (path, metadata) in &self.created {
-            if let Some(identity) = anchor_identity(metadata) {
+            if let Some(identity) = path_identity(path, metadata) {
                 directories.push((path.clone(), identity));
             }
         }
@@ -729,13 +859,17 @@ impl ActivationTransaction {
             let write = &mut self.writes[index];
             if write.published
                 && matches(&write.plan.target, write.after.as_ref()).unwrap_or(false)
-                && (write.after.is_none() || remove_node(&write.plan.target).is_ok())
+                && write
+                    .after
+                    .as_ref()
+                    .is_none_or(|after| remove_pinned(&write.plan.target, after, true).is_ok())
             {
                 write.published = false;
             }
             if write.backed_up
                 && matches(&write.stage.join("old"), write.plan.before.as_ref()).unwrap_or(false)
-                && rename_exclusive(&write.stage.join("old"), &write.plan.target).is_ok()
+                && rename_exclusive(&write.stage.join("old"), &write.plan.target, write.network)
+                    .is_ok()
             {
                 write.backed_up = false;
             }
@@ -784,7 +918,7 @@ impl ActivationTransaction {
                         if matches(path, Some(expected)).unwrap_or(false)
                             || written_by_us(path, expected)
                         {
-                            let _ = fs::remove_file(path);
+                            let _ = remove_pinned(path, expected, true);
                         }
                     }
                     for (path, expected) in directories.into_iter().rev() {
@@ -804,15 +938,15 @@ impl ActivationTransaction {
                     ),
                 ] {
                     let path = write.stage.join(name);
-                    if removable && expected.is_some() && matches(&path, expected).unwrap_or(false)
+                    if let Some(snapshot) = expected
+                        && removable
+                        && matches(&path, expected).unwrap_or(false)
                     {
-                        if expected.is_some_and(|snapshot| {
-                            matches!(snapshot.contents, Contents::Directory)
-                        }) {
-                            let _ = fs::remove_dir(&path);
-                        } else {
-                            let _ = remove_node(&path);
-                        }
+                        // An owned folder only when empty; anything else
+                        // whole (0.8 re-review N5: through the folder opened
+                        // without following a link).
+                        let whole = !matches!(snapshot.contents, Contents::Directory);
+                        let _ = remove_pinned(&path, snapshot, whole);
                     }
                 }
                 if fs::remove_dir(&write.stage).is_ok() {
@@ -872,23 +1006,24 @@ fn write_tracked(
     bytes: &[u8],
     permissions: Option<&fs::Permissions>,
     sync: bool,
+    network: bool,
     owned: &mut Vec<(PathBuf, Snapshot)>,
 ) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
+    // R3-4: created relative to its folder, opened from `/` without
+    // following a link (as `remove_pinned` reaches it), so a link put in
+    // place of the staging folder or a folder above it after the checks
+    // does not move the file outside the project.
+    let (dir, name) =
+        pinned_parent(path).map_err(|error| Error::io_failure("create", path, error))?;
+    let mut file = dir
+        .create_new(name, 0o600)
         .map_err(|error| Error::io_failure("create", path, error))?;
     owned.push((
         path.into(),
         Snapshot {
             nodes: BTreeMap::from([(PathBuf::new(), file.metadata()?)]),
             contents: Contents::File(Vec::new()),
+            relaxed: network,
         },
     ));
     let snapshot = &mut owned.last_mut().expect("new owned file").1;
@@ -910,9 +1045,131 @@ fn write_tracked(
     }
     snapshot.nodes.insert(PathBuf::new(), file.metadata()?);
     if sync {
-        sync_file(&file).map_err(|error| Error::io_failure("fsync (F_FULLFSYNC)", path, error))?;
+        sync_checked(&file, path, network)?;
     }
     Ok(())
+}
+
+/// F_FULLFSYNC, or on a network volume that refuses it (ENOTSUP, as smbfs
+/// does) a plain fsync (0.8 phase 1). The error names the operation, the
+/// path and the system's error with its number.
+fn sync_checked(file: &fs::File, path: &Path, network: bool) -> Result<()> {
+    if crate::volumes::fault("sync", path) {
+        return Err(Error::io_failure("fsync", path, disconnected()));
+    }
+    match sync_file(file, path) {
+        Ok(()) => Ok(()),
+        Err(error) if network && unsupported(&error) => {
+            plain_fsync(file).map_err(|error| Error::io_failure("fsync", path, error))
+        }
+        Err(error) => Err(Error::io_failure("fsync (F_FULLFSYNC)", path, error)),
+    }
+}
+
+fn unsupported(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(45) || error.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// fsync(2) without F_FULLFSYNC: on macOS `File::sync_all` asks for
+/// F_FULLFSYNC, which a network volume refuses.
+fn plain_fsync(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn fsync(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // The descriptor is open for the lifetime of `file`.
+        if unsafe { fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Sync a folder after a rename in it, so the new entry is saved.
+fn sync_directory(path: &Path, network: bool) -> Result<()> {
+    let directory =
+        fs::File::open(path).map_err(|error| Error::io_failure("open folder", path, error))?;
+    sync_checked(&directory, path, network)
+}
+
+/// Read a node published on a network volume back and compare it with what
+/// was written: the bytes of a file, the BLAKE3 of a tree, a link's target,
+/// and each node's inode, type and size (0.8 phase 1).
+fn verify_published(target: &Path, expected: Option<&Snapshot>) -> Result<()> {
+    if crate::volumes::fault("reread", target) {
+        return Err(Error::io_failure("verify (re-read)", target, disconnected()));
+    }
+    let actual = Snapshot::read(target).map_err(|mut error| {
+        if error.code == "IO_ERROR" {
+            error.message = format!(
+                "verify (re-read) failed for {}: {}",
+                target.display(),
+                error.message
+            );
+        }
+        error
+    })?;
+    let same = !crate::volumes::fault("digest", target)
+        && match (&actual, expected) {
+            (Some(actual), Some(expected)) => actual.same(expected),
+            (None, None) => true,
+            _ => false,
+        };
+    if !same {
+        let mut error = Error::new(
+            "IO_ERROR",
+            format!(
+                "verify (re-read) failed for {}: what was read back does not match what was written",
+                target.display()
+            ),
+        );
+        error.reason_code = "IO_VERIFY_MISMATCH".into();
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The error a dropped SMB session gives (ENOTCONN, 57 on macOS); only the
+/// simulated faults of the debug builds use it (0.8 item N3).
+fn disconnected() -> std::io::Error {
+    std::io::Error::from_raw_os_error(57)
+}
+
+/// Debug builds and the .e2e build only (0.8 phase 1): a folder the tests
+/// report as smbfs (`KINANA_TEST_NETWORK_VOLUME`) refuses F_FULLFSYNC and
+/// exclusive renames with ENOTSUP, as the owner's SMB share did in the probe
+/// of 2026-12-04.
+fn simulated_unsupported(path: &Path) -> std::io::Result<()> {
+    if crate::volumes::simulated(path) {
+        return Err(std::io::Error::from_raw_os_error(45));
+    }
+    Ok(())
+}
+
+/// Debug builds and the .e2e build only: a node renamed on a folder the
+/// tests report as smbfs reports another mode afterwards, as the share
+/// reported 0770 for every renamed file, folder and symbolic link (the link's
+/// own mode, 0755 to 0770) in the probe and the SMB runs.
+fn simulated_mode_drift(path: &Path) {
+    #[cfg(target_os = "macos")]
+    if crate::volumes::simulated(path) {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            // lchmod(2): the link's own mode; the node it points to is not
+            // touched.
+            fn lchmod(path: *const std::ffi::c_char, mode: u16) -> std::ffi::c_int;
+        }
+        if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+            // The string is NUL-terminated and lives for the call.
+            unsafe { lchmod(path.as_ptr(), 0o770) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -923,7 +1180,8 @@ thread_local! {
     static SMB_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn sync_file(file: &fs::File) -> std::io::Result<()> {
+fn sync_file(file: &fs::File, path: &Path) -> std::io::Result<()> {
+    simulated_unsupported(path)?;
     #[cfg(all(test, unix))]
     if SMB_SYNC.with(|fault| fault.replace(false)) {
         use std::os::unix::fs::PermissionsExt;
@@ -933,6 +1191,7 @@ fn sync_file(file: &fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(test)]
 fn remove_node(path: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_dir() {
@@ -968,6 +1227,99 @@ fn remove_node(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Removes the node at `path`, checked against `expected`, relative to the
+/// folder holding it (0.8 re-review N5). The folder is opened from `/` one
+/// component at a time without following a link, the node in it must be the
+/// one `expected` read (its device and inode; for a link, a link whose
+/// destination, read through the folder, is exactly the one `expected`
+/// read: R3-4, on a network volume too), and it is removed
+/// through that descriptor: a folder by its contents first, each folder
+/// opened the same way, or only when empty unless `whole`. A link put in
+/// place of a folder on the way after the check is not followed, so nothing
+/// outside the project is removed. When the folder was moved away in the
+/// meantime the removal is reported as not done at `path`.
+fn remove_pinned(path: &Path, expected: &Snapshot, whole: bool) -> std::io::Result<()> {
+    use crate::pinned::Kind;
+    let replaced = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} was replaced before its removal", path.display()),
+        )
+    };
+    let (dir, name) = pinned_parent(path)?;
+    let root = &expected.nodes[Path::new("")];
+    let child = match dir.kind_at(name)? {
+        None => return Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        Some(Kind::Link) if root.file_type().is_symlink() => {
+            // R3-4 (owner 2026-12-05): a link is removed only while it
+            // points, exactly as written, to the destination it was made
+            // with (the vault folder for an activation). Read through the
+            // folder's descriptor, on a network volume as well: a relaxed
+            // snapshot judges any link the same by its metadata.
+            let destination = expected.link().ok_or_else(replaced)?;
+            if dir.read_link_at(name)? != destination {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} was replaced or points elsewhere than {} before its removal; it was preserved",
+                        path.display(),
+                        destination.display()
+                    ),
+                ));
+            }
+            None
+        }
+        Some(Kind::Directory) if root.is_dir() => {
+            let child = dir.dir(name)?.ok_or_else(replaced)?;
+            if !same_entry(root, &child.metadata()?) {
+                return Err(replaced());
+            }
+            Some(child)
+        }
+        Some(Kind::File) if root.is_file() && same_node(&dir, name, root)? => None,
+        Some(_) => return Err(replaced()),
+    };
+    crate::volumes::removal_race(path);
+    match child {
+        Some(child) => {
+            if whole {
+                child.remove_contents()?;
+            }
+            dir.remove_dir(name)?;
+        }
+        None => dir.unlink(name)?,
+    }
+    if !still_in_place(&dir, path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the folder holding {} was replaced during its removal",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `name` in `dir` is the node `expected` describes (device and
+/// inode), a link not followed.
+fn same_node(
+    dir: &crate::pinned::Dir,
+    name: &std::ffi::OsStr,
+    expected: &fs::Metadata,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(dir.identity_at(name)? == Some((expected.dev(), expected.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, name, expected);
+        Ok(false)
+    }
+}
+
 #[cfg(unix)]
 fn create_link(target: &Path, path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, path)
@@ -981,21 +1333,187 @@ fn create_link(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-fn rename_exclusive(source: &Path, target: &Path) -> Result<()> {
-    crate::safe_rename::rename_no_replace(source, target).map_err(|error| {
+/// An exclusive rename. On a network volume that refuses it (ENOTSUP, as
+/// smbfs does; 0.8 phase 1) the publication of [`rename_pinned`]. The user
+/// consented to this weaker saving for the project.
+fn rename_exclusive(source: &Path, target: &Path, network: bool) -> Result<()> {
+    simulated_unsupported(target)
+        .and_then(|()| crate::safe_rename::rename_no_replace(source, target))
+        .or_else(|error| {
+            if !(network && unsupported(&error)) {
+                return Err(error);
+            }
+            rename_pinned(source, target)
+        })
+        .inspect(|()| simulated_mode_drift(target))
+        .map_err(|error| {
         if matches!(
             error.kind(),
             std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::InvalidInput
         ) {
             changed(format!("Exclusive activation publication refused: {error}"))
         } else {
+            rename_failure(source, target, error)
+        }
+    })
+}
+
+/// The folder holding `path`, opened from `/` one component at a time
+/// without following a link (as [`crate::pinned`] reads a skill), and the
+/// name of `path` in it.
+fn pinned_parent(path: &Path) -> std::io::Result<(crate::pinned::Dir, &std::ffi::OsStr)> {
+    let refused = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "a folder on the way to {} is a symbolic link or missing",
+                path.display()
+            ),
+        )
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(refused());
+    };
+    let dir = crate::pinned::Dir::open(parent)?.ok_or_else(refused)?;
+    Ok((dir, name))
+}
+
+/// A publication on a network volume that refuses an exclusive rename (0.8
+/// review I3), with the smallest window the volume allows. Both folders are
+/// opened first without following a link and every step is taken relative
+/// to them, so a link put in place of either folder afterwards is not
+/// followed. A file is published as a second hard link, which fails when
+/// anything is at `target`, and its staged name removed. A folder, a link,
+/// or a file on a share that refuses hard links is renamed after a check
+/// that nothing is at `target`: a folder never replaces a file or a
+/// non-empty folder, so between the check and the rename only a file (where
+/// hard links are refused) or an empty folder put there could be replaced.
+/// When the folder holding `target` was moved away in the meantime, the
+/// publication is undone through the same descriptors and refused.
+fn rename_pinned(source: &Path, target: &Path) -> std::io::Result<()> {
+    use crate::pinned::Kind;
+    let (source_dir, source_name) = pinned_parent(source)?;
+    let (target_dir, target_name) = pinned_parent(target)?;
+    let kind = source_dir
+        .kind_at(source_name)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    crate::volumes::early_race(target);
+    if target_dir.kind_at(target_name)?.is_some() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    crate::volumes::race(target);
+    let linked = kind == Kind::File
+        && match if crate::volumes::hard_links_refused(target) {
+            Err(std::io::Error::from_raw_os_error(1))
+        } else {
+            source_dir.link_to(source_name, &target_dir, target_name)
+        } {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(error);
+            }
+            // Hard links refused by the share: the rename below.
+            Err(_) => false,
+        };
+    if linked {
+        source_dir.unlink(source_name)?;
+    } else {
+        source_dir
+            .rename_to(source_name, &target_dir, target_name)
+            .map_err(occupied)?;
+    }
+    if !still_in_place(&target_dir, target) {
+        return Err(undo_moved(&source_dir, source_name, &target_dir, target_name, target));
+    }
+    Ok(())
+}
+
+/// Whether `dir`, opened as the folder holding `path`, is still the one
+/// reached at that path without following a link.
+fn still_in_place(dir: &crate::pinned::Dir, path: &Path) -> bool {
+    matches!(pinned_parent(path), Ok((now, _)) if now.same_as(dir).unwrap_or(false))
+}
+
+/// The folder holding `target` was moved away while it was published into
+/// it: the node goes back to its staged name, through the descriptors.
+fn undo_moved(
+    source_dir: &crate::pinned::Dir,
+    source_name: &std::ffi::OsStr,
+    target_dir: &crate::pinned::Dir,
+    target_name: &std::ffi::OsStr,
+    target: &Path,
+) -> std::io::Error {
+    let undone = target_dir.rename_to(target_name, source_dir, source_name);
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "the folder holding {} was replaced during publication{}",
+            target.display(),
+            if undone.is_ok() {
+                "; the publication was undone"
+            } else {
+                ""
+            }
+        ),
+    )
+}
+
+/// Something at the target when a rename on a network volume ran: a
+/// folder refused over a non-empty folder or a file, or a file over a
+/// folder. Named as a node in the way, not as a failed write.
+fn occupied(error: std::io::Error) -> std::io::Error {
+    const EEXIST: i32 = 17;
+    const ENOTDIR: i32 = 20;
+    const EISDIR: i32 = 21;
+    #[cfg(target_os = "macos")]
+    const ENOTEMPTY: i32 = 66;
+    #[cfg(not(target_os = "macos"))]
+    const ENOTEMPTY: i32 = 39;
+    match error.raw_os_error() {
+        Some(EEXIST | ENOTDIR | EISDIR | ENOTEMPTY) => {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, error)
+        }
+        _ => error,
+    }
+}
+
+/// A symbolic link published on a network volume (0.8 review I3): made in
+/// place, in the folder opened without following a link, so it fails when
+/// anything is at `target` instead of replacing it.
+fn link_pinned(destination: &Path, target: &Path) -> Result<()> {
+    let (dir, name) = pinned_parent(target).map_err(|error| {
+        changed(format!("Exclusive activation publication refused: {error}"))
+    })?;
+    crate::volumes::early_race(target);
+    crate::volumes::race(target);
+    dir.symlink(destination, name).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            changed(format!("Exclusive activation publication refused: {error}"))
+        } else {
             Error::io_failure(
-                &format!("exclusive rename to {}", target.display()),
-                source,
+                &format!("symbolic link at {}", target.display()),
+                target,
                 error,
             )
         }
-    })
+    })?;
+    if !still_in_place(&dir, target) {
+        let _ = dir.unlink(name);
+        return Err(changed(format!(
+            "Exclusive activation publication refused: the folder holding {} was replaced during publication; the publication was undone",
+            target.display()
+        )));
+    }
+    simulated_mode_drift(target);
+    Ok(())
+}
+
+fn rename_failure(source: &Path, target: &Path, error: std::io::Error) -> Error {
+    Error::io_failure(
+        &format!("exclusive rename to {}", target.display()),
+        source,
+        error,
+    )
 }
 
 pub(crate) fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
@@ -1009,7 +1527,20 @@ pub(crate) fn same_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         left.file_type() == right.file_type() && left.created().ok() == right.created().ok()
     }
 }
-fn same_stamp(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+fn same_stamp(left: &fs::Metadata, right: &fs::Metadata, relaxed: bool) -> bool {
+    if relaxed {
+        // A symbolic link on a network volume is made in place, not renamed
+        // from its staging (0.8 review I3): any link is the same one; its
+        // destination is compared with the contents.
+        if left.file_type().is_symlink() && right.file_type().is_symlink() {
+            return true;
+        }
+        // A network volume: the same node of the same type and, for a file,
+        // size; the share's mode and time are not stable (0.8 phase 1).
+        return same_entry(left, right)
+            && left.file_type() == right.file_type()
+            && (!left.is_file() || left.len() == right.len());
+    }
     same_entry(left, right)
         && left.len() == right.len()
         && left.modified().ok() == right.modified().ok()
@@ -1215,7 +1746,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::create_dir(&target).unwrap();
         let identity = fs::metadata(&target).unwrap();
-        assert!(rename_exclusive(&source, &target).is_err());
+        assert!(rename_exclusive(&source, &target, false).is_err());
         assert!(source.is_dir());
         assert!(same_entry(&identity, &fs::metadata(&target).unwrap()));
     }
@@ -1582,5 +2113,175 @@ mod tests {
                 & 0o777,
             0o555
         );
+    }
+
+    /// R3-4 (owner 2026-12-05): a linked activation as `activate` makes it,
+    /// a link in the project's skills folder to a generated folder of the
+    /// vault (its absolute path), with the snapshot taken of it before
+    /// publication. Returns the link, the vault folder, a folder elsewhere,
+    /// and the snapshot.
+    #[cfg(unix)]
+    fn linked_activation(temp: &Temp) -> (PathBuf, PathBuf, PathBuf, Snapshot) {
+        let vault = temp.0.join("vault/generated/item");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(vault.join("SKILL.md"), "vault bytes").unwrap();
+        let elsewhere = temp.0.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep"), "foreign bytes").unwrap();
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        let link = parent.join("item");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let expected = Snapshot::read(&link).unwrap().unwrap();
+        assert_eq!(expected.link(), Some(vault.as_path()));
+        (link, vault, elsewhere, expected)
+    }
+
+    /// R3-4: the link pointing to the vault at the path it was made with is
+    /// removed, and the vault folder it points to is left whole.
+    #[cfg(unix)]
+    #[test]
+    fn remove_pinned_removes_a_link_to_the_expected_vault_path() {
+        let temp = Temp::new();
+        let (link, vault, _, expected) = linked_activation(&temp);
+        remove_pinned(&link, &expected, true).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            fs::read_to_string(vault.join("SKILL.md")).unwrap(),
+            "vault bytes"
+        );
+    }
+
+    /// R3-4: the link was replaced, after the caller's check, by a link of
+    /// the same name to another absolute path. It is refused, named as
+    /// pointing elsewhere, and left in place with what it points to.
+    #[cfg(unix)]
+    #[test]
+    fn remove_pinned_refuses_a_link_retargeted_to_another_path() {
+        let temp = Temp::new();
+        let (link, _, elsewhere, expected) = linked_activation(&temp);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        let error = remove_pinned(&link, &expected, true).unwrap_err();
+        assert!(error.to_string().contains("points elsewhere"), "{error}");
+        assert_eq!(fs::read_link(&link).unwrap(), elsewhere);
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("keep")).unwrap(),
+            "foreign bytes"
+        );
+    }
+
+    /// R3-4: a relative link is never the expected path. One that resolves
+    /// elsewhere is refused, and so is one that resolves to the vault folder
+    /// itself by another spelling: only the exact path the link was made
+    /// with is removed.
+    #[cfg(unix)]
+    #[test]
+    fn remove_pinned_refuses_a_link_retargeted_to_a_relative_path() {
+        let temp = Temp::new();
+        let (link, vault, elsewhere, expected) = linked_activation(&temp);
+        for relative in ["../../../elsewhere", "../../../vault/generated/item"] {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(relative, &link).unwrap();
+            assert!(remove_pinned(&link, &expected, true).is_err(), "{relative}");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(relative));
+        }
+        assert!(fs::metadata(&link).unwrap().is_dir());
+        assert_eq!(
+            fs::read_to_string(vault.join("SKILL.md")).unwrap(),
+            "vault bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("keep")).unwrap(),
+            "foreign bytes"
+        );
+    }
+
+    /// R3-4: the link was replaced by a regular file, then by a folder with
+    /// contents: neither is removed (the kind check before R3-4 already
+    /// refused these; kept here so every case has a test).
+    #[cfg(unix)]
+    #[test]
+    fn remove_pinned_refuses_a_link_replaced_by_a_file_or_a_folder() {
+        let temp = Temp::new();
+        let (link, _, _, expected) = linked_activation(&temp);
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "foreign file").unwrap();
+        assert!(remove_pinned(&link, &expected, true).is_err());
+        assert_eq!(fs::read_to_string(&link).unwrap(), "foreign file");
+        fs::remove_file(&link).unwrap();
+        fs::create_dir(&link).unwrap();
+        fs::write(link.join("keep"), "foreign folder").unwrap();
+        assert!(remove_pinned(&link, &expected, true).is_err());
+        assert_eq!(
+            fs::read_to_string(link.join("keep")).unwrap(),
+            "foreign folder"
+        );
+    }
+
+    /// R3-4 on a network volume (0.8 phase 1): the snapshot is relaxed, so
+    /// any link has the same metadata as another (`same_stamp`). The
+    /// destination is still checked: a retargeted link is refused, absolute
+    /// or relative, and the link to the vault path is removed.
+    #[cfg(unix)]
+    #[test]
+    fn remove_pinned_checks_the_destination_on_a_network_volume_too() {
+        let temp = Temp::new();
+        let (link, vault, elsewhere, mut expected) = linked_activation(&temp);
+        expected.relaxed = true;
+        for other in [elsewhere.as_path(), Path::new("../../../elsewhere")] {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(other, &link).unwrap();
+            assert!(
+                remove_pinned(&link, &expected, true).is_err(),
+                "{}",
+                other.display()
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), other);
+        }
+        // Made again in place, as a network publication makes it: another
+        // inode, the expected destination.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        remove_pinned(&link, &expected, true).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("keep")).unwrap(),
+            "foreign bytes"
+        );
+    }
+
+    /// R3-4: the staging folder is replaced by a link to a folder outside
+    /// the project after it was made and checked (here through the stage
+    /// check the caller passes), before the staged file is created in it.
+    /// The file is not created through the link: the preparation is refused
+    /// and the folder outside stays empty.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_is_not_created_through_a_link_put_in_place_of_its_folder() {
+        let temp = Temp::new();
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        let outside = temp.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let result = ActivationTransaction::prepare_guarded(
+            vec![file(parent.join("item"), parent.clone(), "staged bytes")],
+            vec![],
+            vec![],
+            &|_, stage| {
+                let mut moved = stage.as_os_str().to_owned();
+                moved.push(".moved");
+                fs::rename(stage, &moved)?;
+                std::os::unix::fs::symlink(&outside, stage)?;
+                Ok(())
+            },
+        );
+        let left = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert!(left.is_empty(), "created outside the project: {left:?}");
+        let error = result.err().expect("the redirected creation was refused");
+        assert!(error.message.contains("symbolic link"), "{}", error.message);
     }
 }

@@ -641,6 +641,8 @@ fn a_claude_or_auto_desktop_confirmation_binds_the_text_sent_and_the_approval_se
         let f = Fixture::new(true);
         f.s.seed("peer", "Peer review", "other");
         gitlog::commit(&f.s.vault, "Add an overlap candidate").unwrap();
+        // Owner 2026-12-05: off by default; this test binds it turned on.
+        support::automatic_approval(&f.s.vault);
         f.pi("ok");
         // Every start of Claude is recorded; it never classifies here.
         let started = f.s.root.join("claude-started");
@@ -1797,6 +1799,100 @@ fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
     assert!(report.committed);
 }
 
+/// A fixture with a second skill `zz`, whose Claude records each start in
+/// `claude-started` from the moment this returns.
+fn two_skills_with_claude_recorded(f: &Fixture) -> PathBuf {
+    let source = f.s.root.join("source-zz");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: zz\ndescription: Write release notes\n---\n# Body\n",
+    )
+    .unwrap();
+    assert!(
+        f.s.run(&["add", source.to_str().unwrap(), "--json"])
+            .status
+            .success()
+    );
+    f.s.root.join("claude-started")
+}
+
+fn record_claude_starts(f: &Fixture, started: &Path) {
+    write_script(
+        &f.bin.join("claude"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+            started.display()
+        ),
+    );
+}
+
+/// 02 in the CLI (owner, 2026-12-02, for 0.8: «الرمز يحمل اسم الوكيل»). The
+/// token of the PI_CONFIRMATION_REQUIRED stop names Pi, and `classify
+/// --confirm` with it resumes the remaining skills through Pi, as the
+/// window's approval does: Claude is not started again.
+#[test]
+fn item02_cli_confirm_with_the_stop_token_resumes_through_pi_without_starting_claude() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    let started = two_skills_with_claude_recorded(&f);
+    let (code, report) = f.run(&["classify", "--all", "--yes"]);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["stopped"]["reason_code"], "PI_CONFIRMATION_REQUIRED");
+    assert_eq!(report["stopped"]["remaining"], json!(["ui", "zz"]));
+    let token = report["pi_confirmation"]["token"].as_str().unwrap();
+    assert!(token.starts_with("pc3.pi."), "{token}");
+    assert!(f.calls().is_empty());
+    record_claude_starts(&f, &started);
+    let (code, report) = f.run(&["classify", "ui", "zz", "--yes", "--confirm", token]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(
+        !started.exists(),
+        "Claude was started in a CLI resume approved for Pi: {}",
+        fs::read_to_string(&started).unwrap_or_default()
+    );
+    assert_eq!(
+        report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["id"].as_str().unwrap(), item["classified_by"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [("ui", "pi"), ("zz", "pi")]
+    );
+    assert_eq!(report["committed"], true);
+    assert_eq!(f.prompts(), 2, "Pi classifies each remaining skill once");
+}
+
+/// 02, negative: the preview's token names `auto` (Pi only if Claude does
+/// not classify), so it still tries Claude first; and the agent is bound,
+/// not only written: the stop's token renamed to `auto` is refused.
+#[test]
+fn item02_negative_the_preview_token_names_auto_and_still_starts_claude_first() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    let started = two_skills_with_claude_recorded(&f);
+    let (code, preview) = f.run(&["classify", "ui", "zz", "--dry-run"]);
+    assert_eq!(code, Some(0), "{preview}");
+    let token = preview["pi_confirmation"]["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("pc3.auto."), "{token}");
+    let (code, stop) = f.run(&["classify", "ui", "zz", "--yes"]);
+    assert_eq!(code, Some(2), "{stop}");
+    let renamed = stop["pi_confirmation"]["token"]
+        .as_str()
+        .unwrap()
+        .replacen("pc3.pi.", "pc3.auto.", 1);
+    let (code, refused) = f.run(&["classify", "ui", "zz", "--yes", "--confirm", &renamed]);
+    assert_eq!(code, Some(2), "{refused}");
+    assert_eq!(refused["error"]["code"], "PI_CONFIRMATION_CHANGED", "{refused}");
+    assert!(f.calls().is_empty());
+    record_claude_starts(&f, &started);
+    let (code, report) = f.run(&["classify", "ui", "zz", "--yes", "--confirm", &token]);
+    assert_eq!(code, Some(0), "{report}");
+    assert!(started.exists(), "auto tries Claude first");
+    assert_eq!(report["items"][0]["classified_by"], "pi");
+}
+
 /// Owner, 2026-11-19, item 2: the Pi confirmation binds `--full` and what
 /// each skill would send to Pi, like Claude's confirmed estimate. A token
 /// from a shorter preview, or from before the skill changed, is refused
@@ -2249,17 +2345,28 @@ fn auto_without_claude_uses_pi_after_the_confirmation() {
             "{mode}: Pi started before the confirmation"
         );
         assert_eq!(snapshot(&f.s.vault), before);
-        let token = report["pi_confirmation"]["token"]
+        let mut token = report["pi_confirmation"]["token"]
             .as_str()
             .unwrap()
             .to_owned();
+        if mode != "ok" {
+            // 02 in the CLI (0.8): the stop's token resumes through Pi
+            // alone, where a twice-invalid answer skips the skill. The
+            // preview's token keeps `auto`'s order: Claude, then Pi.
+            token = f.run(&["classify", "ui", "--dry-run"]).1["pi_confirmation"]["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
         let (code, report) = f.run(&["classify", "ui", "--confirm", &token]);
         assert!(report.get("fallback_reason").is_none(), "{mode}: {report}");
         if mode == "ok" {
             assert_eq!(code, Some(0), "{report}");
             assert_eq!(report["items"][0]["classified_by"], "pi");
+            // 02 in the CLI (0.8): the stop's token resumes through Pi
+            // alone, so Claude is not looked for again and adds no reason.
             assert!(
-                report["items"][0]["warnings"]
+                !report["items"][0]["warnings"]
                     .as_array()
                     .unwrap()
                     .iter()

@@ -216,6 +216,40 @@ def system_summary(entries):
             "latest_change": iso(latest) if latest else None}
 
 
+def live_fingerprints(account, system_roots):
+    """What the live release check (release-isolation.mjs on the signed app)
+    records before and after its run, with this runner's definitions: the
+    strict fingerprints, the regular app's cache metadata, the metadata of
+    Codex's ~/.codex/skills/.system and whether each .e2e path exists."""
+    protected = protected_roots(account, system_roots)
+    caches = app_cache_roots(account, system_roots[0])
+    e2e = (set(app_paths(account, TEST_ID)) | {folder / TEST_ID for folder in system_roots}
+           | darwin_paths(system_roots, TEST_ID))
+    return {"strict": fingerprints(protected - caches, frozenset({account / CODEX_SYSTEM})),
+            "caches_metadata": {str(root): system_summary(system_metadata(root)) for root in sorted(caches)},
+            "codex_system": system_summary(system_metadata(account / CODEX_SYSTEM)),
+            "e2e_paths": {str(path): "present" if exists(path) else "absent" for path in sorted(e2e)}}
+
+
+# What a summary says about the folder. `recorded_at` is when it was read and
+# differs between any two readings, so it is never compared (0.8 backlog,
+# owner 2026-12-03: codex_system_changed said true with the content unchanged).
+SUMMARY_CONTENT = ("status", "entries", "files", "bytes", "latest_change")
+
+
+def summary_content(summary):
+    return None if summary is None else {key: summary.get(key) for key in SUMMARY_CONTENT}
+
+
+def live_compare(before, after):
+    def diff(key, view=lambda value: value):
+        return sorted(path for path in before[key].keys() | after[key].keys()
+                      if view(before[key].get(path)) != view(after[key].get(path)))
+    return {"strict_changed": diff("strict"),
+            "cache_metadata_changed": diff("caches_metadata", summary_content),
+            "codex_system_changed": summary_content(before["codex_system"]) != summary_content(after["codex_system"]),
+            "e2e_paths_changed": diff("e2e_paths")}
+
 def metadata_record(path, before, after, before_summary, after_summary):
     """A location compared by metadata only. When it was removed the time of the
     change is unknown; the window between the two readings is recorded."""
@@ -390,15 +424,33 @@ class DarwinE2E:
         return darwin_e2e_cleanup(self.roots, self.bundle, self.before)
 
 
+def refuse_existing_e2e_data(account):
+    """The .e2e app's ~/Library paths must be absent when a session starts:
+    what is there at the end is then the session's own."""
+    for path in sorted(set(app_paths(account, TEST_ID))):
+        if exists(path):
+            raise RuntimeError(f"Pre-existing .e2e data would make verification ambiguous: {path}")
+
+
+def archive_library_e2e(account, archived):
+    """Moves the .e2e app's ~/Library paths into `archived` (the session's own
+    folder) and returns them relative to ~/Library."""
+    moved = []
+    for path in sorted(set(app_paths(account, TEST_ID))):
+        if exists(path):
+            target = archived / path.relative_to(account / "Library")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(target))
+            moved.append(str(path.relative_to(account / "Library")))
+    return moved
+
 def run(args):
     account = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     system_roots = tuple(darwin_root("DARWIN_USER_" + suffix) for suffix in ("CACHE_DIR", "TEMP_DIR"))
     if os.getuid() == 0:
         raise RuntimeError("Run the isolation verifier as the current non-root account")
     allowed = set(app_paths(account, TEST_ID))
-    for path in sorted(allowed):
-        if exists(path):
-            raise RuntimeError(f"Pre-existing .e2e data would make verification ambiguous: {path}")
+    refuse_existing_e2e_data(account)
 
     name, signature = verify_app(args.app)
     protected = protected_roots(account, system_roots)
@@ -537,13 +589,7 @@ def run(args):
             if any(Path(item).is_relative_to(path) for path in protected)
         })
 
-        archived = run_root / "macos-data"
-        for path in sorted(set(app_paths(account, TEST_ID))):
-            if exists(path):
-                target = archived / path.relative_to(account / "Library")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(path), str(target))
-                report["archived"].append(str(path.relative_to(account / "Library")))
+        report["archived"].extend(archive_library_e2e(account, run_root / "macos-data"))
         report["darwin_e2e_cleanup"], report["darwin_e2e_kept"] = darwin.cleanup()
         report["darwin_e2e_remaining"] = sorted(map(str, darwin_paths(system_roots, TEST_ID)))
         if any(exists(path) for path in app_paths(account, TEST_ID)):

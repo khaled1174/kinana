@@ -440,7 +440,8 @@ fn patched(bytes: &[u8], update: &SkillMetadata) -> Result<Vec<u8>> {
             let mut stored = toml::Value::try_from(proposal)?;
             let mut dimensions = toml::map::Map::new();
             if let Some(table) = stored.as_table_mut() {
-                for key in ["stack", "stage", "category_reason"] {
+                // KIN-27: the quotes too, which the 0.7 beta ignores there.
+                for key in ["stack", "stage", "category_reason", "description_support"] {
                     if let Some(values) = table.remove(key) {
                         dimensions.insert(key.into(), values);
                     }

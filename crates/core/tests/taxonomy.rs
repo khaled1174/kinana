@@ -202,7 +202,7 @@ fn the_displayed_prompt_is_the_request_with_its_placeholders_replaced() {
     let preview = agent_runner::prompt_preview_for(&config, PROMPT_VERSION).unwrap();
     assert_eq!(preview.prompt_version, PROMPT_VERSION);
     assert!(preview.definitions_sent);
-    assert!(preview.template_hash.starts_with("p2."));
+    assert!(preview.template_hash.starts_with("p4."));
     assert!(
         preview
             .text
@@ -246,8 +246,9 @@ fn the_displayed_prompt_is_the_request_with_its_placeholders_replaced() {
     );
 }
 
-/// Owner decision, 2026-11-18: the product sends template 1 until the
-/// evaluation gate passes. The definitions are saved but not sent.
+/// Owner decision, 2026-11-18: the product sends the names-only template
+/// (1, and 3 since 0.8) until the evaluation gate passes. The definitions are
+/// saved but not sent.
 #[test]
 fn the_product_sends_template_one_until_the_evaluation_passes() {
     assert_eq!(PRODUCT_PROMPT_VERSION, PROMPT_VERSION_NAMES_ONLY);
@@ -263,7 +264,7 @@ fn the_product_sends_template_one_until_the_evaluation_passes() {
     let preview = agent_runner::prompt_preview(&config).unwrap();
     assert_eq!(preview.prompt_version, PROMPT_VERSION_NAMES_ONLY);
     assert!(!preview.definitions_sent);
-    assert!(preview.template_hash.starts_with("p1."));
+    assert!(preview.template_hash.starts_with("p3."));
     assert!(!preview.text.contains("<taxonomy-guide>"));
     assert!(!preview.text.contains("layout and color decisions"));
     // The names and the reason field are part of template 1 as well.
@@ -386,6 +387,7 @@ fn proposal() -> ClassificationProposal {
         overlaps_with: vec![],
         confidence: 0.8,
         category_reason: "The output is visual layout decisions.".into(),
+        description_support: Vec::new(),
     }
 }
 
@@ -428,7 +430,7 @@ fn the_reason_and_template_version_follow_the_classification_they_were_written_f
     );
     assert_eq!(
         stored["classification_context"]["prompt_version"].as_integer(),
-        Some(2)
+        Some(i64::from(PROMPT_VERSION))
     );
     let metadata = edit::read_metadata(&f.vault, "alpha")?;
     assert_eq!(
@@ -587,4 +589,73 @@ fn invisible_and_separator_characters_are_refused() {
             "{text:?}"
         );
     }
+}
+
+/// KIN-27 (0.8): templates 1 and 2 were replaced by 3 and 4, which ask for
+/// `description_support`. Their text, rendered with the default settings, is
+/// kept in `agent_runner/superseded/` and can no longer be shown or sent.
+#[test]
+fn the_templates_before_the_quotes_are_kept_as_superseded_and_not_sent() {
+    let config = BoxConfig::default();
+    for (version, kept) in [
+        (1, include_str!("../src/agent_runner/superseded/prompt-v1.txt")),
+        (2, include_str!("../src/agent_runner/superseded/prompt-v2.txt")),
+    ] {
+        assert!(agent_runner::SUPERSEDED_PROMPT_VERSIONS.contains(&version));
+        assert!(kept.contains("Return only the eleven JSON fields"));
+        assert!(!kept.contains("description_support"));
+        assert_eq!(
+            agent_runner::prompt_preview_for(&config, version)
+                .unwrap_err()
+                .code,
+            "INVALID_PROMPT_VERSION"
+        );
+    }
+    for version in [PROMPT_VERSION, PROMPT_VERSION_NAMES_ONLY] {
+        let text = agent_runner::prompt_preview_for(&config, version).unwrap().text;
+        assert!(text.contains("Return only the twelve JSON fields"));
+        assert!(text.contains("description_support"));
+    }
+}
+
+/// KIN-27: the quotes of a waiting proposal sit in `[proposal_dimensions]`,
+/// never in `[proposal]`, whose unknown keys every beta rejects; they are
+/// read back with the proposal, and gone with it.
+#[test]
+fn the_quotes_of_a_proposal_are_stored_beside_it_and_read_back() -> Result<()> {
+    let f = Fixture::new();
+    f.skill("alpha")?;
+    let claim = kinana_core::SupportClaim {
+        sentence: "Review screen layouts before shipping.".into(),
+        file: "SKILL.md".into(),
+        quote: "Review the layout of a screen".into(),
+    };
+    let mut metadata = edit::read_metadata(&f.vault, "alpha")?;
+    let mut with_quotes = proposal();
+    with_quotes.description_support = vec![claim.clone()];
+    metadata.proposal = Some(with_quotes);
+    edit::apply(
+        &f.vault,
+        &BTreeMap::from([("alpha".to_string(), metadata)]),
+        "Proposal with quotes",
+        false,
+    )?;
+    let path = f.vault.root.join("meta/alpha.toml");
+    let stored: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
+    assert!(stored["proposal"].get("description_support").is_none());
+    let kept = &stored["proposal_dimensions"]["description_support"][0];
+    assert_eq!(kept["quote"].as_str(), Some(claim.quote.as_str()));
+    let read = edit::read_metadata(&f.vault, "alpha")?;
+    assert_eq!(read.proposal.unwrap().description_support, vec![claim]);
+    // Without the proposal, the quotes are gone too.
+    let mut metadata = edit::read_metadata(&f.vault, "alpha")?;
+    metadata.proposal = None;
+    edit::apply(
+        &f.vault,
+        &BTreeMap::from([("alpha".to_string(), metadata)]),
+        "No proposal",
+        false,
+    )?;
+    assert!(!fs::read_to_string(&path)?.contains("description_support"));
+    Ok(())
 }

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, asError, type CoreError, type HealthAgent, type HealthLineRemoval, type HealthLinePreview, type HealthLineStatus, type HealthOffPreview } from "../bridge";
 import type { Text } from "../i18n";
 import { fill, healthText } from "../health-i18n";
-import { LOAD_AGENTS, levelAction } from "../lib/skill-health";
+import { LOAD_AGENTS, errorAfterProjectChange, levelAction, raiseState } from "../lib/skill-health";
 import { agentsMdRefused, codeParts, consentFacts, lineView, offLine, offSteps, type OffLine } from "../lib/health-line";
 import { visibleName } from "../lib/paths";
 import { reasonText } from "../reasons";
@@ -21,7 +21,7 @@ function FullPath({path,testId}:{path:string;testId?:string}){return <bdi dir="l
  * Raising needs the consent dialog; lowering shows the reports it removes.
  * 0.7: for Claude at level 1, Kinana's line in CLAUDE.local.md, a separate
  * option with its own consent dialog; lowering offers to remove it. */
-export function ProjectHealth({project,t}:{project:string;t:Text}){
+export function ProjectHealth({project,registered,changes,t}:{project:string;registered:boolean;changes:number;t:Text}){
  const h=healthText(t.locale);
  const [levels,setLevels]=useState<Record<string,number>>({});const [revision,setRevision]=useState(0);
  const [consent,setConsent]=useState<HealthAgent|null>(null);const [off,setOff]=useState<HealthOffPreview|null>(null);
@@ -33,6 +33,10 @@ export function ProjectHealth({project,t}:{project:string;t:Text}){
   // The line's status is read on its own, so a damaged record never hides the levels.
   void api.healthLineStatus(project,"claude").then(status=>{if(active)setLine(status);}).catch(e=>{if(active){setLine(null);setError(asError(e));}});
   return()=>{active=false;};},[project,revision]);
+ // KIN-26: a successful change in the project (counted by the projects
+ // screen) or its registration clears the PROJECT_NOT_REGISTERED notice.
+ useEffect(()=>{setError(errorAfterProjectChange);},[changes,registered]);
+ const raise=raiseState({registered,busy},t.locale);
  async function run(action:()=>Promise<unknown>){setBusy(true);setError(null);try{await action();}catch(e){const failure=asError(e);setError(failure.code==="PROJECT_NOT_REGISTERED"?{...failure,message:h.notRegistered}:failure);}finally{setBusy(false);setRevision(r=>r+1);}}
  async function preview<T>(load:()=>Promise<T>,show:(value:T)=>void){setBusy(true);setError(null);try{show(await load());}catch(e){setError(asError(e));}finally{setBusy(false);}}
  async function lower(agent:HealthAgent){
@@ -53,9 +57,10 @@ export function ProjectHealth({project,t}:{project:string;t:Text}){
   <div className="project-section-title"><h3>{h.level}</h3></div>
   <p className="project-help">{h.levelHelp}</p>
   {error&&<ErrorNotice error={error} t={t}/>}
+  {raise.why&&<p className="project-help" data-testid="health-not-registered">{raise.why}</p>}
   <ul className="health-levels">{LOAD_AGENTS.map(agent=>{const level=levels[agent]??0;const action=levelAction(level);return <li key={agent} data-testid={`health-level-${agent}`} data-level={level}>
    <strong>{agentName(agent)}</strong><Badge variant={level===1?"secondary":"outline"}>{level===1?h.levelOn:h.levelOff}</Badge>
-   <Button size="sm" variant="outline" disabled={busy} data-testid={`health-${action}-${agent}`} onClick={()=>action==="raise"?setConsent(agent):void lower(agent)}>{action==="raise"?h.raise:h.lower}</Button>
+   <Button size="sm" variant="outline" disabled={action==="raise"?raise.disabled:busy} data-testid={`health-${action}-${agent}`} onClick={()=>action==="raise"?setConsent(agent):void lower(agent)}>{action==="raise"?h.raise:h.lower}</Button>
   </li>;})}</ul>
   {view!=="hidden"&&line&&<div className="health-line" data-testid="health-line" data-state={view}>
    <div className="health-line-title"><strong>{t.claude}{" — "}{h.lineTitle}</strong><Badge variant="outline" data-testid="health-line-experimental">{h.lineExperimental}</Badge></div>

@@ -22,6 +22,9 @@ pub struct CatalogItem {
     pub skill: SkillRecord,
     pub state: String,
     pub classified_by: String,
+    /// KIN-27 item 5: the active description was approved automatically
+    /// and the user has not decided on it since.
+    pub auto_approved_unreviewed: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct CatalogReport {
@@ -41,6 +44,9 @@ pub struct CatalogDetail {
     pub projects: Vec<PathBuf>,
     pub warnings: Vec<String>,
 }
+
+/// The catalog state filter «اعتُمد تلقائيًا ولم يُراجع» (KIN-27 item 5).
+pub const AUTO_UNREVIEWED: &str = "auto_unreviewed";
 
 /// The longest `role`, `when_to_use`, `when_not` and `description` a brief
 /// catalog entry carries, and the longest bundle `title`, in characters.
@@ -135,10 +141,16 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
     if filter
         .state
         .as_ref()
-        .is_some_and(|s| !matches!(s.as_str(), "pending" | "proposal" | "approved" | "original"))
+        .is_some_and(|s| {
+            !matches!(
+                s.as_str(),
+                "pending" | "proposal" | "approved" | "original" | AUTO_UNREVIEWED
+            )
+        })
     {
         return Err(Error::new("INVALID_FILTER", "Unknown catalog state"));
     }
+    let wants_auto = filter.state.as_deref() == Some(AUTO_UNREVIEWED);
     let config = vault.config()?;
     let total = vault.records()?.len();
     let mut warnings = Vec::new();
@@ -155,6 +167,12 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
                 .collect::<BTreeSet<_>>(),
         )
     };
+    // KIN-27 item 5: read from the vault history at most once, and only when
+    // a skill could have been approved automatically (an active improved
+    // description with an approval time): the history walk costs more as the
+    // vault grows. Without the filter a failure only leaves every skill
+    // unmarked, with a warning.
+    let mut automatic: Option<std::collections::BTreeMap<String, BTreeSet<String>>> = None;
     let mut items = Vec::new();
     for skill in vault.list(&ListFilter {
         category: filter.category.clone(),
@@ -180,7 +198,31 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
         } else {
             "original"
         };
-        if filter.state.as_ref().is_some_and(|wanted| wanted != state) {
+        let candidate = meta.description.active == "improved"
+            && meta.description.improved.is_some()
+            && meta.description.approved_at.is_some();
+        if candidate && automatic.is_none() {
+            automatic = Some(match crate::gitlog::automatic_approval_times(&vault.root) {
+                Ok(times) => times,
+                Err(error) if !wants_auto => {
+                    warnings.push(format!("AUTO_APPROVAL_HISTORY_UNAVAILABLE: {}", error.code));
+                    Default::default()
+                }
+                Err(error) => return Err(error),
+            });
+        }
+        let auto_unreviewed = candidate
+            && crate::review::is_auto_unreviewed(
+                &meta.description,
+                automatic.as_ref().and_then(|times| times.get(&skill.id)),
+            );
+        // The automatic filter crosses the states: a skill with a new
+        // proposal still has an active description nobody reviewed.
+        if wants_auto {
+            if !auto_unreviewed {
+                continue;
+            }
+        } else if filter.state.as_ref().is_some_and(|wanted| wanted != state) {
             continue;
         }
         items.push((
@@ -188,6 +230,7 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
                 skill,
                 state: state.into(),
                 classified_by: meta.classification.classified_by.clone(),
+                auto_approved_unreviewed: auto_unreviewed,
             },
             meta,
         ));

@@ -109,6 +109,7 @@ fn proposal(stack: &[&str], stage: &[&str]) -> ClassificationProposal {
         overlaps_with: vec![],
         confidence: 0.9,
         category_reason: String::new(),
+        description_support: Vec::new(),
     }
 }
 

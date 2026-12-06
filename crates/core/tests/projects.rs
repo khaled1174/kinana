@@ -194,6 +194,34 @@ fn selected_project_inspection_finds_local_skills_without_writes_or_registration
         "IO_ERROR"
     );
 }
+/// KIN-26 (owner, RC2 notes, 0.8): the window disables «تفعيل» in skill
+/// health for a project that is not registered yet, so the project list
+/// says whether each project is in projects.toml for this vault.
+#[test]
+fn kin26_project_list_says_whether_the_project_is_registered() {
+    let f = Fixture::new();
+    let listed = projects::list(&f.vault, std::slice::from_ref(&f.project)).unwrap();
+    assert!(!listed[0].registered, "a selected folder is not registered");
+    let request = f.request("claude", "link");
+    let plan = projects::preview(&f.vault, &f.root, &request).unwrap();
+    projects::apply(
+        &f.vault,
+        &f.root,
+        &request,
+        &plan.token,
+        &Control::default(),
+    )
+    .unwrap();
+    for selected in [vec![], vec![f.project.clone()]] {
+        let listed = projects::list(&f.vault, &selected).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].registered, "registered by its first activation");
+    }
+    // The value is serialized for the window.
+    let value = kinana_core::diagnostics::project(&projects::list(&f.vault, &[]).unwrap()[0]).unwrap();
+    assert_eq!(value["registered"], true);
+}
+
 #[test]
 fn approval_changing_generated_content_invalidates_the_previous_preview() {
     let f = Fixture::new();
@@ -370,6 +398,7 @@ fn protected_directory_identity_governs_activation_and_scan_roots() {
                 mode: "copy".into(),
                 include_secondary: vec![],
                 dry_run: true,
+                accept_network: false,
             };
             assert!(
                 kinana_core::activate::activate(&f.vault, &opts).is_err(),
@@ -480,6 +509,7 @@ fn unreadable_former_source_allows_an_unrelated_project() {
         mode: "copy".into(),
         include_secondary: vec![],
         dry_run: true,
+        accept_network: false,
     };
     let activation = kinana_core::activate::activate(&f.vault, &opts);
     assert!(activation.is_ok(), "{:?}", activation.err());

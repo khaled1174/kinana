@@ -134,7 +134,9 @@ describe('Real file-backed vault — batches 6.4–6.5',()=>{
   await $('[role="checkbox"][aria-label="emil-design-foundations"]').click();
   await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await checkpoint('09-bundle-confirm');assert.equal(cli(['bundle','list']).length,0);
   await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list']).length===1);
-  await checkpoint('09-bundle-saved');await $('.bundle-card button').click();await $('[data-testid="bundle-title"]').setValue('واجهة · Updated reading');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list'])[0].title==='واجهة · Updated reading');await browser.waitUntil(async()=>!await $('.bundle-dialog').isExisting());
+  await checkpoint('09-bundle-saved');await $('.bundle-card button').click();await $('[data-testid="bundle-title"]').setValue('واجهة · Updated reading');
+  // The editor loads the skill list again and keeps its save button disabled until then: a click before it is lost.
+  await $('[data-testid="bundle-save"]').waitForEnabled();await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>await $('[data-testid="bundle-save"]').getText()==='تأكيد الحفظ');await $('[data-testid="bundle-save"]').click();await browser.waitUntil(async()=>cli(['bundle','list'])[0].title==='واجهة · Updated reading');await browser.waitUntil(async()=>!await $('.bundle-dialog').isExisting());
   await $('[data-testid="vault-tab-groups"]').click();assert.ok(await $('.groups-tab').isDisplayed());
   await $('[data-testid="vault-tab-skills"]').click();
  });

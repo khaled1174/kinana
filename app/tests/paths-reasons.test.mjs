@@ -109,3 +109,8 @@ test("an unsupported operation or a network disk keeps its technical details (0.
  assert.match(errorText(network,'ar'),/قرص شبكة/);assert.match(errorText(network,'en'),/Nothing was written/);assert.equal(errorDetail(network),network.message);
  assert.equal(errorDetail({code:'IO_ERROR',reason_code:'IO_PERMISSION_DENIED',message:'x'}),null,'other errors keep only their translated text');
 });
+
+test('X3 (0.8): the refused-remote reason suggests %40 for an @ in the path, in both languages',()=>{
+ for(const locale of ['ar','en']){const text=reasonText('REMOTE_CREDENTIALS_REJECTED',locale);assert.match(text,/%40/);assert.match(text,/@/);}
+ assert.match(reasonText('REMOTE_CREDENTIALS_REJECTED','ar'),/[\u0600-\u06ff]/);
+});

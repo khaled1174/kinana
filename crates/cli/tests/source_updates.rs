@@ -186,6 +186,7 @@ fn prepare_approval(f: &Fixture) {
         overlaps_with: vec![],
         confidence: 0.9,
         category_reason: String::new(),
+        description_support: Vec::new(),
     })
     .unwrap();
     meta.as_table_mut()
@@ -762,6 +763,44 @@ fn provenance_only_confirmation_preserves_source_dist_index_and_is_then_a_noop()
     assert_eq!(current["changed"], false);
     assert_eq!(snapshot(&f.s.vault), before);
     assert_eq!(git(&f.s.vault, &["rev-parse", "HEAD"]), head);
+}
+
+/// 0.8 item 24 (a) (owner, 2026-12-02): a confirmation from an older
+/// preview when no change is left (here: already applied by that same token)
+/// is refused with SOURCE_PREVIEW_STALE and exit 2, not reported as an
+/// unchanged success with exit 0. Nothing is written. A token from the
+/// current preview of an unchanged skill still confirms with exit 0.
+#[test]
+fn item24a_an_old_confirmation_with_no_change_left_is_stale_with_exit_2() {
+    let f = Fixture::new();
+    f.run(&["build"], 0);
+    f.advance("Read new spacing guidance.");
+    let token = f.run(&["update", "alpha"], 2)["preview_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.run(&["update", "alpha", "--confirm", &token], 0);
+    let head = git(&f.s.vault, &["rev-parse", "HEAD"]);
+    let vault = snapshot(&f.s.vault);
+    let refused = f.run(&["update", "alpha", "--confirm", &token], 2);
+    assert_eq!(refused["error"]["code"], "SOURCE_PREVIEW_STALE");
+    assert_eq!(snapshot(&f.s.vault), vault);
+    assert_eq!(git(&f.s.vault, &["rev-parse", "HEAD"]), head);
+    // The current preview: no change, exit 0, and its own token is accepted.
+    let current = f.run(&["update", "alpha"], 0);
+    assert_eq!(current["changed"], false);
+    let unchanged = f.run(
+        &[
+            "update",
+            "alpha",
+            "--confirm",
+            current["preview_token"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(unchanged["committed"], false);
+    assert_eq!(snapshot(&f.s.vault), vault);
 }
 
 #[test]

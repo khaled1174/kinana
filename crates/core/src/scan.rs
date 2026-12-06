@@ -1,6 +1,6 @@
 //! Read-only discovery restricted to explicitly supplied roots.
 
-use crate::hash::{checked_absolute_path, checked_metadata, hash_directory};
+use crate::hash::{checked_absolute_path, checked_metadata, hash_payload_directory};
 use crate::{Error, Result, ScanEntry, ScanReport, ScanStatus, SkillRecord, SourceInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -114,7 +114,10 @@ pub fn scan_with_check(
         };
         // Hashing validates the whole tree before the parser opens SKILL.md.
         // In particular a symbolic link named SKILL.md is never parsed.
-        let inspected = hash_directory(path).and_then(|hash| {
+        // 0.8 item 20 (owner, 2026-12-02): the skill root's own `.git` is left
+        // out, as import and the index do, so a skill that is its own Git
+        // repository is a duplicate of its vault copy, not a variant.
+        let inspected = hash_payload_directory(path).and_then(|hash| {
             entry.content_hash = Some(hash.clone());
             checked_absolute_path(&path.join("SKILL.md"))?;
             crate::frontmatter::read_skill(&path.join("SKILL.md")).map(|manifest| (hash, manifest))

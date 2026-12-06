@@ -186,6 +186,7 @@ fn prepare_with(
         mode: "link".into(),
         include_secondary: vec![],
         dry_run: options.dry_run,
+        accept_network: options.accept_network,
     };
     let prepared = activate::prepare_adopt(vault, &activation_options, &targets, &pairs, read)?;
     for candidate in &mut report.candidates {

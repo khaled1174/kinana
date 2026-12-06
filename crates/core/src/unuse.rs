@@ -34,6 +34,13 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .ok_or_else(|| Error::new("HOME_NOT_FOUND", "Cannot resolve home"))?;
     let project = status::validate_mutation_project(vault, &options.project, &PathBuf::from(home))?;
+    // 0.8 phase 1: the vault stays on this Mac's disk, as for `use`
+    // (security review of 0.8, P1-b), and a project on a network volume
+    // needs the user's consent.
+    crate::volumes::refuse_network(&vault.root)?;
+    let network = crate::network_projects::gate(vault, &project, options.accept_network)?
+        .into_iter()
+        .collect::<Vec<_>>();
     let mut report = UnuseReport {
         project: project.clone(),
         dry_run: options.dry_run,
@@ -214,7 +221,7 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
             Err(error) => return Err(error.into()),
         }
     }
-    tx::preflight(&writes, &observations, &anchors)?;
+    tx::preflight_with(&writes, &observations, &anchors, &network)?;
     // Validate index and schema without writing, including dry-run.
     let _ = index::activation_connection(&vault.index_path, false)?;
     report.changed = true;
@@ -229,7 +236,8 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
     } else {
         index::write_project_cache(&database, &project, &lock)?;
     }
-    let mut filesystem = ActivationTransaction::prepare(writes, observations, anchors)?;
+    let mut filesystem =
+        ActivationTransaction::prepare_network(writes, observations, anchors, &|_, _| Ok(()), network)?;
     if let Err(error) = filesystem.apply().and_then(|_| filesystem.verify()) {
         return Err(filesystem.abort(error));
     }

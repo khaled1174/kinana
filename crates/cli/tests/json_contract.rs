@@ -81,6 +81,7 @@ fn proposal(s: &Sandbox) {
         overlaps_with: vec!["alternate".into()],
         confidence: 0.9,
         category_reason: String::new(),
+        description_support: Vec::new(),
     });
     edit::apply(
         &v,
@@ -416,6 +417,16 @@ command_contracts! {
         assert_eq!(report, json!({"name":"api-kit","dry_run":false,"changed":true,"committed":true}));
         assert_eq!(checked(&s, "error", &["bundle", "delete", "api-kit"], 1)["error"]["code"], "BUNDLE_NOT_FOUND");
     },
+    network_project_json: "network-project" => |s, run| {
+        setup(&s);
+        let p = project(&s);
+        let path = p.to_str().unwrap();
+        let status = run(&["network-project", "--project", path], 0);
+        assert_eq!(status["network"], false);
+        assert!(status["volume"].is_null());
+        run(&["network-project", "--project", path, "--accept"], 0);
+        run(&["network-project", "--project", path, "--revoke", "--dry-run"], 0);
+    },
     remove_json: "remove" => |s, run| {
         let file = bundle_setup(&s);
         checked(&s, "bundle create", &["bundle", "create", "--file", file.to_str().unwrap()], 0);
@@ -624,6 +635,15 @@ command_contracts! {
             fs::create_dir_all(&source).unwrap();
             fs::write(source.join("SKILL.md"), format!("---\nname: {id}\ndescription: Notes\ndisable-model-invocation: true\n---\n# Notes\nSee [the guide](missing.md).\n")).unwrap();
             fs::write(source.join("evals.json"), evals).unwrap();
+            // 0.8 (H19): evals/EVAL.md beside it; a directory by that name in
+            // the broken skill.
+            if id == "manual" {
+                fs::create_dir_all(source.join("evals")).unwrap();
+                fs::write(source.join("evals/EVAL.md"), "# Guide\n## Questions\n- Review the notes\n* Review again\n## Behaviors\n- Lists items\n## Negative cases\n- Write a poem\n").unwrap();
+            } else {
+                fs::create_dir_all(source.join("evals/EVAL.md")).unwrap();
+                fs::write(source.join("evals/EVAL.md/notes.md"), "Notes\n").unwrap();
+            }
             checked(&s, "add", &["add", source.to_str().unwrap()], 0);
         }
         let shown = checked(&s, "show", &["show", "manual"], 0);
@@ -639,7 +659,15 @@ command_contracts! {
         assert_eq!(empty["reports"]["total"], 0);
         assert_eq!(empty["evals"]["status"], "valid");
         assert_eq!(empty["evals"]["items"][0], json!({"id":"1","prompt_chars":16,"has_expected_output":true,"files":0,"expectations":1}));
-        assert_eq!(run(&["health", "broken"], 0)["evals"], json!({"status":"invalid","reason_code":"EVALS_NAME_MISMATCH"}));
+        assert_eq!(empty["eval_guide"], json!({"status":"present","bytes":115,"lines":8,"substantive":true,"sections":{"questions":2,"behaviors":1,"negatives":1,"notes":0}}));
+        assert!(!empty.to_string().contains("Write a poem"), "{empty}");
+        let broken = run(&["health", "broken"], 0);
+        // 0.8 item 45: which file was read, and why with a warning.
+        assert_eq!(broken["evals"], json!({"status":"invalid","reason_code":"EVALS_NAME_MISMATCH","file":"evals.json","warnings":["EVALS_ROOT_FILE"]}));
+        assert_eq!(empty["evals"]["file"], "evals.json");
+        assert_eq!(empty["evals"]["warnings"], json!(["EVALS_ROOT_FILE", "EVALS_EXPECTATIONS_FIELD"]));
+        assert_eq!(broken["eval_guide"], json!({"status":"invalid","reason_code":"EVAL_MD_NOT_REGULAR"}));
+        assert_eq!(run(&["health", "api"], 0)["eval_guide"], json!({"status":"absent"}));
         let p = project(&s);
         let v = vault(&s);
         fs::write(
@@ -829,37 +857,40 @@ fn an_undo_after_a_failed_refresh_is_a_documented_error() {
     fs::set_permissions(&dist, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// 0.7 item 32: a project on a network volume is an `Error` document with
-/// its documented exit code. The debug-only `KINANA_TEST_NETWORK_VOLUME`
+/// 0.7 item 32 and 0.8 phase 1: a vault on a network volume, and a project
+/// on one without the user's consent, are `Error` documents with their
+/// documented exit codes. The debug-only `KINANA_TEST_NETWORK_VOLUME`
 /// reports a local folder as smbfs.
 #[test]
 fn a_network_volume_refusal_is_a_documented_error() {
     let s = Sandbox::new();
     setup(&s);
     let p = project(&s);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"))
-        .env("HOME", &s.home)
-        .env("USERPROFILE", &s.home)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("KINANA_TEST_NETWORK_VOLUME", &p)
-        .arg("--vault")
-        .arg(&s.vault)
-        .args(["--json", "use", "api", "--project"])
-        .arg(&p)
-        .args(["--agent", "claude"])
-        .output()
-        .unwrap();
-    let context = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert_eq!(
-        output.status.code(),
-        Some(documented_exit("NETWORK_VOLUME_UNSUPPORTED")),
-        "{context}"
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let doc = contract::document();
-    contract::validate(&doc, &doc["x-error"], &value).unwrap_or_else(|e| panic!("{e}: {context}"));
-    assert_eq!(value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED");
-    assert_eq!(documented_exit("NETWORK_VOLUME_UNSUPPORTED"), 2);
+    for (network, code) in [
+        (&s.vault, "NETWORK_VOLUME_UNSUPPORTED"),
+        (&p, "NETWORK_PROJECT_CONSENT_REQUIRED"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &s.home)
+            .env("USERPROFILE", &s.home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("KINANA_TEST_NETWORK_VOLUME", network)
+            .arg("--vault")
+            .arg(&s.vault)
+            .args(["--json", "use", "api", "--project"])
+            .arg(&p)
+            .args(["--agent", "claude"])
+            .output()
+            .unwrap();
+        let context = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(documented_exit(code)), "{context}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let doc = contract::document();
+        contract::validate(&doc, &doc["x-error"], &value)
+            .unwrap_or_else(|e| panic!("{e}: {context}"));
+        assert_eq!(value["error"]["code"], code, "{context}");
+        assert_eq!(documented_exit(code), 2);
+    }
 }
 
 #[test]

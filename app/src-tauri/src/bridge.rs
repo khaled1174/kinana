@@ -241,6 +241,17 @@ pub async fn skill_detail(
     let v = state.vault()?;
     work(move || {
         let mut detail = core::diagnostics::detail(&core::catalog::detail(&v, &id)?)?;
+        // KIN-27: every new sentence of a pending description with the
+        // result of its quote, for «إظهار الفروق».
+        let support = core::review::pending_support(&v, &id)?;
+        if !support.is_empty() {
+            detail["description_support"] = serde_json::to_value(support)
+                .map_err(|error| Error::new("JSON_ERROR", error.to_string()))?;
+        }
+        // KIN-27 item 5: approved automatically and not reviewed since.
+        if core::review::auto_approved_unreviewed(&v, &id).unwrap_or(false) {
+            detail["auto_approved_unreviewed"] = true.into();
+        }
         match core::classification_history::skipped(&v, &id) {
             Ok(Some(skipped)) => {
                 detail["skipped_classification"] = serde_json::to_value(skipped)
@@ -412,10 +423,11 @@ pub async fn review_skill(
         "accept" => core::ReviewDecision::Accept,
         "reject" => core::ReviewDecision::Reject,
         "original" => core::ReviewDecision::Original,
+        "keep" => core::ReviewDecision::Keep,
         _ => {
             return Err(Error::new(
                 "INVALID_ARGUMENTS",
-                "Choose accept, reject or original",
+                "Choose accept, reject, original or keep",
             ));
         }
     };
@@ -1249,6 +1261,36 @@ pub async fn project_spread(
         Ok(core::projects::spread(&listed, &v.records()?))
     })
     .await
+}
+/// 0.8 phase 1 (KIN-28): whether the project is on a network volume and
+/// the user has consented to Kinana's weaker saving there. Reads only.
+#[tauri::command]
+pub async fn network_project(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+) -> Result<core::network_projects::NetworkProjectReport, Error> {
+    let v = state.vault()?;
+    work(move || core::network_projects::status(&v, &project)).await
+}
+/// Record the consent the user gave in the app's network dialog. A project
+/// on a local disk records nothing.
+#[tauri::command]
+pub async fn accept_network_project(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+) -> Result<core::network_projects::NetworkProjectReport, Error> {
+    let v = state.vault()?;
+    work(move || core::network_projects::set(&v, &project, true, false)).await
+}
+/// Withdraw the consent from the project page: the next write in the
+/// project asks again.
+#[tauri::command]
+pub async fn revoke_network_project(
+    state: tauri::State<'_, Desktop>,
+    project: PathBuf,
+) -> Result<core::network_projects::NetworkProjectReport, Error> {
+    let v = state.vault()?;
+    work(move || core::network_projects::set(&v, &project, false, false)).await
 }
 #[tauri::command]
 pub async fn preview_project(

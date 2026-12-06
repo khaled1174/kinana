@@ -47,6 +47,24 @@ fn main() -> ExitCode {
     }
 }
 
+/// `use --mode`, or without it the default for the project (0.8 phase 1).
+fn use_mode(mode: &Option<String>, project: &std::path::Path) -> String {
+    mode.clone()
+        .unwrap_or_else(|| kinana_core::activate::default_mode(project).into())
+}
+
+/// `--accept-network-project` on a command that writes records the consent
+/// for the project (0.8 phase 1) after the command succeeded (security
+/// review of 0.8, P1-a: a refused command records nothing). The flag itself
+/// lets this one command write. A preview records nothing; a project on a
+/// local disk records nothing either.
+fn accept_network(vault: &Vault, project: &std::path::Path, accept: bool, preview: bool) -> Result<()> {
+    if accept && !preview {
+        kinana_core::network_projects::set(vault, project, true, false)?;
+    }
+    Ok(())
+}
+
 fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -78,6 +96,7 @@ fn builds_index(command: &Commands) -> bool {
         | Commands::Status { .. }
         | Commands::Groups
         | Commands::Outdated
+        | Commands::NetworkProject { .. }
         | Commands::Bundle {
             command: BundleCommands::List | BundleCommands::Show { .. },
         } => false,
@@ -94,9 +113,11 @@ fn builds_index(command: &Commands) -> bool {
             accept,
             reject,
             original,
+            keep,
             confirm,
         } => {
-            !((!accept && !reject && !original) || (*accept && confirm.is_none() && ids.len() > 1))
+            !((!accept && !reject && !original && !keep)
+                || (*accept && confirm.is_none() && ids.len() > 1))
         }
         Commands::RefreshAudit { confirm } | Commands::Update { confirm, .. } => confirm.is_some(),
         Commands::Adopt { yes, .. } => *yes,
@@ -209,14 +230,19 @@ fn run(args: &Args) -> Result<u8> {
             confirm,
         } => !*rebuild_index && !(*repair && confirm.is_some()),
         Commands::Scan { import_skills, .. } => !*import_skills,
+        Commands::NetworkProject { accept, revoke, .. } => !*accept && !*revoke,
         Commands::RefreshAudit { confirm } => confirm.is_none(),
         Commands::Review {
             ids,
             accept,
             reject,
             original,
+            keep,
             confirm,
-        } => (!accept && !reject && !original) || (*accept && confirm.is_none() && ids.len() > 1),
+        } => {
+            (!accept && !reject && !original && !keep)
+                || (*accept && confirm.is_none() && ids.len() > 1)
+        }
         Commands::Bundle { command } => {
             matches!(command, BundleCommands::List | BundleCommands::Show { .. })
         }
@@ -247,6 +273,7 @@ fn run(args: &Args) -> Result<u8> {
                 agent,
                 mode,
                 include_secondary,
+                accept_network_project,
                 ..
             } => kinana_core::activate::refuse_risk_before_index(
                 &vault,
@@ -255,15 +282,17 @@ fn run(args: &Args) -> Result<u8> {
                     project: project.clone(),
                     home: home.clone(),
                     agent: agent.clone(),
-                    mode: mode.clone(),
+                    mode: use_mode(mode, project),
                     include_secondary: include_secondary.clone(),
                     dry_run: false,
+                    accept_network: *accept_network_project,
                 },
             )?,
             Commands::Adopt {
                 project,
                 agent,
                 yes: true,
+                accept_network_project,
             } => kinana_core::adopt::refuse_risk_before_index(
                 &vault,
                 &kinana_core::AdoptOptions {
@@ -272,6 +301,7 @@ fn run(args: &Args) -> Result<u8> {
                     agent: agent.clone(),
                     dry_run: false,
                     confirmed: true,
+                    accept_network: *accept_network_project,
                 },
             )?,
             _ => {}
@@ -462,6 +492,7 @@ fn run(args: &Args) -> Result<u8> {
             mode,
             include_secondary,
             confirm,
+            accept_network_project,
         } => {
             let report = kinana_core::activate::activate_cli(
                 &vault,
@@ -470,13 +501,15 @@ fn run(args: &Args) -> Result<u8> {
                     project: project.clone(),
                     home,
                     agent: agent.clone(),
-                    mode: mode.clone(),
+                    mode: use_mode(mode, project),
                     include_secondary: include_secondary.clone(),
                     dry_run: args.dry_run,
+                    accept_network: *accept_network_project,
                 },
                 confirm.as_deref(),
                 args.dry_run,
             )?;
+            accept_network(&vault, project, *accept_network_project, args.dry_run)?;
             let mut text = format!(
                 "{} {} activation(s) in {}",
                 if report.dry_run {
@@ -505,6 +538,29 @@ fn run(args: &Args) -> Result<u8> {
             }
             output::emit(&report, args.json, &text)?;
         }
+        Commands::NetworkProject {
+            project,
+            accept,
+            revoke,
+        } => {
+            let report = if *accept || *revoke {
+                kinana_core::network_projects::set(&vault, project, *accept, args.dry_run)?
+            } else {
+                kinana_core::network_projects::status(&vault, project)?
+            };
+            let text = format!(
+                "{}\nNetwork volume: {}\nConsent: {}{}",
+                report.project.display(),
+                report.volume.as_deref().unwrap_or("no"),
+                if report.consented { "given" } else { "not given" },
+                if report.changed && report.dry_run {
+                    " (preview)"
+                } else {
+                    ""
+                }
+            );
+            output::emit(&report, args.json, &text)?;
+        }
         Commands::Status { project } => {
             let report = kinana_core::status::status(&vault, project.as_deref())?;
             let mut text = String::new();
@@ -530,6 +586,7 @@ fn run(args: &Args) -> Result<u8> {
             ids,
             project,
             agent,
+            accept_network_project,
         } => {
             let report = kinana_core::unuse::unuse(
                 &vault,
@@ -538,8 +595,10 @@ fn run(args: &Args) -> Result<u8> {
                     ids: ids.clone(),
                     agent: agent.clone(),
                     dry_run: args.dry_run,
+                    accept_network: *accept_network_project,
                 },
             )?;
+            accept_network(&vault, project, *accept_network_project, args.dry_run)?;
             let mut text = format!(
                 "{} {} activation(s) in {}",
                 if report.dry_run {
@@ -562,6 +621,7 @@ fn run(args: &Args) -> Result<u8> {
             project,
             agent,
             yes,
+            accept_network_project,
         } => {
             // The unconfirmed preview answers as after the build it no
             // longer runs; `--dry-run` and `--yes` read the file on disk.
@@ -573,9 +633,11 @@ fn run(args: &Args) -> Result<u8> {
                     agent: agent.clone(),
                     dry_run: args.dry_run,
                     confirmed: *yes,
+                    accept_network: *accept_network_project,
                 },
                 kinana_core::index::IndexRead::AsBuilt,
             )?;
+            accept_network(&vault, project, *accept_network_project, args.dry_run || !*yes)?;
             let mut text = String::new();
             for candidate in &report.candidates {
                 text.push_str(&format!(
@@ -809,6 +871,47 @@ fn run(args: &Args) -> Result<u8> {
                     approved.ids.join(", ")
                 ));
             }
+            // KIN-27 (owner, 2026-12-04): a new sentence without a quote
+            // from the skill stops the automatic approval.
+            for item in &report.items {
+                let Some(refused) = &item.auto_approval_refused else {
+                    continue;
+                };
+                let dropped = refused
+                    .sentences
+                    .iter()
+                    .filter(|s| {
+                        s.reason_code.as_deref()
+                            == Some(kinana_core::description_support::ORIGINAL_SENTENCE_DROPPED)
+                    })
+                    .count();
+                // Security re-review of 0.8 (N1): a sentence of the current description left out.
+                if refused.reason_code == kinana_core::review::DESCRIPTION_DROPS_ORIGINAL {
+                    text.push_str(&format!(
+                        "\nNot approved automatically: {}: the proposed description leaves out {} sentence{} of the current description. `kinana review {}` shows {}.",
+                        item.id,
+                        dropped,
+                        if dropped == 1 { "" } else { "s" },
+                        item.id,
+                        if dropped == 1 { "it" } else { "them" },
+                    ));
+                    continue;
+                }
+                if refused.reason_code != kinana_core::review::DESCRIPTION_UNSUPPORTED {
+                    continue;
+                }
+                let unsupported =
+                    refused.sentences.iter().filter(|s| !s.supported).count() - dropped;
+                text.push_str(&format!(
+                    "\nNot approved automatically: {}: {} new sentence{} of the proposed description {} no quote from SKILL.md or references/. `kinana review {}` shows {}.",
+                    item.id,
+                    unsupported,
+                    if unsupported == 1 { "" } else { "s" },
+                    if unsupported == 1 { "has" } else { "have" },
+                    item.id,
+                    if unsupported == 1 { "it" } else { "them" },
+                ));
+            }
             output::emit(&report, args.json, &text)?;
             if report.stopped.as_ref().is_some_and(|s| {
                 kinana_core::classify::STOPS_THAT_ASK.contains(&s.reason_code.as_str())
@@ -864,6 +967,7 @@ fn run(args: &Args) -> Result<u8> {
             accept,
             reject,
             original,
+            keep,
             ..
         } => {
             let id = &ids[0];
@@ -873,11 +977,13 @@ fn run(args: &Args) -> Result<u8> {
                 kinana_core::ReviewDecision::Reject
             } else if *original {
                 kinana_core::ReviewDecision::Original
+            } else if *keep {
+                kinana_core::ReviewDecision::Keep
             } else {
                 kinana_core::ReviewDecision::Preview
             };
             let report = kinana_core::review::review(&vault, id, decision, args.dry_run)?;
-            let text = format!(
+            let mut text = format!(
                 "{} — {}\nOriginal:\n{}\nCurrent:\n{}\nProposed:\n{}\nActive: {}",
                 report.id,
                 report.decision,
@@ -886,6 +992,41 @@ fn run(args: &Args) -> Result<u8> {
                 report.proposed.as_deref().unwrap_or("(none)"),
                 report.active
             );
+            // KIN-27: each new sentence with its quote; the quote and file
+            // name are agent output, shown as data.
+            let (dropped, new): (Vec<_>, Vec<_>) = report.support.iter().partition(|sentence| {
+                sentence.reason_code.as_deref()
+                    == Some(kinana_core::description_support::ORIGINAL_SENTENCE_DROPPED)
+            });
+            if !new.is_empty() {
+                text.push_str("\nNew sentences:");
+            }
+            for sentence in new {
+                let file = sentence.file.as_deref().unwrap_or("a file outside the skill");
+                if sentence.supported {
+                    text.push_str(&format!("\n  supported: {}", sentence.sentence));
+                    if let Some(quote) = &sentence.quote {
+                        text.push_str(&format!("\n    quote from {file}: \"{quote}\""));
+                    }
+                } else {
+                    text.push_str(&format!(
+                        "\n  NO QUOTE FROM THE SKILL ({}): {}",
+                        sentence.reason_code.as_deref().unwrap_or("QUOTE_MISSING"),
+                        sentence.sentence
+                    ));
+                    if let Some(quote) = &sentence.quote {
+                        text.push_str(&format!("\n    the agent's quote from {file}: \"{quote}\""));
+                    }
+                }
+            }
+            // Security re-review of 0.8 (N1): a sentence of the current
+            // description that the proposal leaves out.
+            if !dropped.is_empty() {
+                text.push_str("\nDropped from the current description:");
+            }
+            for sentence in dropped {
+                text.push_str(&format!("\n  {}", sentence.sentence));
+            }
             output::emit(&report, args.json, &text)?;
         }
         Commands::Outdated => {

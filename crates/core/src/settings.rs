@@ -586,7 +586,9 @@ fn validate_remote(url: &str) -> Result<()> {
     if remote_contains_credentials(url) {
         return Err(Error::new(
             "REMOTE_CREDENTIALS_REJECTED",
-            "Do not store credentials in remote URLs",
+            // 0.8 X3 (owner, 2026-12-02): an '@' in the path without a port
+            // stays refused; the message says how to write it.
+            "Do not store credentials in remote URLs. If '@' is part of the path, write it as %40",
         ));
     }
     if url.is_empty()

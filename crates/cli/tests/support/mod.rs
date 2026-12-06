@@ -166,6 +166,30 @@ pub fn as_left_by_the_beta(state: &Path) {
     fs::remove_file(current).unwrap();
 }
 
+/// Owner, 2026-12-05: the automatic approval of descriptions is off
+/// unless the user turns it on; turns it on, for tests of that approval.
+#[allow(dead_code)]
+pub fn automatic_approval(vault: &Path) {
+    let path = vault.join("box.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("auto_approve_descriptions = true\n{text}")).unwrap();
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(vault)
+        .args([
+            "-c",
+            "user.name=Kinana Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qam",
+            "Approve descriptions automatically",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// 0.3 r5 (owner, 2026-11-24): turns off the automatic approval of clean
 /// skills' descriptions, for tests of the manual review flow and of runs that
 /// count their commits.

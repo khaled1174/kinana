@@ -808,7 +808,8 @@ pub fn parse_utc(text: &str) -> Option<u64> {
 pub const HEALTH_ITEMS: usize = 10;
 
 /// What `kinana health <skill-id> --json` prints (`docs/0.6-json-proposal.md`
-/// §2): the levels, the skill's reports, C18 and `evals.json`. Read only.
+/// §2): the levels, the skill's reports, C18, `evals.json` and, since 0.8,
+/// `evals/EVAL.md`. Read only.
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
     pub skill_id: String,
@@ -818,6 +819,8 @@ pub struct Health {
     pub reports: HealthReports,
     pub agent_load: Vec<crate::agent_load::AgentLoad>,
     pub evals: crate::evals::Evals,
+    /// `evals/EVAL.md` (0.8), read from the same copy as `evals`.
+    pub eval_guide: crate::eval_guide::EvalGuide,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -977,6 +980,7 @@ pub fn health_at(vault: &Vault, id: &str, text: bool, now: u64) -> Result<Health
         },
         agent_load: crate::agent_load::check(&skill_dir)?,
         evals: crate::evals::read(&skill_dir)?,
+        eval_guide: crate::eval_guide::read(&skill_dir)?,
     })
 }
 

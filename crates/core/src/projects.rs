@@ -47,6 +47,9 @@ pub struct Project {
     pub path: PathBuf,
     pub name: String,
     pub state: String,
+    /// In projects.toml for this vault (KIN-26, 0.8): skill health is set
+    /// only for registered projects, so the window disables «تفعيل» before.
+    pub registered: bool,
     pub bundle: Option<String>,
     pub activations: Vec<Activation>,
     pub local: Vec<Local>,
@@ -72,12 +75,13 @@ pub struct Local {
 /// Explicitly selected roots plus the local registry only; never scan the user's home.
 pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
     let root = index::validate_path(&vault.root)?;
-    let mut paths = project_registry::read(vault)?
+    let registered = project_registry::read(vault)?
         .projects
         .into_iter()
         .filter(|p| p.vault == root)
         .map(|p| p.path)
         .collect::<BTreeSet<_>>();
+    let mut paths = registered.clone();
     for path in selected {
         paths.insert(index::validate_path(path)?);
     }
@@ -94,6 +98,7 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
                     .to_string_lossy()
                     .into_owned(),
                 state: observation.state,
+                registered: registered.contains(&path),
                 bundle: None,
                 activations: vec![],
                 local: vec![],
@@ -352,6 +357,8 @@ fn use_options(request: &Request, home: &Path, dry_run: bool) -> crate::Activate
         mode: mode.clone(),
         include_secondary: include_secondary.clone(),
         dry_run,
+        // The desktop records the consent first (its dialog), never per call.
+        accept_network: false,
     }
 }
 fn unuse_options(request: &Request, dry_run: bool) -> crate::UnuseOptions {
@@ -372,6 +379,7 @@ fn unuse_options(request: &Request, dry_run: bool) -> crate::UnuseOptions {
             Some(agent.clone())
         },
         dry_run,
+        accept_network: false,
     }
 }
 fn adopt_options(request: &Request, home: &Path, dry_run: bool) -> crate::AdoptOptions {
@@ -384,6 +392,7 @@ fn adopt_options(request: &Request, home: &Path, dry_run: bool) -> crate::AdoptO
         agent: agent.clone(),
         dry_run,
         confirmed: !dry_run,
+        accept_network: false,
     }
 }
 fn changes(report: &crate::ActivationReport) -> Vec<Change> {

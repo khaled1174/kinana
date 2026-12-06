@@ -3,7 +3,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {prepareSourceFixture} from './scripts/source-ui-fixture.mjs';
-import {isolatedSession, e2eService, focusTestWindow, prepareTestDriver} from './tests/support/isolated-ui.mjs';
+import {isolatedSession, e2eService, focusTestWindow, prepareTestDriver, networkEnv} from './tests/support/isolated-ui.mjs';
 import {syntheticSkill} from './tests/support/synthetic-skill.mjs';
 import {classificationFixture} from './tests/support/classification-fixture.mjs';
 
@@ -28,9 +28,9 @@ if (!existsSync(fixturePath)) {
     name === 'emil-typography' ? 'Typography for headings and body text.' : undefined);
   if (!process.env.KINANA_UI_EMPTY) {
     run(['init']);
-    // r5 (owner, 2026-11-24): classification approves clean skills'
-    // descriptions by default. These specs cover the manual review, so the
-    // seed vault keeps it off; the classification spec tests the approval.
+    // Automatic approval is off by default since 2026-12-05 (KIN-27); the
+    // seed vault still names it off, as before, so these specs cover the
+    // manual review either way; the classification spec tests the approval.
     {
       const box = path.join(vault, 'box.toml');
       writeFileSync(box, 'auto_approve_descriptions = false\n' + readFileSync(box, 'utf8'));
@@ -74,11 +74,11 @@ process.env.KINANA_UI_SOURCE_FIXTURE = fixture.source;
 process.env.KINANA_UI_AGENT_PATH = agentCase ? '/usr/bin:/bin:/usr/sbin:/sbin'
   : [fixture.bin, fixture.provider, process.env.PATH].join(path.delimiter);
 export const config={
- runner:'local',specs:['./tests/shell.e2e.mjs','./tests/vault.e2e.mjs','./tests/projects.e2e.mjs','./tests/settings.e2e.mjs','./tests/acceptance.e2e.mjs','./tests/cursor.e2e.mjs','./tests/source-updates.e2e.mjs','./tests/vault-location.e2e.mjs'],maxInstances:1,
+ runner:'local',specs:['./tests/shell.e2e.mjs','./tests/vault.e2e.mjs','./tests/projects.e2e.mjs','./tests/settings.e2e.mjs','./tests/acceptance.e2e.mjs','./tests/cursor.e2e.mjs','./tests/source-updates.e2e.mjs','./tests/description-quotes.e2e.mjs','./tests/vault-location.e2e.mjs'],maxInstances:1,
  logLevel:'warn',outputDir:evidence,framework:'mocha',reporters:['spec'],
  before:prepareTestDriver,beforeTest:focusTestWindow,
  mochaOpts:{timeout:180000},connectionRetryCount:0,
- services:[e2eService(session,{PATH:process.env.KINANA_UI_AGENT_PATH})],
+ services:[e2eService(session,{PATH:process.env.KINANA_UI_AGENT_PATH,...networkEnv(session)})],
  capabilities:[{browserName:'tauri'}],
  async afterTest(test,context,{error}){if(error){const name=test.title.replace(/[^a-z0-9]+/gi,'-').slice(0,80);await browser.saveScreenshot(path.resolve(evidence,name+'.png'));const dom=await browser.execute(()=>({errors:Array.from(document.querySelectorAll('[role="alert"]')).map(e=>e.textContent),dialogs:Array.from(document.querySelectorAll('[role="dialog"]')).map(e=>e.textContent),search:document.querySelector('[data-testid="search"]')?.value,visibility:document.visibilityState,styles:Array.from(document.querySelectorAll('[data-testid="classify-estimate"],[data-slot="dialog-content"],[data-slot="dialog-overlay"]')).map(e=>{const c=getComputedStyle(e),r=e.getBoundingClientRect();return{slot:e.dataset.slot,testid:e.dataset.testid,opacity:c.opacity,display:c.display,visibility:c.visibility,animation:c.animation,rect:{x:r.x,y:r.y,width:r.width,height:r.height}}})}));writeFileSync(path.resolve(evidence,name+'.json'),JSON.stringify(dom,null,2));}},
  onComplete(){const result=path.join(evidence,'onboarding-result.json');const vault=process.env.KINANA_UI_EMPTY?(existsSync(result)?JSON.parse(readFileSync(result,'utf8')).vault:null):path.join(home,'SkillsBox');writeFileSync(path.join(evidence,process.env.KINANA_UI_EMPTY?'onboarding-session.json':'ui-session.json'),JSON.stringify({home,vault,native:true,mocked:false},null,2)+'\n');},

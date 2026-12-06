@@ -874,9 +874,11 @@ fn visible_arabic_name_can_activate_but_hidden_formatting_cannot() {
 
 /// 0.7 item 32 (owner decision 2026-12-02, option 3): a project on a network
 /// volume (smbfs, afpfs, nfs, webdav) is refused before anything is written,
-/// in a preview too, so no staging folder is left behind. The debug-only
-/// `KINANA_TEST_NETWORK_VOLUME` reports one local folder as smbfs: the test
-/// writes to no network disk.
+/// in a preview too, so no staging folder is left behind. Since 0.8 (phase 1,
+/// owner decision 2026-12-04) the refusal is the consent the project needs,
+/// `NETWORK_PROJECT_CONSENT_REQUIRED`; tests/network_projects.rs covers the
+/// consent. The debug-only `KINANA_TEST_NETWORK_VOLUME` reports one local
+/// folder as smbfs: the test writes to no network disk.
 #[test]
 fn a_project_on_a_network_volume_is_refused_before_any_write() {
     let sandbox = Sandbox::new();
@@ -904,7 +906,7 @@ fn a_project_on_a_network_volume_is_refused_before_any_write() {
         assert_eq!(output.status.code(), Some(2), "{args:?}: {context}");
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(
-            value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED",
+            value["error"]["code"], "NETWORK_PROJECT_CONSENT_REQUIRED",
             "{context}"
         );
         let message = value["error"]["message"].as_str().unwrap();

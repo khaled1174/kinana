@@ -51,6 +51,7 @@ fn propose(s: &Sandbox, ids: &[&str]) {
             overlaps_with: vec![],
             confidence: 0.8,
             category_reason: String::new(),
+            description_support: Vec::new(),
         });
         updates.insert(id.to_string(), metadata);
     }

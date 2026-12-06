@@ -12,6 +12,12 @@ test-pi-manifest = []
 # scratch directories are named without the process id or clock, so a
 # synthetic session shows the same paths on every run. Never in a signed build.
 test-fixed-scratch-names = []
+# Test builds only (the desktop `e2e` feature; owner decision 2026-12-05):
+# KINANA_TEST_NETWORK_VOLUME may report folders as smbfs, so the .e2e app shows
+# the network project consent panel. Only `volumes::simulated`; the simulated
+# faults and races stay in debug builds. Never in a signed build:
+# scripts/static-isolation.py checks the release app and CLI for the variable.
+e2e-network-simulation = []
 
 [dependencies]
 blake3.workspace = true

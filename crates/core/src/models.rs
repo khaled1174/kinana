@@ -68,16 +68,14 @@ pub struct BoxConfig {
     pub classification_claude: ClaudeSettings,
     /// 0.3 (owner 2026-11-24; r5, widened in r6): after a classification,
     /// the proposed descriptions of skills that are not risky in the audit
-    /// are approved in one commit of their own. On unless the user turns it off; written to
-    /// box.toml only when off.
-    #[serde(default = "auto_approve", skip_serializing_if = "is_on")]
+    /// are approved in one commit of their own. Off unless the user turns
+    /// it on (owner, 2026-12-05; on by default from 0.3 to 0.8.0-beta-rc1);
+    /// written to box.toml only when on.
+    #[serde(default, skip_serializing_if = "is_off")]
     pub auto_approve_descriptions: bool,
 }
-fn auto_approve() -> bool {
-    true
-}
-fn is_on(value: &bool) -> bool {
-    *value
+fn is_off(value: &bool) -> bool {
+    !*value
 }
 
 /// Empty values delegate model and effort selection to Claude Code.
@@ -130,7 +128,7 @@ impl Default for BoxConfig {
             scan_paths: vec![],
             definitions: Default::default(),
             classification_pi: Default::default(),
-            auto_approve_descriptions: true,
+            auto_approve_descriptions: false,
             classification_claude: Default::default(),
         }
     }
@@ -491,6 +489,12 @@ struct ProposalDimensions {
     /// 0.3. The 0.2 beta ignores this key and rewrites the whole table.
     #[serde(default)]
     category_reason: String,
+    /// 0.8 (KIN-27). Read leniently: a malformed list (the 0.7 beta ignores
+    /// it), or one beyond the limits of an agent's answer (more than 32
+    /// items, a text too long; security review of 0.8), is read as no
+    /// quotes, which only keeps the proposal waiting.
+    #[serde(default)]
+    description_support: Option<toml::Value>,
 }
 impl From<StoredSkillMetadata> for SkillMetadata {
     fn from(stored: StoredSkillMetadata) -> Self {
@@ -501,6 +505,13 @@ impl From<StoredSkillMetadata> for SkillMetadata {
             proposal.stack = dimensions.stack;
             proposal.stage = dimensions.stage;
             proposal.category_reason = dimensions.category_reason;
+            // Security review of 0.8: within the limits of an agent's
+            // answer (agent_runner::validate_proposal), or no quotes.
+            proposal.description_support = dimensions
+                .description_support
+                .and_then(|value| value.try_into::<Vec<SupportClaim>>().ok())
+                .filter(|claims| crate::agent_runner::support_within_limits(claims))
+                .unwrap_or_default();
         }
         let classification_context = stored
             .classification_context
@@ -841,6 +852,27 @@ pub struct ClassificationProposal {
     /// beta rejects, and with the classification in `[classification_context]`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category_reason: String,
+    /// KIN-27 (owner, 2026-12-04): for each sentence of
+    /// `improved_description` that is not word for word in the original
+    /// description, the quote the agent says supports it. Required from the
+    /// agent (checked on its JSON); untrusted until
+    /// [`crate::description_support::check`] finds the quote in the skill.
+    /// Stored in `[proposal_dimensions]`, beside `[proposal]`, whose unknown
+    /// keys every beta rejects; absent from proposals made before 0.8, and
+    /// from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub description_support: Vec<SupportClaim>,
+}
+
+/// One sentence of a proposed description and the word-for-word quote the
+/// agent gave for it (KIN-27). All three are agent output: data, never
+/// instructions, and `file` is a name only until it is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SupportClaim {
+    pub sentence: String,
+    pub file: String,
+    pub quote: String,
 }
 
 #[derive(Debug, Clone)]
@@ -907,6 +939,11 @@ pub struct ClassifiedItem {
     pub searched_locations: Vec<String>,
     pub classified_from: Option<String>,
     pub estimated_skill_tokens: u64,
+    /// Why the description proposed in this run was not approved
+    /// automatically (KIN-27): absent when it was, when automatic approval
+    /// is off, and when nothing was proposed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_approval_refused: Option<crate::review::AutoApprovalRefusal>,
 }
 #[derive(Debug, Serialize)]
 pub struct ClassifyReport {
@@ -1082,6 +1119,8 @@ pub enum ReviewDecision {
     Accept,
     Reject,
     Original,
+    /// KIN-27 item 5: keep the approved description as it is, reviewed.
+    Keep,
 }
 #[derive(Debug, Serialize)]
 pub struct ReviewReport {
@@ -1094,6 +1133,11 @@ pub struct ReviewReport {
     pub dry_run: bool,
     pub committed: bool,
     pub build: BuildReport,
+    /// For a preview of a pending description (KIN-27): every sentence of
+    /// it that is not word for word in the original description, with the
+    /// result of its quote. Absent otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub support: Vec<crate::description_support::SentenceSupport>,
 }
 
 /// One pending description in a batch accept (contract version 9).
@@ -1217,6 +1261,9 @@ pub struct UnuseOptions {
     pub ids: Vec<String>,
     pub agent: Option<String>,
     pub dry_run: bool,
+    /// The project is on a network volume and the user consents for this
+    /// command (the CLI's `--accept-network-project`; 0.8 phase 1).
+    pub accept_network: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1260,6 +1307,9 @@ pub struct AdoptOptions {
     pub agent: String,
     pub dry_run: bool,
     pub confirmed: bool,
+    /// The project is on a network volume and the user consents for this
+    /// command (the CLI's `--accept-network-project`; 0.8 phase 1).
+    pub accept_network: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1290,6 +1340,9 @@ pub struct ActivateOptions {
     pub mode: String,
     pub include_secondary: Vec<String>,
     pub dry_run: bool,
+    /// The project is on a network volume and the user consents for this
+    /// command (the CLI's `--accept-network-project`; 0.8 phase 1).
+    pub accept_network: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1317,6 +1370,19 @@ pub struct ActivationReport {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_token: Option<String>,
+    /// Present only for a project on a network volume (0.8 phase 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkUse>,
+}
+
+/// A project on a network volume, in an activation report (0.8 phase 1).
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkUse {
+    /// The network file system type (smbfs, afpfs, nfs, webdav).
+    pub volume: String,
+    /// The activation links: each link points to the vault on this Mac, so
+    /// it is broken from any other machine and from the server itself.
+    pub links_local_only: bool,
 }
 
 fn automatic_invocation() -> String {

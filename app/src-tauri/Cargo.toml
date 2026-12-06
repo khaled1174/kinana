@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 custom-protocol = ["tauri/custom-protocol"]
-e2e = ["dep:tauri-plugin-wdio-webdriver", "dep:tauri-plugin-wdio", "kinana-core/test-pi-manifest", "kinana-core/test-fixed-scratch-names"]
+e2e = ["dep:tauri-plugin-wdio-webdriver", "dep:tauri-plugin-wdio", "kinana-core/test-pi-manifest", "kinana-core/test-fixed-scratch-names", "kinana-core/e2e-network-simulation"]
 
 parity-picker = ["e2e"]
 

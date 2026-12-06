@@ -48,10 +48,11 @@ pub(crate) fn estimate(
         guide,
     );
     // The rendered prompt already contains the dimension guidance, both lists,
-    // the guide and the eleven-field schema. The second schema copy travels as
+    // the guide and the twelve-field schema. The second schema copy travels as
     // the `--json-schema` tool definition inside the calibrated CLI overhead,
-    // which was measured with the eight-field schema; add what the three
-    // fields added since (stack, stage, category_reason) add.
+    // which was measured with the eight-field schema; add what the four
+    // fields added since (stack, stage, category_reason, description_support)
+    // add.
     // Pi (0.3) has no calibration yet: the estimate is the prompt alone, with
     // no CLI overhead, and says so by carrying no calibration.
     let base_per_call = if uncalibrated {

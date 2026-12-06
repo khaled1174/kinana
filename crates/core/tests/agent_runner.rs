@@ -22,6 +22,7 @@ fn proposal() -> ClassificationProposal {
         overlaps_with: vec!["existing-review".into()],
         confidence: 0.82,
         category_reason: "Fits the primary purpose.".into(),
+        description_support: Vec::new(),
     }
 }
 
@@ -801,8 +802,9 @@ fn isolated_runner_entrypoint() {
             serde_json::json!({"type": "array", "items": {"type": "string", "enum": stages()}})
         );
         let required = schema["required"].as_array().unwrap();
-        assert_eq!(required.len(), 11);
+        assert_eq!(required.len(), 12);
         assert!(required.contains(&"stack".into()) && required.contains(&"stage".into()));
+        assert!(required.contains(&"description_support".into()));
         assert!(required.contains(&"category_reason".into()));
         assert_eq!(schema["properties"]["category_reason"]["maxLength"], 160);
         let cwd = Path::new(event["cwd"].as_str().unwrap());
@@ -821,7 +823,7 @@ fn isolated_runner_entrypoint() {
         for sentence in [
             "Choose stack as zero or more literal values from allowed_stacks: the technologies the skill is specifically written for",
             "Choose stage as zero or more literal values from allowed_stages: the phases of work in which the skill is used",
-            "Return only the eleven JSON fields",
+            "Return only the twelve JSON fields",
         ] {
             assert!(trusted.contains(sentence), "missing: {sentence}");
         }
@@ -888,6 +890,7 @@ fn flow_proposal() -> ClassificationProposal {
         overlaps_with: vec![],
         confidence: 0.9,
         category_reason: "Fits the primary purpose.".into(),
+        description_support: Vec::new(),
     }
 }
 
@@ -1286,4 +1289,67 @@ fn agent_output_that_a1_withholds_is_not_repeated_in_proposal_errors() {
         }
     }
     assert!(leaked.is_empty(), "A1 would withhold these, the error repeats them:\n{}", leaked.join("\n"));
+}
+
+/// KIN-27 (owner, 2026-12-04): for every sentence of the proposed description
+/// that is not word for word in the original, the agent returns the sentence,
+/// the file (`SKILL.md` or a path under `references/`) and a word-for-word
+/// quote from it. The schema requires the field; its shape is strict, while an
+/// answer without it is read as no quotes. Whether a quote is right is
+/// checked later against the skill's files, never here.
+#[test]
+fn the_agent_returns_a_quote_for_every_new_sentence() {
+    let claim = kinana_core::SupportClaim {
+        sentence: "Avoid collecting sensitive personal information.".into(),
+        file: "references/discovery-and-positioning.md".into(),
+        quote: "avoid collecting sensitive personal information".into(),
+    };
+    let mut value = serde_json::to_value(proposal()).unwrap();
+    value["description_support"] = serde_json::json!([claim]);
+    let parsed = parse_proposal(&value.to_string(), &lists().allowed()).unwrap();
+    assert_eq!(parsed.description_support, vec![claim.clone()]);
+    // An empty list is valid: every sentence is in the original description.
+    value["description_support"] = serde_json::json!([]);
+    assert!(
+        parse_proposal(&value.to_string(), &lists().allowed())
+            .unwrap()
+            .description_support
+            .is_empty()
+    );
+    // Asked for, but an answer without it is used: its new sentences have no
+    // quote, so they count as unsupported later.
+    let mut missing = value.clone();
+    missing.as_object_mut().unwrap().remove("description_support");
+    assert!(
+        parse_proposal(&missing.to_string(), &lists().allowed())
+            .unwrap()
+            .description_support
+            .is_empty()
+    );
+    // Every item holds exactly the three strings, bounded.
+    let long = "a".repeat(1025);
+    for bad in [
+        serde_json::json!({"description_support": "SKILL.md"}),
+        serde_json::json!({"description_support": [{"sentence": "A.", "file": "SKILL.md"}]}),
+        serde_json::json!({"description_support": [{"sentence": "A.", "file": "SKILL.md", "quote": 7}]}),
+        serde_json::json!({"description_support": [{"sentence": "A.", "file": "SKILL.md", "quote": "q", "run": "ls"}]}),
+        serde_json::json!({"description_support": [{"sentence": "A.", "file": "SKILL.md", "quote": long}]}),
+        serde_json::json!({"description_support": vec![claim.clone(); 33]}),
+    ] {
+        let mut candidate = value.clone();
+        candidate["description_support"] = bad["description_support"].clone();
+        let error = parse_proposal(&candidate.to_string(), &lists().allowed()).unwrap_err();
+        assert_eq!(error.code, "INVALID_AGENT_PROPOSAL", "{candidate}");
+    }
+    // The product template asks for it, and its version was raised.
+    let preview =
+        kinana_core::agent_runner::prompt_preview(&kinana_core::BoxConfig::default()).unwrap();
+    assert_eq!(
+        preview.prompt_version,
+        kinana_core::agent_runner::PRODUCT_PROMPT_VERSION
+    );
+    assert_eq!(kinana_core::agent_runner::PRODUCT_PROMPT_VERSION, 3);
+    assert!(preview.text.contains("description_support"), "{}", preview.text);
+    assert!(preview.text.contains("word for word"), "{}", preview.text);
+    assert!(preview.template_hash.starts_with("p3."));
 }

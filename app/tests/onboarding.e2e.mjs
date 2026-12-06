@@ -1,5 +1,5 @@
 import {checkpoint} from './support/parity-capture.mjs';
-import {syntheticSkill} from './support/synthetic-skill.mjs';
+import {syntheticSkill,describedLine} from './support/synthetic-skill.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs';
 import path from 'node:path';
@@ -10,7 +10,7 @@ async function invoke(command,params={}){return browser.tauri.execute(async({cor
 let classified,agentCalls=0,vault,skill;
 describe('First launch on an empty HOME — 6.4',()=>{
  it('creates a vault, scans a synthetic installed skill, imports and shows the classification cost',async()=>{
-  await $('[data-testid="onboarding"]').waitForDisplayed();assert.equal(existsSync(path.join(home,'SkillsBox')),false);const sourceProject=path.join(base,'مشروع البداية');skill=path.join(sourceProject,'.claude/skills/emil-performance');mkdirSync(path.dirname(skill),{recursive:true});syntheticSkill(skill,'emil-performance');
+  await $('[data-testid="onboarding"]').waitForDisplayed();assert.equal(existsSync(path.join(home,'SkillsBox')),false);const sourceProject=path.join(base,'مشروع البداية');skill=path.join(sourceProject,'.claude/skills/emil-performance');mkdirSync(path.dirname(skill),{recursive:true});syntheticSkill(skill,'emil-performance',undefined,[describedLine]);
   vault=path.join(home,'مخزن البداية');await $('[data-testid="settings-vault-path"]').setValue(vault);await $('[data-testid="settings-initialize"]').click();await $('[data-testid="settings-preview"]').waitForDisplayed();assert.equal(existsSync(vault),false);await browser.saveScreenshot(path.join(evidence,'onboarding-create-preview.png'));await $('[data-testid="confirm-settings"]').click();await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting());await $('[data-testid="onboarding-next"]').waitForDisplayed();await $('button=السابق').click();
   await $('[data-testid="settings-select-vault"]').click();
   await $('[data-testid="settings-preview"]').waitForDisplayed();
@@ -22,9 +22,10 @@ describe('First launch on an empty HOME — 6.4',()=>{
  });
  it('classifies through the UI with the isolated provider fixture',async function(){
   this.timeout(180000);
-  await $('[data-testid="confirm-classify"]').click();await $('[data-testid="classification-result"]').waitForDisplayed({timeout:150000});const after=await invoke('skill_detail',{id:'emil-performance'});assert.equal(after.detail.metadata.classification.classified_by,'claude',await $('[data-testid="classification-result"]').getText());// r5 (owner, 2026-11-24): on by default, a clean skill's proposed description is approved automatically after the run, in its own commit, and the window says so.
-  assert.equal(after.detail.metadata.proposal,undefined);assert.equal(after.detail.metadata.description.active,'improved');assert.ok(after.detail.metadata.description.approved_at);
-  await $('[data-testid="auto-approval"]').waitForDisplayed();assert.equal(await $('[data-testid="auto-approval-count"]').getAttribute('data-count'),'1');classified='claude';
+  await $('[data-testid="confirm-classify"]').click();await $('[data-testid="classification-result"]').waitForDisplayed({timeout:150000});const after=await invoke('skill_detail',{id:'emil-performance'});assert.equal(after.detail.metadata.classification.classified_by,'claude',await $('[data-testid="classification-result"]').getText());// KIN-27 (owner, 2026-12-05): automatic approval is off by default, so a new vault's
+  // box.toml does not name it and the proposal waits for review.
+  assert.ok(after.detail.metadata.proposal,JSON.stringify(after.detail.metadata));assert.equal(after.detail.metadata.description.active,'original');
+  assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);assert.equal(await $('[data-testid="auto-approval"]').isExisting(),false);classified='claude';
   const trace=readFileSync(path.join(base,'classification-trace.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
   assert.equal(trace.length,1);
   assert.equal(trace[0].fixture,true);

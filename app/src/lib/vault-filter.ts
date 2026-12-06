@@ -64,3 +64,8 @@ const noItems: readonly never[] = [];
 export function listedItems<T>(items: readonly T[], readFor: unknown, filter: unknown, loading: boolean): readonly T[] {
   return loading || readFor === filter ? items : noItems;
 }
+
+// The catalog state filter. `auto_unreviewed` (KIN-27, owner 2026-12-04):
+// descriptions approved automatically and not reviewed since, whatever the
+// other state.
+export const STATE_FILTERS = ["pending", "proposal", "approved", "original", "auto_unreviewed"];

@@ -214,6 +214,18 @@ fn classify_inner(
             "A resume approved for Pi needs `auto` and the Pi confirmation it was approved with",
         ));
     }
+    // 02 in the CLI (owner, 2026-12-02, for 0.8): the confirmation names the
+    // agent the user approved. The token of the PI_CONFIRMATION_REQUIRED stop
+    // names Pi, so `--confirm` with it is the same resume as the window's
+    // approval; the preview's token names `auto`. The agent is part of the
+    // hash too, so a renamed token is refused like any changed one.
+    let pi_resume = options.pi_resume
+        || (options.agent == "auto"
+            && options
+                .pi_confirmation
+                .as_deref()
+                .is_some_and(|token| token.starts_with(PI_RESUME_TOKEN_PREFIX)));
+    let confirmed_agent = if pi_resume { "pi" } else { "auto" };
     // A run that may use Pi checks its settings first, also when box.toml
     // was edited by hand: no preview, confirmation or call with an empty
     // provider or model (owner, 2026-11-18).
@@ -277,7 +289,7 @@ fn classify_inner(
     let estimated_agent_calls = if uses_claude { targets.len() } else { 0 };
     // A resume approved for Pi runs Pi alone, so Pi is its only provider.
     let providers = providers(
-        if options.pi_resume {
+        if pi_resume {
             "pi"
         } else {
             &options.agent
@@ -356,6 +368,7 @@ fn classify_inner(
     if options.agent == "pi" {
         estimated_tokens.direct_pi = pi_model.map(|model| {
             pi_confirmation(
+                "pi",
                 &config.classification_pi,
                 model,
                 &claude,
@@ -381,6 +394,7 @@ fn classify_inner(
             if pi_model.is_some_and(|model| {
                 *token
                     == pi_confirmation(
+                        confirmed_agent,
                         &config.classification_pi,
                         model,
                         &claude,
@@ -450,6 +464,7 @@ fn classify_inner(
             .filter(|_| options.dry_run && pi_possible && !target_ids.is_empty())
             .map(|model| {
                 pi_confirmation(
+                    confirmed_agent,
                     &config.classification_pi,
                     model,
                     &claude,
@@ -520,6 +535,7 @@ fn classify_inner(
                     &target.raw,
                     &target.files,
                 ),
+                auto_approval_refused: None,
             });
             expected.insert(target.id.clone(), target.expected_metadata);
             updates.insert(target.id, metadata);
@@ -558,7 +574,7 @@ fn classify_inner(
             let mut failures: Vec<(&str, String, String)> = Vec::new();
             let mut chosen: Option<agent_runner::AgentOutcome> = None;
             let mut skill_attempts = 0;
-            if matches!(options.agent.as_str(), "claude" | "auto") && !options.pi_resume {
+            if matches!(options.agent.as_str(), "claude" | "auto") && !pi_resume {
                 if let Some((code, message)) = &claude_stopped {
                     // Claude stopped the run earlier (limit or login): every
                     // later skill would stop the same way.
@@ -630,7 +646,10 @@ fn classify_inner(
                     .filter(|id| !updates.contains_key(*id))
                     .map(String::as_str)
                     .collect();
+                // Its token names Pi: `--confirm` with it resumes through
+                // Pi alone (02 in the CLI, 0.8).
                 let confirmation = pi_confirmation(
+                    "pi",
                     &config.classification_pi,
                     model,
                     &claude,
@@ -877,6 +896,7 @@ fn classify_inner(
             } else {
                 0
             },
+            auto_approval_refused: None,
         });
         expected.insert(target.id.clone(), target.expected_metadata);
         updates.insert(target.id, metadata);
@@ -942,7 +962,12 @@ fn classify_inner(
                 .map(|item| item.id.clone())
                 .collect::<Vec<_>>();
             match crate::review::approve_not_risky(vault, &ids) {
-                Ok(approved) => report.auto_approved = approved,
+                Ok(outcome) => {
+                    report.auto_approved = outcome.approved;
+                    for item in &mut report.items {
+                        item.auto_approval_refused = outcome.refused.get(&item.id).cloned();
+                    }
+                }
                 Err(error) => report.warnings.push(format!(
                     "AUTO_APPROVAL_FAILED: {}: {} The proposed descriptions wait for review.",
                     error.code, error.message
@@ -998,8 +1023,11 @@ pub fn pi_content_digest(raw: &str, files: &[String]) -> String {
 }
 
 /// Bind the resolved destination, settings, `--full` and each target's
-/// (id, digest) to one confirmation. IDs and settings hold no NUL.
+/// (id, digest) to one confirmation. IDs and settings hold no NUL. The
+/// token names `agent` and binds it: `pi` for the resume the stop asks for,
+/// `auto` for the preview's "Pi if needed" (02 in the CLI, 0.8).
 fn pi_confirmation(
+    agent: &str,
     settings: &crate::PiSettings,
     planned: &agent_runner::pi::ModelPlan,
     claude: &crate::ClaudeSettings,
@@ -1016,6 +1044,8 @@ fn pi_confirmation(
     let model_default = planned.model.model_default;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kinana-pi-confirmation-v3\0");
+    hasher.update(agent.as_bytes());
+    hasher.update(b"\0");
     for part in [
         settings.provider.as_str(),
         &planned.version,
@@ -1048,9 +1078,12 @@ fn pi_confirmation(
         model_default,
         skills: skills.len(),
         max_calls: skills.len() * 2,
-        token: format!("pc3.{}", hasher.finalize().to_hex()),
+        token: format!("pc3.{agent}.{}", hasher.finalize().to_hex()),
     }
 }
+
+/// The start of a Pi confirmation that resumes through Pi alone.
+const PI_RESUME_TOKEN_PREFIX: &str = "pc3.pi.";
 
 /// Reasons that mean Claude is not on this computer (or cannot run on this
 /// platform at all). Only these let `auto` use keywords (owner, 2026-11-18).
@@ -1060,8 +1093,9 @@ fn skill_failure(agent: &str, code: &str, attempts: usize) -> bool {
     matches!(code, "AGENT_TIMEOUT" | "AGENT_REFUSED")
         || (code == "INVALID_AGENT_PROPOSAL" && attempts == 2)
         // Item 44, option 3 (owner, 2026-12-02): Pi's output past its
-        // request-based limit belongs to this skill; the batch goes on.
-        || (agent == "pi" && code == "AGENT_OUTPUT_LIMIT")
+        // request-based limit belongs to this skill; the batch goes on. And
+        // Claude's past its 256 KiB, from 0.8 («44 لـ Claude: نعم»).
+        || (matches!(agent, "pi" | "claude") && code == "AGENT_OUTPUT_LIMIT")
 }
 
 /// Stop codes after which the user chooses the next step: the CLI exits 2
@@ -1764,7 +1798,7 @@ mod tests {
         assert!(skill_failure("claude", "INVALID_AGENT_PROPOSAL", 2));
         assert!(!skill_failure("claude", "INVALID_AGENT_PROPOSAL", 1));
         assert!(skill_failure("pi", "AGENT_OUTPUT_LIMIT", 1));
-        assert!(!skill_failure("claude", "AGENT_OUTPUT_LIMIT", 1));
+        assert!(skill_failure("claude", "AGENT_OUTPUT_LIMIT", 1));
         for code in [
             "AGENT_USAGE_LIMIT",
             "AGENT_NOT_LOGGED_IN",
@@ -1795,6 +1829,7 @@ mod tests {
             overlaps_with: vec!["api-peer".into()],
             confidence: 0.8,
             category_reason: String::new(),
+            description_support: Vec::new(),
         };
         apply_proposal(
             &mut metadata,

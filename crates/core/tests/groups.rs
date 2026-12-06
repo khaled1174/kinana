@@ -128,6 +128,7 @@ fn pending_proposal(overlaps: &[&str]) -> ClassificationProposal {
         overlaps_with: overlaps.iter().map(|id| (*id).to_string()).collect(),
         confidence: 0.8,
         category_reason: String::new(),
+        description_support: Vec::new(),
     }
 }
 

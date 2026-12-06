@@ -9,3 +9,4 @@
 /app/dist-e2e/
 /app/src-tauri/gen/
 /app/test-results/
+__pycache__/

@@ -77,7 +77,9 @@ const reasons:Record<string,[string,string]>={
  IO_ALREADY_EXISTS:["يوجد عنصر في الوجهة بالفعل؛ حُفظ دون استبدال.","The target already exists and was preserved."],
  IO_ERROR:["تعذّر الوصول إلى الملفات. تحقق من الموقع وصلاحياته.","Could not access files. Check the location and its permissions."],
  IO_UNSUPPORTED:["نظام الملفات في هذا الموقع لا يدعم عملية تحتاجها كنانة، والعملية والمسار في التفاصيل التقنية. استعمل مجلدًا على قرص محلي.","The file system at this location does not support an operation Kinana needs; the operation and the path are in the technical details. Use a folder on a local disk."],
- NETWORK_VOLUME_UNSUPPORTED:["هذا المجلد على قرص شبكة (SMB أو NFS أو AFP أو WebDAV)، وكنانة لا تكتب على أقراص الشبكة لأنها لا تضمن الحفظ الآمن فيها. لم يُكتب شيء. انقل المشروع أو المخزن إلى قرص محلي.","This folder is on a network disk (SMB, NFS, AFP or WebDAV). Kinana does not write to network disks because it cannot save safely there. Nothing was written. Move the project or vault to a local disk."],
+ NETWORK_VOLUME_UNSUPPORTED:["المخزن على قرص شبكة (SMB أو NFS أو AFP أو WebDAV)، والمخزن يبقى على قرص هذا الجهاز لأن الحفظ الآمن لا يُضمن هناك. لم يُكتب شيء. انقل المخزن إلى قرص محلي.","The vault is on a network disk (SMB, NFS, AFP or WebDAV). The vault stays on this Mac's disk because saving safely there is not guaranteed. Nothing was written. Move the vault to a local disk."],
+ NETWORK_PROJECT_CONSENT_REQUIRED:["هذا المشروع على قرص شبكة، والحفظ هناك أضعف من قرص هذا الجهاز. أعطِ موافقتك مرة واحدة لهذا المشروع ثم أعد المعاينة. لم يُكتب شيء.","This project is on a network disk, where saving is weaker than on this Mac's disk. Give your consent once for this project, then preview again. Nothing was written."],
+ IO_VERIFY_MISMATCH:["ما قُرئ من قرص الشبكة بعد الحفظ لا يطابق ما كُتب، فرُجّع المشروع كما كان. العملية والمسار في التفاصيل التقنية. تحقق من اتصال القرص ثم أعد المحاولة.","What was read back from the network disk after saving does not match what was written, so the project was put back as it was. The operation and the path are in the technical details. Check the disk's connection and retry."],
  BUSY:["هناك عملية جارية. انتظر اكتمالها أو ألغها أولًا.","Another operation is running. Finish or cancel it first."],
  CANCELLED:["أُلغيت العملية قبل الحفظ.","Cancelled before publication."],
  PROJECT_CANCELLED:["أُلغيت عملية المشروع قبل النشر.","Project operation cancelled before publication."],
@@ -105,7 +107,7 @@ const reasons:Record<string,[string,string]>={
  SOURCE_UPDATE_LOCAL_GIT_PRESERVED:["يتقدّم مرجع المصدر فقط. يبقى مجلد Git المحلي داخل المهارة كما هو.","Only the source reference advances. The skill keeps its local Git directory."],
  SOURCE_UPDATE_LOCAL_GIT:["توقف التحديث لأن داخل المهارة مجلد .git محليًا. سجل المخزن لا يستطيع استعادته. انقله خارج المهارة قبل إعادة المحاولة.","This update would replace a local .git directory inside the skill. Vault history cannot restore it. Move the directory outside the skill before retrying."],
  REMOTE_CREDENTIALS_HIDDEN:["العنوان المحفوظ محجوب لأنه يحتوي على بيانات اعتماد. أدخل عنوانًا خاليًا منها لاستبداله.","The stored remote is hidden because it contains credentials. Enter a credential-free address to replace it."],
- REMOTE_CREDENTIALS_REJECTED:["لا تُضمّن كلمات مرور أو توكنات في عنوان المستودع.","Do not embed passwords or tokens in a repository URL."],
+ REMOTE_CREDENTIALS_REJECTED:["لا تُضمّن كلمات مرور أو توكنات في عنوان المستودع. وإذا كانت «@» جزءًا من المسار فاكتبها %40.","Do not embed passwords or tokens in a repository URL. If '@' is part of the path, write it as %40."],
  REMOTE_LOCAL_CONFIG_ONLY:["سيُحفظ الربط محليًا فقط؛ لن يحدث تنزيل أو دفع تلقائي.","Only local remote configuration changes; no automatic fetch or push."],
  REMOTE_HISTORY_CONTAINS_LOCAL_PATHS:["قد يحتوي تاريخ المخزن على مسارات محلية. راجعه قبل أي مشاركة أو دفع.","Vault history may contain local paths. Review it before sharing or pushing."],
  SEARCH_INDEX_FALLBACK:["تعذّر استخدام فهرس البحث؛ استُخدمت ملفات المخزن مباشرة. يمكنك إعادة بناء الفهرس.","Search is using vault files directly. You can rebuild the index."],
@@ -144,6 +146,13 @@ const reasons:Record<string,[string,string]>={
  EVALS_SCHEMA:["evals.json لا يطابق صيغة skill-creator، أو فيه مسار يخرج من مجلد المهارة.","evals.json does not match skill-creator's format, or names a path outside the skill folder."],
  EVALS_NAME_MISMATCH:["skill_name في evals.json لا يطابق اسم المهارة.","skill_name in evals.json does not match the skill's name."],
  EVALS_DUPLICATE_ID:["في evals.json معرّف مكرر.","evals.json repeats an ID."],
+ EVAL_MD_TOO_LARGE:["evals/EVAL.md أكبر من 256 KiB، فلم يُقرأ.","evals/EVAL.md is over 256 KiB, so it was not read."],
+ EVAL_MD_NOT_UTF8:["evals/EVAL.md ليس نصًا بترميز UTF-8.","evals/EVAL.md is not UTF-8 text."],
+ EVAL_MD_NOT_REGULAR:["evals/EVAL.md أو مجلد evals رابط رمزي أو ليس من النوع المتوقع، فلم يُفتح.","evals/EVAL.md or the evals folder is a symbolic link or not of the expected kind, so it was not opened."],
+ EVALS_ROOT_FILE:["قُرئ evals.json في جذر المهارة لأن evals/evals.json غير موجود. المكان الرسمي evals/evals.json.","evals.json at the skill root was read because there is no evals/evals.json, the official place."],
+ EVALS_BOTH_FILES:["يوجد evals/evals.json وevals.json في الجذر. قُرئ evals/evals.json وحده.","Both evals/evals.json and a root evals.json exist. Only evals/evals.json was read."],
+ EVALS_EXPECTATIONS_FIELD:["في اختبار حقل expectations بلا assertions، فعُدّ هو. الحقل الرسمي assertions.","A test has expectations and no assertions, so its expectations were counted. The official field is assertions."],
+ EVALS_BOTH_FIELDS:["في اختبار الحقلان assertions وexpectations. عُدّ assertions وحده.","A test has both assertions and expectations. Only its assertions were counted."],
  EVALS_FILE_MISSING:["evals.json يذكر ملفًا غير موجود داخل مجلد المهارة.","evals.json names a file that is not in the skill folder."],
  PAIR_SKIPS_INVALID:["سجل الاقتراحات المتخطاة على هذا الجهاز غير صالح، وتُرك كما هو. لم يُسجَّل شيء.","The record of skipped suggestions on this Mac is invalid and was left unchanged. Nothing was recorded."],
  BUNDLE_PUBLICATION_NOTICE:["حُفظ تعريف الحزمة؛ راجع حالات التفعيل قبل تطبيقه على مشروع.","The bundle definition was saved; review activation status before applying it."],
@@ -241,6 +250,6 @@ export function agentReasonText(code:string,agent:string|undefined,language:stri
 export function reasonText(code:string,language:string):string {return reasons[code]?.[language==="ar"?0:1]||(language==="ar"?"تعذّرت العملية أو ورد تنبيه غير معروف. راجع الرمز والمسار ثم أعد المحاولة.":"An operation failed or returned an unknown notice. Review the code and path, then retry.");}
 // Codes whose text points to the technical details: the core message names
 // the operation, the path and the system error (0.7 item 32).
-const detailed=new Set(["IO_UNSUPPORTED","NETWORK_VOLUME_UNSUPPORTED"]);
+const detailed=new Set(["IO_UNSUPPORTED","NETWORK_VOLUME_UNSUPPORTED","IO_VERIFY_MISMATCH"]);
 export function errorDetail(error:{code:string;reason_code?:string;message?:string}):string|null{return detailed.has(error.reason_code||error.code)&&error.message?error.message:null;}
 export function errorText(error:{code:string;reason_code?:string},language:Language|string){return reasonText(error.reason_code||error.code,language);}

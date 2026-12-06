@@ -36,7 +36,7 @@ impl Temp {
             fs::create_dir_all(&source)?;
             fs::write(
                 source.join("SKILL.md"),
-                format!("---\nname: {id}\ndescription: Original text of {id}.\n---\n\n# {id}\n"),
+                format!("---\nname: {id}\ndescription: Original text of {id}.\n---\n\n# {id}\nReview the API contract.\nUse {id} before changing the API contract.\n"),
             )?;
             import::add(
                 &vault,
@@ -55,8 +55,15 @@ impl Drop for Temp {
     }
 }
 
-fn proposed(id: &str) -> String {
+/// The sentence a proposal adds to the original description.
+fn new_sentence(id: &str) -> String {
     format!("Use {id} before changing the API contract.")
+}
+
+/// A proposal keeps the sentence of the original description (0.8 review
+/// N1: leaving one out stops the automatic approval) and adds one.
+fn proposed(id: &str) -> String {
+    format!("Original text of {id}. {}", new_sentence(id))
 }
 
 fn save_proposals(vault: &Vault, ids: &[&str]) -> Result<()> {
@@ -75,6 +82,7 @@ fn save_proposals(vault: &Vault, ids: &[&str]) -> Result<()> {
             overlaps_with: Vec::new(),
             confidence: 0.9,
             category_reason: String::new(),
+            description_support: Vec::new(),
         });
         updates.insert(id.to_string(), metadata);
     }
@@ -322,5 +330,48 @@ fn the_pending_list_is_read_only_and_marks_proposals_for_a_previous_source() -> 
     assert_eq!(pending[0].proposed, proposed("batch-alpha"));
     assert_eq!(snapshot(&vault.root)?, before);
     assert_eq!(gitlog::head(&vault.root)?, head);
+    Ok(())
+}
+
+/// KIN-27 (owner, 2026-12-04): the pending list and the window's detail
+/// (`pending_support`) name every new sentence with the result of its quote,
+/// read only.
+#[test]
+fn the_pending_list_names_each_new_sentence_and_its_quote() -> Result<()> {
+    let temp = Temp::new()?;
+    let vault = temp.vault()?;
+    save_proposals(&vault, &["batch-alpha", "batch-beta"])?;
+    let mut metadata = edit::read_metadata(&vault, "batch-beta")?;
+    let proposal = metadata.proposal.as_mut().expect("saved");
+    proposal.description_support = vec![kinana_core::SupportClaim {
+        sentence: new_sentence("batch-beta"),
+        file: "SKILL.md".into(),
+        // The whole sentence, word for word after the spaces (owner,
+        // 2026-12-05).
+        quote: "Use batch-beta  before changing\nthe API contract.".into(),
+    }];
+    edit::apply(
+        &vault,
+        &BTreeMap::from([("batch-beta".to_string(), metadata)]),
+        "Quote the proposal",
+        false,
+    )?;
+    let before = snapshot(&vault.root)?;
+    let pending = review::pending(&vault)?;
+    let alpha = &pending[0].support;
+    assert_eq!(alpha.len(), 1);
+    assert_eq!(alpha[0].sentence, new_sentence("batch-alpha"));
+    assert!(!alpha[0].supported);
+    assert_eq!(alpha[0].reason_code.as_deref(), Some("QUOTE_MISSING"));
+    let beta = &pending[1].support;
+    assert!(beta[0].supported, "{beta:?}");
+    assert_eq!(
+        beta[0].quote.as_deref(),
+        Some("Use batch-beta before changing the API contract.")
+    );
+    assert_eq!(beta[0].file.as_deref(), Some("SKILL.md"));
+    assert_eq!(review::pending_support(&vault, "batch-beta")?, *beta);
+    assert!(review::pending_support(&vault, "batch-gamma")?.is_empty());
+    assert_eq!(snapshot(&vault.root)?, before);
     Ok(())
 }

@@ -71,6 +71,7 @@ fn plant_proposal(sandbox: &Sandbox, id: &str, description: &str) {
         overlaps_with: vec![],
         confidence: 0.9,
         category_reason: String::new(),
+        description_support: Vec::new(),
     });
     let result = edit::apply(
         &vault,

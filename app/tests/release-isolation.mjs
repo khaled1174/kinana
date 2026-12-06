@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withE2EIdentity } from './support/e2e-identity.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const evidence = process.env.KINANA_UI_EVIDENCE||path.join(root, 'docs/evidence/phase-6/batch-4-5');
 const binaries = Object.fromEntries(['release', 'e2e'].map(mode => [mode,
@@ -42,6 +43,8 @@ for (const [mode, binary] of Object.entries(binaries)) {
   for (const marker of ['KINANA_E2E_HOME','SKILLSBOX_E2E_HOME','KINANA_E2E_REVEAL_LOG']) {
     assert.equal(strings.includes(marker), mode === 'e2e', `${mode}: unexpected test home override ${marker}`);
   }
+  // 0.8 (owner decision 2026-12-05): the simulated network folder is in the .e2e build only.
+  assert.equal(strings.includes('KINANA_TEST_NETWORK_VOLUME'), mode === 'e2e', `${mode}: unexpected network simulation`);
   report.binaries[mode] = { binary, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex'), plugins: checks };
   console.log(`PASS ${mode}: native plugin symbols/strings ${mode === 'e2e' ? 'present (positive control)' : 'absent'}`);
 }
@@ -64,10 +67,10 @@ async function isOpen(port) {
     socket.on('timeout', () => { socket.destroy(); resolve(false); });
   });
 }
-async function checkRuntime(mode) {
+async function checkRuntime(mode, identityEnv = {}) {
   const home = mkdtempSync(path.join(tmpdir(), 'kinana-isolation-'));
   const port = await freePort();
-  const child = spawn(binaries[mode], [], { env: { ...process.env, HOME: home, TAURI_WEBDRIVER_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(binaries[mode], [], { env: { ...process.env, ...identityEnv, HOME: home, TAURI_WEBDRIVER_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] });
   const output = [];
   child.stdout.on('data', data => output.push(data)); child.stderr.on('data', data => output.push(data));
   child.on('error', error => { output.push(String(error)); });
@@ -104,12 +107,27 @@ async function checkRuntime(mode) {
   } finally {
     child.kill('SIGTERM');
     await Promise.race([new Promise(resolve => child.once('exit', resolve)), delay(3000)]);
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await Promise.race([new Promise(resolve => child.once('exit', resolve)), delay(3000)]);
+    }
     writeFileSync(path.join(evidence, `isolation-${mode}-app.txt`), output.join(''));
     rmSync(home, { recursive: true, force: true });
   }
 }
 await checkRuntime('release');
-await checkRuntime('e2e');
+// The .e2e positive control runs in the .e2e app's temporary identity, as in
+// scripts/run-isolated-ui.py: refused if its ~/Library data exists, its
+// ~/Library paths moved into the session folder afterwards and only the
+// Darwin folders it created removed (0.8 backlog, owner 2026-12-03).
+const identitySession = mkdtempSync('/private/tmp/kinana-release-e2e-');
+mkdirSync(path.join(identitySession, 'tmp'));
+const python = process.env.KINANA_PYTHON ?? 'python3';
+const { identity } = await withE2EIdentity(
+  { command: [python, '-I', '-B', path.join(root, 'scripts', 'e2e-identity.py')], session: identitySession },
+  env => checkRuntime('e2e', env).finally(() => delay(2000)),
+);
+report.e2e_identity = { session: identitySession, ...identity };
+console.log(`PASS e2e identity: ${identity.archived.length} ~/Library paths moved to ${identitySession}/macos-data, ${identity.darwin_e2e_cleanup.length} Darwin folders removed, ${identity.darwin_e2e_kept.length} from before kept`);
 writeFileSync(path.join(evidence, 'release-isolation.json'), JSON.stringify(report, null, 2)+'\n');
 console.log('PASS default release isolation; rerun this acceptance check for the final phase-7 artifact');

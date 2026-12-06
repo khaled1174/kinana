@@ -357,3 +357,34 @@ fn non_utf8_names_are_hashed_losslessly_and_hidden_directories_are_ignored() {
     let report = scan::scan(std::slice::from_ref(&tree.0), &[]).unwrap();
     assert!(report.entries.is_empty());
 }
+
+/// 0.8 item 20 (owner, 2026-12-02, option a): `scan` hashed a skill root with
+/// its `.git`, while import and the index leave it out, so a skill that is its
+/// own Git repository showed as a variant of itself. The scan hash now leaves
+/// out the root `.git` too: the same skill is a duplicate, with the hash import
+/// records. A nested `.git` deeper in the skill still counts.
+#[test]
+fn item20_scan_hash_leaves_out_the_skill_root_git_like_import() {
+    let tree = Tree::new();
+    let skill = tree.skill("project/.claude/skills/review", "review", "Review.");
+    let recorded = hash::hash_directory(&skill).unwrap();
+    let git = skill.join(".git");
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    let known = vec![record("review", recorded.clone())];
+
+    let report = scan::scan(std::slice::from_ref(&tree.0), &known).unwrap();
+
+    assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
+    assert_eq!(report.entries[0].status, ScanStatus::Duplicate);
+    assert_eq!(report.entries[0].content_hash.as_deref(), Some(recorded.as_str()));
+    assert_eq!(report.entries[0].skill_id.as_deref(), Some("vault-review"));
+
+    // A nested repository is part of the payload: a different hash.
+    let nested = skill.join("assets/.git");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let report = scan::scan(std::slice::from_ref(&tree.0), &known).unwrap();
+    assert_eq!(report.entries[0].status, ScanStatus::Variant);
+}

@@ -1180,6 +1180,155 @@ fn item16_pass_cookie_and_password_sentence_values_are_withheld() {
     }
 }
 
+/// 0.8 item 16 (owner, 2026-12-02): `-b` is curl's cookie option; in other
+/// commands (`git checkout -b`, `git clone -b`) the excerpt is shown. The
+/// narrowing is in the excerpt only: the level is the same with or without
+/// `-b`, and curl's `-b` (also after `sudo` or in a cluster) stays withheld.
+#[test]
+fn item16_b_outside_curl_keeps_the_excerpt_shown() {
+    use kinana_core::Audit;
+    for (text, without_b) in [
+        (
+            "git clone -b main https://example.invalid/repo.git",
+            "git clone https://example.invalid/repo.git",
+        ),
+        (
+            "git checkout -b feature/login; curl https://example.invalid",
+            "git checkout feature/login; curl https://example.invalid",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(text)).unwrap();
+        assert!(
+            audit
+                .details
+                .iter()
+                .any(|d| d.rule == "network" && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+            "{text}: {:?}",
+            audit.details
+        );
+        let plain = Scratch::new();
+        assert_eq!(
+            audit.level,
+            audit_skill(&plain.skill(without_b)).unwrap().level,
+            "{text}"
+        );
+        // Read back with the current rules, the stored excerpt is shown too.
+        let stored = toml::to_string(&serde_json::to_value(&audit).unwrap()).unwrap();
+        let loaded: Audit = toml::from_str(&stored).unwrap();
+        assert!(
+            loaded.details.iter().any(|d| d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+            "read back: {text}"
+        );
+    }
+    let marker = ["SYNTHETIC", "DO_NOT_EXPOSE", "16b"].join("_");
+    for text in [
+        format!("sudo curl -b 'session={marker}' https://example.invalid"),
+        format!("env A=1 curl -Lb session={marker} https://example.invalid"),
+        format!("git checkout main; curl -b session={marker} https://example.invalid"),
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(&text)).unwrap();
+        assert!(
+            !serde_json::to_string(&audit).unwrap().contains(&marker),
+            "{text}: {:?}",
+            audit.details
+        );
+    }
+}
+
+/// 0.8 item 16, after the automated security review (2026-12-04): `-b` is
+/// shown only in a segment whose command is known not to take a cookie
+/// there (git, after a listed subcommand since the re-review, N6). Any
+/// other spelling of curl, or an unknown command, keeps the excerpt
+/// withheld (fail closed).
+#[test]
+fn item16_b_stays_withheld_unless_the_command_is_known_not_to_take_a_cookie() {
+    let marker = ["SYNTHETIC", "DO_NOT_EXPOSE", "16c"].join("_");
+    for text in [
+        format!("(curl -b session={marker} https://example.invalid)"),
+        format!("curl.exe -b session={marker} https://example.invalid"),
+        format!("\"curl\" -b session={marker} https://example.invalid"),
+        format!("c\"ur\"l -b session={marker} https://example.invalid"),
+        format!("$tool -b session={marker} https://example.invalid"),
+        format!("./git -b session={marker} https://example.invalid"),
+        format!("wget -b session={marker} https://example.invalid"),
+        format!("git checkout -b x $(curl -b session={marker} https://example.invalid)"),
+        format!("x=1; curl -b session={marker} https://example.invalid"),
+        format!("git checkout -b x `curl -b session={marker} https://example.invalid`"),
+        format!("git checkout -b x \"$(curl -b session={marker} https://example.invalid)\""),
+        format!("git -c alias.x='!curl' x -b session={marker} https://example.invalid"),
+        format!("git checkout main curl -b session={marker} https://example.invalid"),
+        format!("tar --to-command=curl -b session={marker} -xf x.tar"),
+        format!("tar -I curl -b session={marker} -xf x.tar"),
+        // Re-review N6: tar is no longer an exception.
+        format!("tar -b session={marker} -xf x.tar | curl https://example.invalid"),
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(&text)).unwrap();
+        assert!(
+            !serde_json::to_string(&audit).unwrap().contains(&marker),
+            "{text}: {:?}",
+            audit.details
+        );
+    }
+}
+
+/// N6 and N7 (security re-review of 0.8, round 2): a git alias defined
+/// elsewhere (`git fetchit`) may run curl with the `-b` it receives, and
+/// tar's `-I`/`-F` checks never matched the lowercased text. The `-b`
+/// exception is now for git only, and only when the first word after git
+/// that is not an option is checkout, switch, branch, worktree or clone; an
+/// option before it that can run or hide a command ends it (recommendation
+/// of the coordinator, waiting for the owner; rules version stays 6).
+#[test]
+fn n6_b_is_shown_only_after_a_listed_git_subcommand() {
+    let marker = ["SYNTHETIC", "DO_NOT_EXPOSE", "16r"].join("_");
+    for text in [
+        format!("git fetchit -b session={marker} https://example.invalid"),
+        format!("/usr/bin/git fetchit -b session={marker} https://example.invalid"),
+        format!("git -C repo fetchit -b session={marker} https://example.invalid"),
+        format!("git -c alias.fetchit=x checkout -b session={marker} https://example.invalid"),
+        format!("git --exec-path=/tmp/x checkout -b session={marker} https://example.invalid"),
+        format!("tar -b session={marker} -xf x.tar https://example.invalid"),
+        format!("tar -I ./unpack -b session={marker} -xf x.tar https://example.invalid"),
+        // An option that takes a value before the subcommand: for git
+        // `checkout` is the value of --work-tree and `fetchit` the
+        // subcommand (automated review of the N6 fix).
+        format!("git --work-tree checkout fetchit -b session={marker} https://example.invalid"),
+        format!("git --git-dir x checkout -b session={marker} https://example.invalid"),
+        format!("git --work-tree=x checkout -b session={marker} https://example.invalid"),
+        format!("git --namespace x checkout -b session={marker} https://example.invalid"),
+        format!("git --no-pager=x checkout -b session={marker} https://example.invalid"),
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(&text)).unwrap();
+        assert!(
+            !serde_json::to_string(&audit).unwrap().contains(&marker),
+            "{text}: {:?}",
+            audit.details
+        );
+    }
+    for text in [
+        "git checkout -b feature/login; curl https://example.invalid",
+        "/usr/bin/git switch -b feature/login; curl https://example.invalid",
+        "git --no-pager branch -b feature/login; curl https://example.invalid",
+        "git worktree add -b feature ../wt; curl https://example.invalid",
+        "git clone -b main https://example.invalid/repo.git",
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(text)).unwrap();
+        assert!(
+            audit
+                .details
+                .iter()
+                .any(|d| d.rule == "network" && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+            "{text}: {:?}",
+            audit.details
+        );
+    }
+}
+
 #[test]
 fn loaded_audits_withhold_legacy_excerpts_but_keep_the_reason_and_location() {
     use kinana_core::Audit;

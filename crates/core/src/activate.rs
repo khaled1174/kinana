@@ -28,7 +28,22 @@ pub(crate) struct Plan {
     writes: Vec<PlannedWrite>,
     observations: Vec<(PathBuf, Option<Snapshot>)>,
     anchors: Vec<(PathBuf, fs::Metadata)>,
+    /// The consented network project root, when the project is on one.
+    network: Option<PathBuf>,
 }
+
+/// The mode of a `use` that names none (0.8 phase 1, owner decision
+/// 2026-12-04): copy in a project on a network volume, where a link would
+/// point to this Mac's vault; link elsewhere.
+pub fn default_mode(project: &Path) -> &'static str {
+    match index::validate_path(project) {
+        Ok(project) if crate::volumes::is_network(&project) => "copy",
+        _ => "link",
+    }
+}
+
+/// The warning of a link in a project on a network volume.
+pub const NETWORK_LINK_WARNING: &str = "This project is on a network volume: a linked skill points to the vault on this Mac, so it is broken from any other machine and from the server itself. Use --mode copy to keep a copy in the project.";
 
 pub fn activate(vault: &Vault, options: &ActivateOptions) -> Result<ActivationReport> {
     activate_cli(vault, options, None, false)
@@ -119,7 +134,7 @@ impl Plan {
         let anchors = self
             .anchors
             .iter()
-            .map(|(path, meta)| (path, transaction::anchor_identity(meta)))
+            .map(|(path, meta)| (path, transaction::path_identity(path, meta)))
             .collect::<Vec<_>>();
         let mut report = self.report.clone();
         report.dry_run = true;
@@ -142,7 +157,8 @@ pub(crate) fn prepare_adopt(
 
 pub(crate) fn execute(vault: &Vault, mut plan: Plan, dry_run: bool) -> Result<ActivationReport> {
     plan.validate_staging(vault)?;
-    transaction::preflight(&plan.writes, &plan.observations, &plan.anchors)?;
+    let network = plan.network.iter().cloned().collect::<Vec<_>>();
+    transaction::preflight_with(&plan.writes, &plan.observations, &plan.anchors, &network)?;
     if dry_run || !plan.report.changed {
         return Ok(plan.report);
     }
@@ -176,11 +192,12 @@ pub(crate) fn execute(vault: &Vault, mut plan: Plan, dry_run: bool) -> Result<Ac
         }
         Ok(())
     };
-    let mut filesystem = ActivationTransaction::prepare_guarded(
+    let mut filesystem = ActivationTransaction::prepare_network(
         plan.writes,
         plan.observations,
         plan.anchors,
         &check_private_stage,
+        network,
     )?;
     if let Some(bytes) = filesystem.staged_file(&lockfile::write_path(&plan.report.project)?) {
         plan.report.lock = lockfile::parse(bytes)?;
@@ -244,6 +261,10 @@ fn plan(
             "Choose a project outside the vault and global skill directories",
         ));
     }
+    // 0.8 phase 1: the vault stays on this Mac's disk; a project on a
+    // network volume needs the user's consent (`network_projects`).
+    crate::volumes::refuse_network(&root)?;
+    let network = crate::network_projects::gate(vault, &project, options.accept_network)?;
     vault.config()?;
     let records = vault.records()?;
     for source in records.iter().flat_map(|record| &record.source.found_in) {
@@ -853,6 +874,16 @@ fn plan(
     }
     suggestions.sort();
     suggestions.dedup();
+    let network_use = crate::volumes::network_type(&project).map(|volume| {
+        let links_local_only = items.iter().any(|item: &ActivationItem| item.mode == "link");
+        if links_local_only {
+            warnings.push(NETWORK_LINK_WARNING.into());
+        }
+        crate::models::NetworkUse {
+            volume,
+            links_local_only,
+        }
+    });
     let changed = !writes.is_empty() || index_changed;
     Ok(Plan {
         report: ActivationReport {
@@ -865,6 +896,7 @@ fn plan(
             gitignore_suggestions: suggestions,
             warnings,
             preview_token: None,
+            network: network_use,
         },
         risky,
         risky_stages,
@@ -873,6 +905,7 @@ fn plan(
         writes,
         observations,
         anchors: anchors.into_iter().collect(),
+        network,
     })
 }
 

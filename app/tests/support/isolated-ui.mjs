@@ -29,6 +29,19 @@ export function revealLog(session) {
   return path.join(session.base, 'reveal-requests.jsonl');
 }
 
+// 0.8 (owner decision 2026-12-05): the folder the .e2e build reports as smbfs
+// for the network consent spec, inside the session's own folder. Only that
+// spec's app gets KINANA_TEST_NETWORK_VOLUME (kinana-core feature
+// e2e-network-simulation; release builds never read it).
+export const NETWORK_CONSENT_SPEC = 'network-consent';
+export function networkShare(session) {
+  return path.join(session.base, 'network-share');
+}
+export function networkEnv(session) {
+  return process.env.KINANA_ISOLATED_SPEC === NETWORK_CONSENT_SPEC
+    ? {KINANA_TEST_NETWORK_VOLUME: networkShare(session)} : {};
+}
+
 export function e2eService(session, extra = {}) {
   return ['@wdio/tauri-service', {
     driverProvider: 'embedded',

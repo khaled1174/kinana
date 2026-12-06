@@ -34,7 +34,7 @@ export function BatchReviewDialog({t,onClose,onSaved}:{t:Text;onClose:()=>void;o
    <div className="batch-review-list">{items.map(item=><article key={item.id} className="batch-review-item" data-testid={`batch-item-${item.id}`} data-blocked={item.source_changed}>
     <label className="checkbox-label"><Checkbox data-testid={`batch-select-${item.id}`} disabled={busy||item.source_changed||(full&&!selected.includes(item.id))} checked={selected.includes(item.id)} onCheckedChange={on=>setSelected(old=>toggle(old,item.id,on===true))}/><strong dir="auto">{visibleName(item.name)}</strong></label>
     {item.source_changed&&<p role="note">{w.alone} {reasonText("SOURCE_CHANGED_WITH_PENDING_PROPOSAL",t.locale)}</p>}
-    <DescriptionReview original={item.current} proposed={item.proposed} t={t}/>
+    <DescriptionReview original={item.current} proposed={item.proposed} support={item.support} t={t}/>
    </article>)}</div></>}
   <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>{t.cancel}</Button><Button data-testid="batch-accept" disabled={busy||!selected.length} onClick={()=>void review()}><Check data-icon="inline-start"/>{w.accept(selected.length)}</Button></DialogFooter>
  </DialogContent>

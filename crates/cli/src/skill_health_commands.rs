@@ -83,6 +83,12 @@ pub(crate) fn health(vault: &Vault, id: &str, with_text: bool, json: bool) -> Re
             .as_str()
             .unwrap_or_default()
     ));
+    text.push_str(&format!(
+        "\nevals/EVAL.md: {}",
+        json_value(&health.eval_guide)?["status"]
+            .as_str()
+            .unwrap_or_default()
+    ));
     output::emit(&health, json, &text)
 }
 

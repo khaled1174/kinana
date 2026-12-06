@@ -20,7 +20,9 @@ fn import(s: &Sandbox, id: &str) {
     fs::create_dir(&source).unwrap();
     fs::write(
         source.join("SKILL.md"),
-        format!("---\nname: {id}\ndescription: Review React components\n---\n# Body\n"),
+        // The body holds the quoted line: the frontmatter is not searched
+        // (automated security review of the 0.8 fixes).
+        format!("---\nname: {id}\ndescription: Review React components.\n---\n# Body\nReview the components.\nReview React components for accessibility.\n"),
     )
     .unwrap();
     let out = s.run(&["add", source.to_str().unwrap(), "--json"]);
@@ -29,7 +31,8 @@ fn import(s: &Sandbox, id: &str) {
 
 /// A fake `claude` on a private PATH. `mode`: "broken" fails every call
 /// (capability unproven, no model call); "ok" returns a valid proposal;
-/// "fail-b" answers for every skill except the one named `b`; "limit-b",
+/// "fail-b" answers for every skill except the one named `b`; "flood-b"
+/// writes past Claude's output limit for `b`; "limit-b",
 /// "credit-b" and "login-b" stop at `b` with a usage limit, no credit, or
 /// no sign-in.
 #[cfg(unix)]
@@ -38,7 +41,10 @@ fn fake_claude(s: &Sandbox, mode: &str) -> std::ffi::OsString {
     let bin = s.root.join(format!("bin-{mode}"));
     fs::create_dir(&bin).unwrap();
     let trace = s.root.join(format!("calls-{mode}.txt"));
-    let proposal = json!({"category":"web-frontend","category_reason":"Reviews browser components.","stack":["react"],"stage":["review"],"tags":["react"],"role":"Review UI","when_to_use":"Before UI changes","when_not":"Backend work","improved_description":"Review React component accessibility","overlaps_with":[],"confidence":0.9});
+    let proposal = json!({"category":"web-frontend","category_reason":"Reviews browser components.","stack":["react"],"stage":["review"],"tags":["react"],"role":"Review UI","when_to_use":"Before UI changes","when_not":"Backend work","improved_description":"Review React components. Review React components for accessibility.","overlaps_with":[],"confidence":0.9,
+        // KIN-27: the one new sentence, quoted from SKILL.md. The sentence
+        // of the original description stays (0.8 review N1).
+        "description_support":[{"sentence":"Review React components for accessibility.","file":"SKILL.md","quote":"Review React components for accessibility."}]});
     let script = r#"#!/usr/bin/python3
 import json, sys
 with open(@TRACE@, 'a') as file: file.write(' '.join(sys.argv[1:2]) + '\n')
@@ -70,6 +76,10 @@ else:
         print(json.dumps({'type':'assistant','message':message}))
         print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True}))
         sys.exit(1)
+    if @MODE@ == 'flood-b' and 'name: b\n' in text:
+        # Past Claude's 256 KiB stdout limit (item 44).
+        sys.stdout.write(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'x' * (300 * 1024)}]}}) + '\n')
+        sys.stdout.flush()
     if @MODE@ == 'invalid-b' and 'name: b\n' in text:
         call = {'type':'tool_use','name':'StructuredOutput','id':'fixture-call','input':{'__unparsedToolInput':'fixture'}}
         print(json.dumps({'type':'assistant','message':{'content':[call]}}))
@@ -587,6 +597,8 @@ fn invalid_structured_reply_skips_only_that_skill_after_one_retry() {
         for id in ["a", "b", "c"] {
             import(&s, id);
         }
+        // Owner 2026-12-05: off by default; this run counts its commit.
+        support::automatic_approval(&s.vault);
         let head = kinana_core::gitlog::head(&s.vault).unwrap();
         let original = fs::read(s.vault.join("meta/b.toml")).unwrap();
         let path = fake_claude(&s, "invalid-b");
@@ -622,6 +634,63 @@ fn invalid_structured_reply_skips_only_that_skill_after_one_retry() {
             .unwrap();
         assert!(parent.status.success());
         assert_eq!(String::from_utf8(parent.stdout).unwrap().trim(), head);
+    }
+}
+
+/// Item 44 for Claude (owner, 2026-12-02, for 0.8: «44 لـ Claude: نعم»): a
+/// Claude reply past its output limit belongs to that skill, as Pi's has
+/// since 0.7. The skill is skipped by name and the batch goes on, with
+/// Claude named and under `auto` (Pi off); nothing is written for it.
+#[cfg(unix)]
+#[test]
+fn item44_claude_output_limit_skips_that_skill_by_name_and_the_batch_goes_on() {
+    for agent in ["claude", "auto"] {
+        let s = Sandbox::new();
+        s.initialize();
+        for id in ["a", "b", "c"] {
+            import(&s, id);
+        }
+        let original = fs::read(s.vault.join("meta/b.toml")).unwrap();
+        let path = fake_claude(&s, "flood-b");
+        let (exit, report) = run_with(&s, &path, &["classify", "--all", "--yes", "--agent", agent]);
+        assert_eq!(exit, Some(2), "{agent}: {report}");
+        assert!(report.get("stopped").is_none(), "{agent}: {report}");
+        assert_eq!(
+            report["skipped"],
+            json!([{"id":"b","agent":"claude","reason_code":"AGENT_OUTPUT_LIMIT","attempts":1}]),
+            "{agent}"
+        );
+        assert_eq!(report["committed"], true, "{agent}");
+        assert_eq!(
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| (item["id"].as_str().unwrap(), item["classified_by"].as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [("a", "claude"), ("c", "claude")],
+            "{agent}"
+        );
+        assert_eq!(fs::read(s.vault.join("meta/b.toml")).unwrap(), original);
+        // The text report names it too.
+        let s = Sandbox::new();
+        s.initialize();
+        import(&s, "b");
+        let path = fake_claude(&s, "flood-b");
+        let out = Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .current_dir(&s.root)
+            .env("HOME", &s.home)
+            .env("PATH", &path)
+            .arg("--vault")
+            .arg(&s.vault)
+            .args(["classify", "b", "--agent", agent])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("Skipped b (claude: AGENT_OUTPUT_LIMIT, 1 attempts)"),
+            "{agent}: {text}"
+        );
     }
 }
 

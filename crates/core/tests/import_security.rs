@@ -1087,6 +1087,7 @@ fn reimport_preserves_pending_proposals_approvals_and_unknown_metadata() -> Resu
         overlaps_with: vec![],
         confidence: 0.8,
         category_reason: String::new(),
+        description_support: Vec::new(),
     };
     value
         .as_table_mut()

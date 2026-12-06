@@ -1,5 +1,7 @@
 import type {RulesUpgrade} from "./lib/audit-rules";
+import type {SentenceSupport} from "./lib/description-support";
 import { invoke } from "@tauri-apps/api/core";
+import type {NetworkProject} from "./lib/network-project";
 export type CoreError = { code: string; reason_code?:string; message: string };
 export type Agent = {name:string;available:boolean;project_skills:string;global_skills:string};
 export type Bootstrap = {version:string;agents:Agent[];home:string;vault:string;first_run:boolean;startup_error:CoreError|null;router_moved:{from:string;to:string}|null;audit_rules:{older:number;rules_version:number}|null};
@@ -9,8 +11,8 @@ export type Proposal = {category_reason?:string;category:string;stack?:string[];
 export type Metadata = {classification_context?:{prompt_version:number;category_reason:string};id:string;pinned:boolean;classification:{category:string;stack?:string[];stage?:string[];tags:string[];role:string;when_to_use:string;when_not:string;classified_by:string};description:{original:string;improved:string|null;active:string;approved_at:string|null};audit:Audit;proposal_source_changed?:boolean;proposal?:Proposal};
 export type Filter = {query:string;category:string|null;stack?:string|null;stage?:string|null;audit:string|null;agent:string|null;state:string|null;pinned:boolean};
 export const emptyFilter:Filter={query:"",category:null,audit:null,agent:null,state:null,pinned:false};
-export type Catalog = {vault:string;categories:string[];stacks:string[];stages:string[];total:number;items:{skill:Skill;state:string;classified_by:string}[];warnings:string[];diagnostic_codes?:string[]};
-export type Detail = {skipped_classification?:{agent:string;reason_code:string;skipped_at:string};classification_history_unavailable?:boolean;frontmatter:string;markdown_body:string;detail:{skill:Skill;metadata:Metadata;raw_skill_md:string;locations:string[];variants:{path:string;content_hash:string|null;status:string}[]};projects:string[];warnings:string[];diagnostic_codes?:string[]};
+export type Catalog = {vault:string;categories:string[];stacks:string[];stages:string[];total:number;items:{skill:Skill;state:string;classified_by:string;auto_approved_unreviewed?:boolean}[];warnings:string[];diagnostic_codes?:string[]};
+export type Detail = {description_support?:SentenceSupport[];auto_approved_unreviewed?:boolean;skipped_classification?:{agent:string;reason_code:string;skipped_at:string};classification_history_unavailable?:boolean;frontmatter:string;markdown_body:string;detail:{skill:Skill;metadata:Metadata;raw_skill_md:string;locations:string[];variants:{path:string;content_hash:string|null;status:string}[]};projects:string[];warnings:string[];diagnostic_codes?:string[]};
 export type Bundle = {name:string;title:string;agents:string[];skills:{id:string;role:string;group?:string;audit_level?:string}[];risky_members?:number};
 export type Groups = {candidates:{skill_ids:string[];category:string|null;reasons:string[];reason_code?:string}[];warnings:string[];diagnostic_codes?:string[]};
 export type ImportReport = {source:string;dry_run:boolean;requires_preparation:boolean;items:{id:string|null;name:string|null;path:string;status:string;content_hash:string|null;review_token:string|null;description?:string|null;audit:Audit;selected:boolean;error:string|null;reason_code?:string|null}[];imported:string[];duplicates:string[];variants:string[];committed:boolean;warnings:string[];diagnostic_codes?:string[]};
@@ -25,8 +27,8 @@ export type PiModel = {id:string;context:string;max_out:string;thinking:boolean;
 export type PiProvider = {id:string;models:PiModel[];default_model:string|null;default_listed:boolean};
 export type PiModelList = {version:string;providers:PiProvider[];skipped_rows:number};
 export type SkippedClassification = {id:string;agent:string;reason_code:string;attempts:number};
-export type ClassificationReport = {agent?:string;providers?:ProviderStatus[];stopped?:ClassificationStop;skipped?:SkippedClassification[];pi_confirmation?:PiConfirmation;auto_approved?:AutoApproval;committed:boolean;dry_run:boolean;selected:number;estimated_agent_calls:number;estimated_tokens:TokenEstimate;agent_calls:number;items:{id:string;classified_by:string;proposal_created:boolean;warnings:string[];reason_code?:string;searched_locations?:string[];diagnostic_codes?:string[]}[];warnings:string[];diagnostic_codes?:string[]};
-export type PendingDescription = {id:string;name:string;current:string;proposed:string;source_changed:boolean};
+export type ClassificationReport = {agent?:string;providers?:ProviderStatus[];stopped?:ClassificationStop;skipped?:SkippedClassification[];pi_confirmation?:PiConfirmation;auto_approved?:AutoApproval;committed:boolean;dry_run:boolean;selected:number;estimated_agent_calls:number;estimated_tokens:TokenEstimate;agent_calls:number;items:{id:string;classified_by:string;proposal_created:boolean;warnings:string[];reason_code?:string;searched_locations?:string[];diagnostic_codes?:string[];auto_approval_refused?:{reason_code:string;sentences?:SentenceSupport[]}}[];warnings:string[];diagnostic_codes?:string[]};
+export type PendingDescription = {id:string;name:string;current:string;proposed:string;source_changed:boolean;support:SentenceSupport[]};
 export type BatchReview = {decision:string;items:{id:string;original:string;current:string;proposed:string;active:string}[];preview_token:string;requires_confirmation:boolean;dry_run:boolean;committed:boolean};
 export type ClassificationProgress = {total:number;completed:number;skipped:number;current_id:string|null};
 // 0.6 skill health (SPEC §1.1–§1.6; JSON proposal §2 and §4).
@@ -34,10 +36,14 @@ export type HealthAgent = "claude"|"codex"|"cursor";
 export type LoadEffect = "loads"|"loads_with_caveat"|"contradicts_docs"|"does_not_load"|"hint";
 export type AgentLoadFinding = {rule:string;category:"docs"|"spec"|"style";effect:LoadEffect;source?:string;read_on?:string};
 export type AgentLoad = {agent:HealthAgent|"any";status:LoadEffect;findings:AgentLoadFinding[]};
-export type EvalsState = {status:"absent"}|{status:"valid";count:number;items:{id:string;prompt_chars:number;has_expected_output:boolean;files:number;expectations:number}[]}|{status:"invalid";reason_code:string};
+// 0.8 item 45: `file` is the file read (evals/evals.json first), `warnings` why with a warning.
+export type EvalsFile = "evals/evals.json"|"evals.json";
+export type EvalsState = {status:"absent"}|{status:"valid";count:number;items:{id:string;prompt_chars:number;has_expected_output:boolean;files:number;expectations:number}[];file:EvalsFile;warnings:string[]}|{status:"invalid";reason_code:string;file:EvalsFile;warnings:string[]};
+// 0.8: evals/EVAL.md, counts only (never its text).
+export type EvalGuideState = {status:"absent"}|{status:"present";bytes:number;lines:number;substantive:boolean;sections:{questions:number;behaviors:number;negatives:number;notes:number}}|{status:"invalid";reason_code:string};
 export type HealthLevel = {project:string;agent:HealthAgent;level:number};
 export type HealthItem = {id:string;agent:HealthAgent;project:string;received_at:string;outcome:"failed"|"partial"|"worked";same_skill_version:boolean;withheld:string[];tried?:string|null;expected?:string|null;happened?:string|null;fix?:string|null};
-export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState};
+export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState;eval_guide:EvalGuideState};
 export type HealthLevelReport = {project:string;agent:HealthAgent;level:number;changed:boolean;removed_reports:number};
 export type HealthOffPreview = {project:string;agent:HealthAgent;level:number;reports:number;confirmation:string};
 // 0.7 level 1, option B: Kinana's block in the project's CLAUDE.local.md.
@@ -97,7 +103,7 @@ export const bootstrap=api.bootstrap;
 export function asError(value:unknown):CoreError {return typeof value==="object" && value!==null && "code" in value && "message" in value ? value as CoreError : {code:"DESKTOP_ERROR",message:String(value)};}
 export type SpreadProject={path:string;name:string;agents:string[]};
 export type Spread={scanned:number;unscanned:{path:string;name:string;state:string}[];skills:{id:string;name:string;projects:SpreadProject[]}[];local:{name:string;projects:SpreadProject[]}[]};
-export type Project = {path:string;name:string;state:string;bundle:string|null;activations:{id:string;name:string;agent:string;mode:string;invocation:string;target:string;state:string;message:string;reason_code:string}[];local:{agent:string;entry:{path:string;name:string|null;status:string;skill_id:string|null;content_hash:string|null;error:string|null}}[];warnings:string[];diagnostic_codes?:string[]};
+export type Project = {path:string;name:string;state:string;registered:boolean;bundle:string|null;activations:{id:string;name:string;agent:string;mode:string;invocation:string;target:string;state:string;message:string;reason_code:string}[];local:{agent:string;entry:{path:string;name:string|null;status:string;skill_id:string|null;content_hash:string|null;error:string|null}}[];warnings:string[];diagnostic_codes?:string[]};
 export type ProjectRequest = {action:"use";project:string;selections:string[];agent:string;mode:string;include_secondary:string[]}|{action:"unuse";project:string;ids:string[];agent:string}|{action:"adopt";project:string;agent:string};
 export type ActivationRisk={id:string;role:string;audit_level:"risky";rules_version:number|null;details:Audit["details"]};
 export type ProjectPreview = {risky:ActivationRisk[];request:ProjectRequest;token:string;changed:boolean;changes:{target:string;source:string|null;id:string|null;agent:string|null;mode:string|null;invocation:string|null;changed:boolean}[];candidates:{target:string;agent:string;id:string|null;eligible:boolean;reason:string;reason_code:string;content_hash:string|null;link_to:string|null}[];warnings:string[];diagnostic_codes?:string[];gitignore_suggestions:string[]};
@@ -105,6 +111,10 @@ export const projectApi = {
  list:(selected:string[])=>invoke<Project[]>("projects",{selected}),
  spread:(selected:string[])=>invoke<Spread>("project_spread",{selected}),
  preview:(request:ProjectRequest)=>invoke<ProjectPreview>("preview_project",{request}),
+ // 0.8 phase 1: a project on a network volume needs the user's consent once.
+ network:(project:string)=>invoke<NetworkProject>("network_project",{project}),
+ acceptNetwork:(project:string)=>invoke<NetworkProject>("accept_network_project",{project}),
+ revokeNetwork:(project:string)=>invoke<NetworkProject>("revoke_network_project",{project}),
  start:(request:ProjectRequest,token:string,acknowledgeRisk=false)=>invoke<void>("start_project",{request,token,confirmed:true,acknowledgeRisk}),
  status:()=>invoke<{done:boolean;committing:boolean;report:ProjectPreview|null;error:CoreError|null}>("project_status"),
  cancel:()=>invoke<boolean>("cancel_project"),

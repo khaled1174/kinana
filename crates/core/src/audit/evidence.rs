@@ -175,16 +175,81 @@ enum Withheld {
     PrivateKey,
 }
 
+/// The git subcommands whose `-b` names a branch, not a cookie (0.8 item
+/// 16; security re-review of 0.8, round 2, N6: git only, and only these).
+const GIT_B_SUBCOMMANDS: &[&str] = &["checkout", "switch", "branch", "worktree", "clone"];
+
+/// The git options before the subcommand that take no value: the only ones
+/// that keep the `-b` exception (automated review of the N6 fix). None of
+/// them is accepted with `=`.
+const GIT_OPTIONS_WITHOUT_VALUE: &[&str] = &[
+    "--no-pager",
+    "-p",
+    "--paginate",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--no-optional-locks",
+];
+
+/// Whether `token`, inside a git segment, can run another command or hide
+/// one: a backtick, a quote, `$`, a later command name such as curl, or a
+/// git option that runs a program or sets configuration (0.8 item 16,
+/// security review).
+fn runs_or_hides_a_command(token: &str) -> bool {
+    token.contains(['`', '\'', '"', '$'])
+        || command_name(token) != "git"
+            && matches!(
+                command_name(token),
+                "curl" | "curl.exe" | "wget" | "sh" | "bash" | "zsh" | "env" | "sudo"
+            )
+        || token == "-c"
+        || token.starts_with("--config")
+        || token.starts_with("--upload-pack")
+        || token.starts_with("--exec")
+}
+
 fn credential_option(normalized: &str) -> bool {
     let mut segment_has_command = false;
     let mut mkdir = false;
+    // A git segment before its subcommand, and whether its `-b` is a branch.
+    let mut git_subcommand_pending = false;
+    let mut b_not_cookie = false;
     for token in shell_tokens(normalized) {
         if matches!(token.as_str(), "|" | ";" | "&" | "\n" | "(" | ")") {
             segment_has_command = false;
             mkdir = false;
+            git_subcommand_pending = false;
+            b_not_cookie = false;
         } else if !segment_has_command {
             segment_has_command = true;
             mkdir = command_name(&token) == "mkdir";
+            // 0.8 item 16 (owner, 2026-12-02): `-b` is withheld as a cookie
+            // option except after a git subcommand whose `-b` names a branch
+            // (`git checkout -b`, `git clone -b`). Fail closed: any other
+            // command, `sudo`/`env` in front, a quoted or variable name, or a
+            // segment opened by `(` keeps it withheld. A bare name or an
+            // absolute path: `./git` may be any script. tar is no longer
+            // listed (re-review, N6).
+            git_subcommand_pending =
+                (!token.contains('/') || token.starts_with('/')) && command_name(&token) == "git";
+            b_not_cookie = false;
+        } else if git_subcommand_pending {
+            // The first word after git that is not an option is the
+            // subcommand; an alias (`git fetchit`) may run anything with the
+            // `-b` it receives (re-review, N6). Before it, only an option of
+            // GIT_OPTIONS_WITHOUT_VALUE, written alone, keeps the exception:
+            // any other (`--work-tree checkout fetchit`, `-C x`, `--opt=x`)
+            // may take the next word as its value, so the word the code
+            // would call the subcommand may not be git's (fail closed).
+            if token.starts_with('-') {
+                if !GIT_OPTIONS_WITHOUT_VALUE.contains(&token.as_str()) {
+                    git_subcommand_pending = false;
+                }
+            } else {
+                git_subcommand_pending = false;
+                b_not_cookie = GIT_B_SUBCOMMANDS.contains(&token.as_str());
+            }
         }
         if mkdir
             && token.strip_prefix('-').is_some_and(|flags| {
@@ -192,6 +257,11 @@ fn credential_option(normalized: &str) -> bool {
             })
         {
             continue;
+        }
+        // Inside a git segment, anything that can run another command or
+        // hide one ends the exception for the rest of the segment.
+        if b_not_cookie && runs_or_hides_a_command(&token) {
+            b_not_cookie = false;
         }
         // Rules version 6 (0.7 item 16): `--pass…` (`--pass`, `--passwd`,
         // `--passphrase`), `--cookie…` and the cookie option `-b` too.
@@ -206,7 +276,7 @@ fn credential_option(normalized: &str) -> bool {
                     && option
                         .bytes()
                         .take_while(u8::is_ascii_alphabetic)
-                        .any(|c| matches!(c, b'p' | b'u' | b'b'))
+                        .any(|c| matches!(c, b'p' | b'u') || (c == b'b' && !b_not_cookie))
             })
         {
             return true;

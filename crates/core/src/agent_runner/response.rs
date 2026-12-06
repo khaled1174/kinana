@@ -180,6 +180,10 @@ pub(super) fn proposal(
     ];
     // Both dimensions are required from the agent, even when empty.
     const ARRAYS: &[&str] = &["stack", "stage", "tags", "overlaps_with"];
+    // KIN-27: required by the schema the agent gets, but read leniently: an
+    // answer without it is used, and its new sentences count as unsupported,
+    // which only keeps the description waiting for review.
+    const SUPPORT: &str = "description_support";
     let object = value
         .as_object()
         .ok_or_else(|| invalid_proposal(&format!("{path}: must be an object")))?;
@@ -187,6 +191,7 @@ pub(super) fn proposal(
         if !STRINGS.contains(&key.as_str())
             && !ARRAYS.contains(&key.as_str())
             && key != "confidence"
+            && key != SUPPORT
         {
             let key = shown_key(key);
             return Err(invalid_proposal(&format!(
@@ -219,6 +224,32 @@ pub(super) fn proposal(
             if !item.is_string() {
                 return Err(invalid_proposal(&format!(
                     "{path}.{key}[{index}]: must be a string"
+                )));
+            }
+        }
+    }
+    let support = match object.get(SUPPORT) {
+        Some(support) => support.as_array().ok_or_else(|| {
+            invalid_proposal(&format!("{path}.{SUPPORT}: must be an array of objects"))
+        })?,
+        None => &Vec::new(),
+    };
+    for (index, item) in support.iter().enumerate() {
+        let item = item.as_object().ok_or_else(|| {
+            invalid_proposal(&format!("{path}.{SUPPORT}[{index}]: must be an object"))
+        })?;
+        for key in item.keys() {
+            if !matches!(key.as_str(), "sentence" | "file" | "quote") {
+                let key = shown_key(key);
+                return Err(invalid_proposal(&format!(
+                    "{path}.{SUPPORT}[{index}].{key}: unknown field is forbidden"
+                )));
+            }
+        }
+        for key in ["sentence", "file", "quote"] {
+            if !item.get(key).is_some_and(Value::is_string) {
+                return Err(invalid_proposal(&format!(
+                    "{path}.{SUPPORT}[{index}].{key}: a string is required"
                 )));
             }
         }

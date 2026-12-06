@@ -923,6 +923,7 @@ fn groups_are_readonly_proposals_and_both_review_decisions_preserve_overlaps() {
             overlaps_with: vec![overlap.into()],
             confidence: 0.9,
             category_reason: String::new(),
+            description_support: Vec::new(),
         });
         assert!(
             edit::apply(

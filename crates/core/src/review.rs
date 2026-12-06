@@ -60,6 +60,7 @@ pub fn review_shown(
             ReviewDecision::Accept => "accept",
             ReviewDecision::Reject => "reject",
             ReviewDecision::Original => "original",
+            ReviewDecision::Keep => "keep",
         }
         .into(),
         dry_run,
@@ -68,8 +69,13 @@ pub fn review_shown(
             dry_run,
             ..BuildReport::default()
         },
+        support: Vec::new(),
     };
     if decision == ReviewDecision::Preview {
+        if let Some(proposal) = &metadata.proposal {
+            report.support =
+                support(vault, id, &manifest.description, &metadata.description, proposal);
+        }
         return Ok(report);
     }
     // Old phase-three proposals may predate the persistent overlap field.
@@ -100,7 +106,8 @@ pub fn review_shown(
             crate::agent_runner::validate_proposal(&proposal, &(&vault.config()?).into())?;
             metadata.description.improved = Some(proposal.improved_description);
             metadata.description.active = "improved".into();
-            metadata.description.approved_at = Some(crate::import::timestamp()?);
+            metadata.description.approved_at =
+                Some(fresh_timestamp(metadata.description.approved_at.as_deref())?);
             metadata.proposal = None;
             metadata.proposal_source_changed = None;
         }
@@ -117,6 +124,26 @@ pub fn review_shown(
         ReviewDecision::Original => {
             metadata.description.active = "original".into();
         }
+        // KIN-27 item 5: the user read the approved description and keeps
+        // it; a new approval time takes it out of «اعتُمد تلقائيًا ولم يُراجع».
+        ReviewDecision::Keep => {
+            let approved = metadata
+                .description
+                .approved_at
+                .as_ref()
+                .is_some_and(|at| !at.trim().is_empty());
+            if metadata.description.active != "improved"
+                || !approved
+                || metadata.description.improved.is_none()
+            {
+                return Err(Error::decision(
+                    "NO_APPROVED_DESCRIPTION",
+                    "There is no approved improved description to keep",
+                ));
+            }
+            metadata.description.approved_at =
+                Some(fresh_timestamp(metadata.description.approved_at.as_deref())?);
+        }
         ReviewDecision::Preview => {}
     }
     metadata.description.original = manifest.description;
@@ -132,6 +159,45 @@ pub fn review_shown(
     report.committed = result.committed;
     report.build = result.built;
     Ok(report)
+}
+
+/// The current time as an approval time, never equal to `previous`: the
+/// time has one-second steps, and an approval in the same second as the
+/// automatic one would otherwise look like it (KIN-27 item 5). Waits for
+/// the next second at most once.
+fn fresh_timestamp(previous: Option<&str>) -> Result<String> {
+    let mut now = crate::import::timestamp()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while previous == Some(now.as_str()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        now = crate::import::timestamp()?;
+    }
+    Ok(now)
+}
+
+/// KIN-27 item 5 (owner, 2026-12-04): whether the active description of a
+/// skill is one an automatic approval wrote and the user has not decided on
+/// since. `times` are the approval times automatic approvals wrote for it
+/// ([`crate::gitlog::automatic_approval_times`]). A keep, a manual approval
+/// of another description and a return to the original each end it; a
+/// rejected later proposal does not, as it leaves the active text unread.
+pub fn is_auto_unreviewed(
+    description: &crate::Description,
+    times: Option<&std::collections::BTreeSet<String>>,
+) -> bool {
+    description.active == "improved"
+        && description.improved.is_some()
+        && description
+            .approved_at
+            .as_ref()
+            .is_some_and(|at| times.is_some_and(|times| times.contains(at)))
+}
+
+/// [`is_auto_unreviewed`] for one skill. Read only.
+pub fn auto_approved_unreviewed(vault: &Vault, id: &str) -> Result<bool> {
+    let metadata = edit::read_metadata(vault, id)?;
+    let times = crate::gitlog::automatic_approval_times(&vault.root)?;
+    Ok(is_auto_unreviewed(&metadata.description, times.get(id)))
 }
 
 /// The most proposals one batch accept takes; a larger selection is split.
@@ -310,6 +376,63 @@ pub struct PendingDescription {
     /// The proposal was made for the previous source; it is reviewed alone
     /// and a batch that includes it is refused (`PROPOSAL_SOURCE_CHANGED`).
     pub source_changed: bool,
+    /// KIN-27: every new sentence of `proposed` with the result of its quote.
+    pub support: Vec<crate::description_support::SentenceSupport>,
+}
+
+/// KIN-27 (owner, 2026-12-04): the sentences of a proposed description that
+/// are not word for word in `original` (the description in SKILL.md), each
+/// with the result of the agent's quote, checked against the skill's own
+/// files in the vault; then (security review of 0.8, I2; re-review, round
+/// 2, N1 and N3) every sentence of the active description (`description`,
+/// see [`chosen_description`], or `original`) that it leaves out.
+pub fn support(
+    vault: &Vault,
+    id: &str,
+    original: &str,
+    description: &crate::Description,
+    proposal: &crate::ClassificationProposal,
+) -> Vec<crate::description_support::SentenceSupport> {
+    let mut sentences = crate::description_support::check(
+        &vault.root.join("skills").join(id),
+        original,
+        proposal,
+    );
+    sentences.extend(dropped(original, description, &proposal.improved_description));
+    sentences
+}
+
+/// The sentences of the active description that `proposed` leaves out:
+/// the description the user chose (see [`chosen_description`]), or
+/// SKILL.md's `original` when they chose none (security re-review of 0.8,
+/// round 2, N1 and N3: every sentence, not only a restrictive one).
+fn dropped(
+    original: &str,
+    description: &crate::Description,
+    proposed: &str,
+) -> Vec<crate::description_support::SentenceSupport> {
+    let active = chosen_description(description, original).unwrap_or_else(|| original.to_owned());
+    crate::description_support::dropped(&active, proposed)
+}
+
+/// [`support`] for the pending description of `id`; empty when there is
+/// none. Read only.
+pub fn pending_support(
+    vault: &Vault,
+    id: &str,
+) -> Result<Vec<crate::description_support::SentenceSupport>> {
+    let (metadata, _) = edit::read_snapshot(vault, id)?;
+    let Some(proposal) = &metadata.proposal else {
+        return Ok(Vec::new());
+    };
+    let manifest = frontmatter::read_skill(&vault.root.join("skills").join(id).join("SKILL.md"))?;
+    Ok(support(
+        vault,
+        id,
+        &manifest.description,
+        &metadata.description,
+        proposal,
+    ))
 }
 
 /// Every skill with a pending description, read only. Writes nothing.
@@ -328,10 +451,20 @@ pub fn pending(vault: &Vault) -> Result<Vec<PendingDescription>> {
         let Some(proposal) = metadata.proposal else {
             continue;
         };
+        let manifest =
+            frontmatter::read_skill(&vault.root.join("skills").join(&id).join("SKILL.md"))?;
+        let support = support(
+            vault,
+            &id,
+            &manifest.description,
+            &metadata.description,
+            &proposal,
+        );
         items.push(PendingDescription {
             id,
             name: item.skill.name.clone(),
             current: item.skill.description.clone(),
+            support,
             proposed: proposal.improved_description,
             source_changed: metadata.proposal_source_changed == Some(true),
         });
@@ -377,69 +510,166 @@ pub(crate) fn chosen_description(
     }
 }
 
-/// Why a description proposed in this run was not approved automatically;
-/// it stays pending.
+/// Why a description proposed in this run was not approved automatically:
+/// it stays pending (KIN-27, owner 2026-12-04: a clear reason in JSON).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct AutoApprovalRefusal {
+    /// `PROPOSAL_SOURCE_CHANGED`, `ORIGINAL_DESCRIPTION_CHOSEN`,
+    /// `AUDIT_RISKY`, `INVALID_AGENT_PROPOSAL`, `DESCRIPTION_INVALID_TEXT`,
+    /// `DESCRIPTION_DOES_NOT_FIT`, `DESCRIPTION_UNSUPPORTED`,
+    /// `DESCRIPTION_DROPS_ORIGINAL` or `SKILL_MD_UNREADABLE`.
+    pub reason_code: String,
+    /// For `DESCRIPTION_UNSUPPORTED` and `DESCRIPTION_DROPS_ORIGINAL`: every
+    /// new sentence of the proposed description and the result of its
+    /// quote, then every sentence of the active description that it leaves
+    /// out; absent otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sentences: Vec<crate::description_support::SentenceSupport>,
+}
+
+/// A new sentence of the proposed description has no quote found word for
+/// word in the skill (KIN-27).
+pub const DESCRIPTION_UNSUPPORTED: &str = "DESCRIPTION_UNSUPPORTED";
+/// The proposed description leaves out a sentence of the active
+/// description (security review of 0.8, I2; any sentence since the
+/// re-review, round 2, N1 and N3).
+pub const DESCRIPTION_DROPS_ORIGINAL: &str = "DESCRIPTION_DROPS_ORIGINAL";
+/// The skill's SKILL.md in the vault cannot be read through the pinned
+/// reader: a link, a file with more than one hard link, missing, over
+/// [`crate::description_support::QUOTE_FILE_LIMIT`] or not UTF-8 (security
+/// review of 0.8; recommendation of the implementer, waiting for the owner).
+pub const SKILL_MD_UNREADABLE: &str = "SKILL_MD_UNREADABLE";
+
+/// What the checks of an automatic approval found: the original
+/// description, read from SKILL.md, when the proposal may be approved, or
+/// why it waits.
+type Checked = std::result::Result<String, AutoApprovalRefusal>;
+
+fn refused(code: &str) -> Checked {
+    Err(AutoApprovalRefusal {
+        reason_code: code.into(),
+        sentences: Vec::new(),
+    })
+}
+
+/// Whether `proposal`, proposed in this run for `id`, may be approved
+/// automatically (with the original description it was checked against),
+/// or why it stays pending.
 fn auto_refusal(
     vault: &Vault,
     id: &str,
     metadata: &crate::SkillMetadata,
+    proposal: &crate::ClassificationProposal,
     settings: &crate::agent_runner::AllowedValues<'_>,
-) -> Result<Option<&'static str>> {
-    let Some(proposal) = &metadata.proposal else {
-        return Ok(Some("no proposal"));
-    };
+) -> Result<Checked> {
     if metadata.proposal_source_changed == Some(true) {
-        return Ok(Some("proposed for the previous source"));
+        return Ok(refused("PROPOSAL_SOURCE_CHANGED"));
     }
     // An approved description is replaced by a different proposal under the
     // same rule as a first one (owner, 2026-11-24, r6). A return to the
     // original after an improvement is the user's explicit choice, which the
     // owner's r6 rule does not name: that proposal waits, as in r5.
     if metadata.description.active == "original" && metadata.description.improved.is_some() {
-        return Ok(Some("the user chose the original description"));
+        return Ok(refused("ORIGINAL_DESCRIPTION_CHOSEN"));
     }
     // Not risky in the stored audit, nor in a fresh one with the current rules.
     if !AUTO_APPROVED_LEVELS.contains(&metadata.audit.level.as_str()) {
-        return Ok(Some("risky or not audited"));
+        return Ok(refused("AUDIT_RISKY"));
     }
     let skill = vault.root.join("skills").join(id);
     if !AUTO_APPROVED_LEVELS.contains(&crate::audit::audit_skill(&skill)?.level.as_str()) {
-        return Ok(Some("risky in a fresh audit"));
+        return Ok(refused("AUDIT_RISKY"));
     }
     // The checks of a manual approval, done here so one unusable description
     // leaves only its own skill pending.
     if crate::agent_runner::validate_proposal(proposal, settings).is_err() {
-        return Ok(Some("the proposal does not pass validation"));
+        return Ok(refused("INVALID_AGENT_PROPOSAL"));
     }
     let description = &proposal.improved_description;
     if description.trim().is_empty() || description.chars().any(char::is_control) {
-        return Ok(Some("empty or with control characters"));
+        return Ok(refused("DESCRIPTION_INVALID_TEXT"));
     }
-    let text = std::fs::read_to_string(skill.join("SKILL.md"))?;
+    // Security review of 0.8: a direction control (U+202A to U+202E, U+2066
+    // to U+2069, U+200E, U+200F), or (automated review of its fixes) any
+    // hidden character such as U+200B, in the description or in a quote
+    // hides or reorders what the review shows; the user reviews it instead.
+    let direction = |text: &str| crate::description_support::has_direction_control(text);
+    if direction(description)
+        || proposal
+            .description_support
+            .iter()
+            .any(|claim| direction(&claim.sentence) || direction(&claim.quote))
+    {
+        return Ok(refused("DESCRIPTION_INVALID_TEXT"));
+    }
+    // Security review of 0.8: SKILL.md is read once, through the pinned
+    // reader the quotes use (no link, one hard link, at most 1 MiB, UTF-8).
+    let mut files = crate::description_support::SkillFiles::open(&skill);
+    let Some(text) = files.text("SKILL.md").map(str::to_owned) else {
+        return Ok(refused(SKILL_MD_UNREADABLE));
+    };
     if !crate::build::description_fits(&text, description) {
-        return Ok(Some("does not fit the SKILL.md frontmatter"));
+        return Ok(refused("DESCRIPTION_DOES_NOT_FIT"));
     }
-    Ok(None)
+    // KIN-27 (owner, 2026-12-04; rule of 2026-12-05): approved
+    // automatically only when every sentence that is not word for word in
+    // the original description is copied word for word as a whole sentence
+    // of SKILL.md's body or a file under references/ (its quote).
+    let original = frontmatter::parse_skill(&text)?.description;
+    let mut sentences = crate::description_support::check_files(&mut files, &original, proposal);
+    let supported = crate::description_support::all_supported(&sentences);
+    // Security review of 0.8, I2, and re-review, round 2, N1 and N3: nor
+    // when it leaves out any sentence of the active description, the one
+    // the user chose or SKILL.md's (recommendation of the coordinator,
+    // waiting for the owner). A new sentence without a quote is named
+    // first.
+    let dropped = dropped(&original, &metadata.description, description);
+    let reason_code = if !supported {
+        DESCRIPTION_UNSUPPORTED
+    } else if !dropped.is_empty() {
+        DESCRIPTION_DROPS_ORIGINAL
+    } else {
+        return Ok(Ok(original));
+    };
+    sentences.extend(dropped);
+    Ok(Err(AutoApprovalRefusal {
+        reason_code: reason_code.into(),
+        sentences,
+    }))
+}
+
+/// What [`approve_not_risky`] did: the approval, when there was one, and
+/// why each other proposed description waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoApprovalOutcome {
+    pub approved: Option<AutoApproval>,
+    pub refused: BTreeMap<String, AutoApprovalRefusal>,
 }
 
 /// After a classification commit (0.3; r5, scope widened in r6 by the owner
 /// on 2026-11-24): approves the proposed descriptions of `ids` whose skill is
 /// not risky in the audit, in one commit of their own. Risky skills, a
-/// proposal for the previous source, a return to the original, and a
-/// description that fails the checks stay pending. Returns `None` when
-/// nothing was approved.
-pub fn approve_not_risky(vault: &Vault, ids: &[String]) -> Result<Option<AutoApproval>> {
+/// proposal for the previous source, a return to the original, a
+/// description that fails the checks, and (KIN-27) one with a new sentence
+/// without a quote from the skill stay pending, each with its reason.
+pub fn approve_not_risky(vault: &Vault, ids: &[String]) -> Result<AutoApprovalOutcome> {
     let config = vault.config()?;
     let settings = (&config).into();
     let mut updates = BTreeMap::new();
     let mut expected = BTreeMap::new();
+    let mut outcome = AutoApprovalOutcome::default();
     for id in ids {
         let (mut metadata, bytes) = edit::read_snapshot(vault, id)?;
-        if auto_refusal(vault, id, &metadata, &settings)?.is_some() {
+        let Some(proposal) = &metadata.proposal else {
             continue;
-        }
-        let manifest =
-            frontmatter::read_skill(&vault.root.join("skills").join(id).join("SKILL.md"))?;
+        };
+        let original = match auto_refusal(vault, id, &metadata, proposal, &settings)? {
+            Ok(original) => original,
+            Err(refusal) => {
+                outcome.refused.insert(id.clone(), refusal);
+                continue;
+            }
+        };
         let proposal = metadata.proposal.take().expect("checked above");
         metadata
             .classification
@@ -450,13 +680,13 @@ pub fn approve_not_risky(vault: &Vault, ids: &[String]) -> Result<Option<AutoApp
         metadata.description.improved = Some(proposal.improved_description);
         metadata.description.active = "improved".into();
         metadata.description.approved_at = Some(crate::import::timestamp()?);
-        metadata.description.original = manifest.description;
+        metadata.description.original = original;
         metadata.proposal_source_changed = None;
         updates.insert(id.clone(), metadata);
         expected.insert(id.clone(), bytes);
     }
     if updates.is_empty() {
-        return Ok(None);
+        return Ok(outcome);
     }
     let approved = updates.keys().cloned().collect::<Vec<_>>();
     let mut named = approved
@@ -469,19 +699,20 @@ pub fn approve_not_risky(vault: &Vault, ids: &[String]) -> Result<Option<AutoApp
         named.push_str(&format!(" and {} more", approved.len() - 10));
     }
     let message = format!(
-        "Approve descriptions automatically for {} skill{} that {} not risky: {named}",
+        "{}{} skill{} that {} not risky: {named}",
+        crate::gitlog::AUTOMATIC_APPROVAL_SUBJECT,
         approved.len(),
         if approved.len() == 1 { "" } else { "s" },
         if approved.len() == 1 { "is" } else { "are" },
     );
     let result = edit::apply_checked(vault, &updates, &expected, &message, false)?;
-    if !result.committed {
-        return Ok(None);
+    if result.committed {
+        outcome.approved = Some(AutoApproval {
+            ids: approved,
+            commit: crate::gitlog::head(&vault.root)?,
+        });
     }
-    Ok(Some(AutoApproval {
-        ids: approved,
-        commit: crate::gitlog::head(&vault.root)?,
-    }))
+    Ok(outcome)
 }
 
 #[cfg(test)]

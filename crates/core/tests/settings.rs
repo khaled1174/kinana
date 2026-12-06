@@ -824,6 +824,27 @@ fn x3_source_url_userinfo_is_accepted_only_as_a_plain_user_name() -> Result<()> 
     Ok(())
 }
 
+/// 0.8 X3 message (owner, 2026-12-02): an address with '@' in its path and
+/// no port stays refused, and REMOTE_CREDENTIALS_REJECTED suggests writing
+/// that '@' as %40; the address written that way is accepted.
+#[test]
+fn x3_rejected_remote_message_suggests_percent_40_for_an_at_in_the_path() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let action = Action::Remote {
+        url: "https://example.invalid/team/repo@v1".into(),
+    };
+    let error = settings::preview(&f.vault, &f.home, &action).expect_err("refused as in 0.7");
+    assert_eq!(error.code, "REMOTE_CREDENTIALS_REJECTED");
+    assert!(error.message.contains("%40"), "{}", error.message);
+    assert!(!error.message.contains("repo@v1"), "{}", error.message);
+    let encoded = Action::Remote {
+        url: "https://example.invalid/team/repo%40v1".into(),
+    };
+    settings::preview(&f.vault, &f.home, &encoded)?;
+    Ok(())
+}
+
 #[test]
 fn legacy_remote_password_is_hidden_and_settings_warn_without_changing_git() -> Result<()> {
     let f = Fixture::new();

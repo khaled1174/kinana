@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, asError, type CoreError, type HealthItem, type SkillHealth as Health } from "../bridge";
 import type { Text } from "../i18n";
 import { fill, healthText, ruleText } from "../health-i18n";
-import { anyEnabled, loadRows, reportField, type Finding } from "../lib/skill-health";
+import { anyEnabled, evalGuideLine, evalsLines, loadRows, reportField, type Finding } from "../lib/skill-health";
 import { visibleName } from "../lib/paths";
 import { reasonText } from "../reasons";
 import { Badge } from "./ui/badge";
@@ -20,7 +20,7 @@ export function SkillHealth({id,revision,t}:{id:string;revision:string;t:Text}){
  const finding=(f:Finding)=><li key={f.rule} data-testid="load-finding" data-rule={f.rule} data-effect={f.effect}><bdi className="rule-id">{f.rule}</bdi>{" "}<span>{ruleText(f.rule,t.locale)}</span>{f.source&&<span className="finding-source">{" "}<UiMark/>{" "}{h.source}: <bdi dir="ltr">{f.source}</bdi>{f.read_on&&<>{" "}<UiMark/>{" "}{h.readOn} <bdi>{f.read_on}</bdi></>}</span>}</li>;
  if(error)return <section className="skill-health" data-testid="skill-health" aria-label={h.title}><h3>{h.title}</h3><ErrorNotice error={error} t={t}/></section>;
  if(!health)return <section className="skill-health" data-testid="skill-health" aria-busy="true" aria-label={h.title}><h3>{h.title}</h3><p className="notice" role="status">{t.loading}</p></section>;
- const rows=loadRows(health.agent_load);const reports=health.reports;
+ const rows=loadRows(health.agent_load);const reports=health.reports;const evals=evalsLines(health.evals,t.locale);
  return <section className="skill-health" data-testid="skill-health" aria-label={h.title}>
   <h3>{h.title}</h3>
   <section className="health-part" data-testid="health-reports" data-total={reports.total}>
@@ -46,12 +46,22 @@ export function SkillHealth({id,revision,t}:{id:string;revision:string;t:Text}){
   </section>
   <section className="health-part" data-testid="health-evals" data-status={health.evals.status}>
    <h4>{h.tests}</h4>
-   {health.evals.status==="absent"?<p className="notice">{h.evalsAbsent}</p>:health.evals.status==="invalid"?<p role="status" data-testid="evals-invalid" data-reason={health.evals.reason_code}>{h.evalsInvalid}{" "}<UiMark/>{" "}{reasonText(health.evals.reason_code,t.locale)}</p>:<>
-    <p>{fill(h.evalsValid,{n:health.evals.count},t.locale)}</p>
-    <table className="evals-table"><thead><tr><th>ID</th><th>{h.promptChars}</th><th>{h.expectedOutput}</th><th>{h.files}</th><th>{h.expectations}</th></tr></thead><tbody>{health.evals.items.map(item=><tr key={item.id} data-testid="eval-item"><td><bdi>{visibleName(item.id)}</bdi></td><td>{number(item.prompt_chars)}</td><td>{item.has_expected_output?h.yes:h.no}</td><td>{number(item.files)}</td><td>{number(item.expectations)}</td></tr>)}</tbody></table>
+   {evals.status==="absent"?<p className="notice">{evals.text}</p>:evals.status==="invalid"?<p role="status" data-testid="evals-invalid" data-reason={evals.code}>{evals.text}{" "}<UiMark/>{" "}{evals.reason}</p>:<>
+    <p>{evals.text}</p>
+    <table className="evals-table"><thead><tr><th>ID</th><th>{h.promptChars}</th><th>{h.expectedOutput}</th><th>{h.files}</th><th>{h.expectations}</th></tr></thead><tbody>{(health.evals.status==="valid"?health.evals.items:[]).map(item=><tr key={item.id} data-testid="eval-item"><td><bdi>{visibleName(item.id)}</bdi></td><td>{number(item.prompt_chars)}</td><td>{item.has_expected_output?h.yes:h.no}</td><td>{number(item.files)}</td><td>{number(item.expectations)}</td></tr>)}</tbody></table>
    </>}
+   {evals.warnings.map(warning=><p key={warning.code} className="notice" data-testid="evals-warning" data-code={warning.code}>{warning.text}</p>)}
+   <EvalGuideView health={health} t={t}/>
   </section>
  </section>;
+}
+
+/** 0.8: evals/EVAL.md under the evals.json status, plain text, counts only. */
+function EvalGuideView({health,t}:{health:Health;t:Text}){
+ const line=evalGuideLine(health.eval_guide,t.locale);
+ if(line.kind==="none")return null;
+ if(line.kind==="invalid")return <p role="status" data-testid="eval-guide" data-status="invalid" data-reason={line.code}>{line.text}{" "}<UiMark/>{" "}{line.reason}</p>;
+ return <p data-testid="eval-guide" data-status="present" data-headings-only={line.headingsOnly}>{line.text}{line.headingsOnly&&<>{" "}<UiMark/>{" "}{healthText(t.locale).evalGuideHeadingsOnly}</>}</p>;
 }
 
 /** One report: who, where, when, and the fields as raw text only. */

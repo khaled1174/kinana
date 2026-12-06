@@ -18,6 +18,12 @@
 //! `skill_name`, then `evals[]` with `id`, `prompt`, `expected_output`, an
 //! optional `files[]` (paths relative to the skill root) and an optional
 //! `expectations[]`. Other keys are left alone.
+//!
+//! 0.8 item 45 (owner, KIN-16 item 1): the official place is
+//! `evals/evals.json` and the official field `assertions[]` (agentskills.io);
+//! `evals.json` at the root and `expectations[]` are read for compatibility.
+//! The official one is read first; the other only when it is absent, with a
+//! warning, and when both are there the official wins, with a warning too.
 
 use crate::pinned::{Dir, Kind, Opened};
 use crate::{Error, Result, hash};
@@ -28,9 +34,10 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-/// Where the file is read, relative to the skill directory (§1.5: the root
-/// of the skill directory).
+/// The file's name, in `evals/` (official) or at the root (compatibility).
 pub const EVALS_FILE: &str = "evals.json";
+/// The folder of the official place, `evals/evals.json`.
+pub const EVALS_DIR: &str = "evals";
 /// Above this size the file is refused before it is read (§1.5).
 pub const MAX_EVALS_BYTES: u64 = 256 * 1024;
 
@@ -64,7 +71,45 @@ impl EvalsReason {
     }
 }
 
-/// One eval, as counts and lengths only.
+/// Which file was read (0.8 item 45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvalsFile {
+    #[serde(rename = "evals/evals.json")]
+    Official,
+    #[serde(rename = "evals.json")]
+    Root,
+}
+
+/// What the reader took instead of, or over, something else (0.8 item 45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EvalsWarning {
+    /// `evals.json` at the root was read: there is no `evals/evals.json`.
+    #[serde(rename = "EVALS_ROOT_FILE")]
+    RootFile,
+    /// Both files exist: `evals/evals.json` was read, the root one was not.
+    #[serde(rename = "EVALS_BOTH_FILES")]
+    BothFiles,
+    /// An eval has `expectations` and no `assertions`: they were counted.
+    #[serde(rename = "EVALS_EXPECTATIONS_FIELD")]
+    ExpectationsField,
+    /// An eval has both: `assertions` were counted, `expectations` not.
+    #[serde(rename = "EVALS_BOTH_FIELDS")]
+    BothFields,
+}
+
+impl EvalsWarning {
+    pub fn code(self) -> &'static str {
+        match self {
+            EvalsWarning::RootFile => "EVALS_ROOT_FILE",
+            EvalsWarning::BothFiles => "EVALS_BOTH_FILES",
+            EvalsWarning::ExpectationsField => "EVALS_EXPECTATIONS_FIELD",
+            EvalsWarning::BothFields => "EVALS_BOTH_FIELDS",
+        }
+    }
+}
+
+/// One eval, as counts and lengths only. `expectations` keeps its 0.6 name
+/// and counts the eval's `assertions`, or its `expectations` without them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalItem {
@@ -80,8 +125,17 @@ pub struct EvalItem {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Evals {
     Absent,
-    Valid { count: usize, items: Vec<EvalItem> },
-    Invalid { reason_code: EvalsReason },
+    Valid {
+        count: usize,
+        items: Vec<EvalItem>,
+        file: EvalsFile,
+        warnings: Vec<EvalsWarning>,
+    },
+    Invalid {
+        reason_code: EvalsReason,
+        file: EvalsFile,
+        warnings: Vec<EvalsWarning>,
+    },
 }
 
 /// Read and check `evals.json` in `skill_dir`, comparing `skill_name` with
@@ -159,48 +213,97 @@ pub(crate) fn checked_skill_root(skill_dir: &Path) -> Result<PathBuf> {
 }
 
 /// `read` for a skill directory opened by `open_skill`, with the skill's
-/// frontmatter name already parsed.
+/// frontmatter name already parsed. `evals/evals.json` first; `evals.json`
+/// at the root only when the official one is absent (0.8 item 45).
 pub(crate) fn read_in(root: &Dir, skill_name: &str) -> Result<Evals> {
+    let root_file = root.kind(OsStr::new(EVALS_FILE))?.is_some();
+    // The `evals` folder as the root lists it: a link is not followed, and
+    // the official place behind it cannot be read.
+    match root.kind(OsStr::new(EVALS_DIR))? {
+        Some(Kind::Directory) => {
+            let Some(folder) = root.dir(OsStr::new(EVALS_DIR))? else {
+                // Listed as a directory a moment ago, a link or gone now.
+                return Ok(invalid(EvalsReason::Schema, EvalsFile::Official, vec![]));
+            };
+            if folder.kind(OsStr::new(EVALS_FILE))?.is_some() {
+                let warnings = if root_file {
+                    vec![EvalsWarning::BothFiles]
+                } else {
+                    vec![]
+                };
+                return read_file(&folder, root, skill_name, EvalsFile::Official, warnings);
+            }
+        }
+        Some(Kind::Link) => {
+            return Ok(invalid(EvalsReason::Schema, EvalsFile::Official, vec![]));
+        }
+        _ => {}
+    }
+    if !root_file {
+        return Ok(Evals::Absent);
+    }
+    read_file(root, root, skill_name, EvalsFile::Root, vec![EvalsWarning::RootFile])
+}
+
+/// Read `evals.json` in `folder`; `files[]` are relative to the skill `root`.
+fn read_file(
+    folder: &Dir,
+    root: &Dir,
+    skill_name: &str,
+    file: EvalsFile,
+    mut warnings: Vec<EvalsWarning>,
+) -> Result<Evals> {
     // What the directory lists first: absent, or a link, a directory or a
     // special file, is decided without opening anything, as before.
-    match root.kind(OsStr::new(EVALS_FILE))? {
+    match folder.kind(OsStr::new(EVALS_FILE))? {
         None => return Ok(Evals::Absent),
         Some(Kind::File) => {}
-        Some(_) => return Ok(invalid(EvalsReason::Schema)),
+        Some(_) => return Ok(invalid(EvalsReason::Schema, file, warnings)),
     }
     #[cfg(test)]
     crate::swap_hook::reached("evals.json");
     // Then the file itself, opened without following a link: its type and
     // size come from the open descriptor, not from the look before.
-    let (file, metadata) = match root.file(OsStr::new(EVALS_FILE))? {
+    let (handle, metadata) = match folder.file(OsStr::new(EVALS_FILE))? {
         Opened::Missing => return Ok(Evals::Absent),
-        Opened::NotRegular => return Ok(invalid(EvalsReason::Schema)),
-        Opened::File(file, metadata) => (file, metadata),
+        Opened::NotRegular => return Ok(invalid(EvalsReason::Schema, file, warnings)),
+        Opened::File(handle, metadata) => (handle, metadata),
     };
     if metadata.len() > MAX_EVALS_BYTES {
-        return Ok(invalid(EvalsReason::TooLarge));
+        return Ok(invalid(EvalsReason::TooLarge, file, warnings));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_EVALS_BYTES + 1).read_to_end(&mut bytes)?;
+    handle.take(MAX_EVALS_BYTES + 1).read_to_end(&mut bytes)?;
     // The file grew after it was opened.
     if bytes.len() as u64 > MAX_EVALS_BYTES {
-        return Ok(invalid(EvalsReason::TooLarge));
+        return Ok(invalid(EvalsReason::TooLarge, file, warnings));
     }
     let bytes = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(&bytes);
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return Ok(invalid(EvalsReason::NotJson));
+        return Ok(invalid(EvalsReason::NotJson, file, warnings));
     };
     Ok(match check(root, skill_name, &value) {
-        Ok(items) => Evals::Valid {
-            count: items.len(),
-            items,
-        },
-        Err(reason) => invalid(reason),
+        Ok((items, fields)) => {
+            warnings.extend(fields);
+            warnings.sort();
+            warnings.dedup();
+            Evals::Valid {
+                count: items.len(),
+                items,
+                file,
+                warnings,
+            }
+        }
+        Err(reason) => invalid(reason, file, warnings),
     })
 }
 
-fn invalid(reason_code: EvalsReason) -> Evals {
-    Evals::Invalid { reason_code }
+fn invalid(reason_code: EvalsReason, file: EvalsFile, warnings: Vec<EvalsWarning>) -> Evals {
+    Evals::Invalid {
+        reason_code,
+        file,
+        warnings,
+    }
 }
 
 /// An eval as read, before the cross-eval and file checks.
@@ -208,6 +311,7 @@ struct Parsed {
     id: String,
     item: EvalItem,
     files: Vec<PathBuf>,
+    field: Option<EvalsWarning>,
 }
 
 /// The checks in a fixed order: the whole shape (including every path) first,
@@ -216,7 +320,7 @@ fn check(
     root: &Dir,
     skill_name: &str,
     value: &Value,
-) -> std::result::Result<Vec<EvalItem>, EvalsReason> {
+) -> std::result::Result<(Vec<EvalItem>, Vec<EvalsWarning>), EvalsReason> {
     let object = value.as_object().ok_or(EvalsReason::Schema)?;
     let name = nonempty_string(object, "skill_name")?;
     let evals = object
@@ -241,7 +345,8 @@ fn check(
             }
         }
     }
-    Ok(parsed.into_iter().map(|eval| eval.item).collect())
+    let fields = parsed.iter().filter_map(|eval| eval.field).collect();
+    Ok((parsed.into_iter().map(|eval| eval.item).collect(), fields))
 }
 
 fn parse_eval(value: &Value) -> std::result::Result<Parsed, EvalsReason> {
@@ -265,9 +370,16 @@ fn parse_eval(value: &Value) -> std::result::Result<Parsed, EvalsReason> {
             .map(relative_inside)
             .collect::<std::result::Result<Vec<_>, _>>()?,
     };
-    let expectations = match object.get("expectations") {
-        None => 0,
-        Some(value) => strings(value)?.len(),
+    // `assertions` is the official field; `expectations` is read without it
+    // and left alone beside it (0.8 item 45).
+    let (expectations, field) = match (object.get("assertions"), object.get("expectations")) {
+        (Some(assertions), Some(_)) => (strings(assertions)?.len(), Some(EvalsWarning::BothFields)),
+        (Some(assertions), None) => (strings(assertions)?.len(), None),
+        (None, Some(expectations)) => (
+            strings(expectations)?.len(),
+            Some(EvalsWarning::ExpectationsField),
+        ),
+        (None, None) => (0, None),
     };
     Ok(Parsed {
         id: id.clone(),
@@ -279,6 +391,7 @@ fn parse_eval(value: &Value) -> std::result::Result<Parsed, EvalsReason> {
             expectations,
         },
         files,
+        field,
     })
 }
 
@@ -428,7 +541,7 @@ mod tests {
 
     fn reason(evals: Evals) -> EvalsReason {
         match evals {
-            Evals::Invalid { reason_code } => reason_code,
+            Evals::Invalid { reason_code, .. } => reason_code,
             other => panic!("expected invalid, got {other:?}"),
         }
     }
@@ -465,6 +578,8 @@ mod tests {
                         expectations: 0,
                     },
                 ],
+                file: EvalsFile::Root,
+                warnings: vec![EvalsWarning::RootFile, EvalsWarning::ExpectationsField],
             }
         );
         let text = serde_json::to_string(&evals).unwrap();
@@ -505,7 +620,8 @@ mod tests {
         assert_eq!(reason(evals.clone()), EvalsReason::TooLarge);
         assert_eq!(
             serde_json::to_value(&evals).unwrap(),
-            json!({"status": "invalid", "reason_code": "EVALS_TOO_LARGE"})
+            json!({"status": "invalid", "reason_code": "EVALS_TOO_LARGE",
+                   "file": "evals.json", "warnings": ["EVALS_ROOT_FILE"]})
         );
     }
 
@@ -740,6 +856,160 @@ mod tests {
         let before = hash::hash_directory(&skill.root).unwrap();
         let _ = read(&skill.root).unwrap();
         assert_eq!(hash::hash_directory(&skill.root).unwrap(), before);
+    }
+
+    /// 0.8 item 45 (owner, KIN-16 item 1): `evals/evals.json` and
+    /// `assertions` are the official place and field; they are read first.
+    #[test]
+    fn item45_the_official_evals_folder_and_assertions_are_read() {
+        let skill = Skill::new();
+        fs::create_dir(skill.root.join("evals")).unwrap();
+        fs::write(
+            skill.root.join("evals/evals.json"),
+            json!({"skill_name": "review-tool", "evals": [
+                {"id": 1, "prompt": "Review", "expected_output": "Bugs",
+                 "assertions": ["Names the null check", "Names the test", "Is short"]},
+                {"id": 2, "prompt": "Again", "expected_output": ""}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let evals = read(&skill.root).unwrap();
+        let Evals::Valid { count, items, .. } = &evals else {
+            panic!("evals/evals.json was not read: {evals:?}");
+        };
+        assert_eq!(*count, 2);
+        assert_eq!(items[0].expectations, 3, "assertions were not counted");
+        assert_eq!(items[1].expectations, 0);
+    }
+
+    fn official(skill: &Skill, value: &Value) {
+        fs::create_dir_all(skill.root.join(EVALS_DIR)).unwrap();
+        fs::write(skill.root.join("evals/evals.json"), value.to_string()).unwrap();
+    }
+
+    fn warnings(evals: &Evals) -> (EvalsFile, Vec<EvalsWarning>) {
+        match evals {
+            Evals::Valid { file, warnings, .. } | Evals::Invalid { file, warnings, .. } => {
+                (*file, warnings.clone())
+            }
+            Evals::Absent => panic!("absent"),
+        }
+    }
+
+    /// 0.8 item 45: when both files exist the official one is read, with a
+    /// warning; when only the root one exists it is read, with a warning; the
+    /// official file read alone has none.
+    #[test]
+    fn item45_root_evals_json_is_read_only_without_the_official_and_with_a_warning() {
+        let skill = Skill::new();
+        let one = |id: u64| json!({"id": id, "prompt": "Review", "expected_output": "", "assertions": ["a"]});
+        official(&skill, &json!({"skill_name": "review-tool", "evals": [one(1), one(2)]}));
+        assert_eq!(warnings(&read(&skill.root).unwrap()), (EvalsFile::Official, vec![]));
+        fs::write(
+            skill.root.join(EVALS_FILE),
+            json!({"skill_name": "review-tool", "evals": [one(9)]}).to_string(),
+        )
+        .unwrap();
+        let both = read(&skill.root).unwrap();
+        assert!(matches!(both, Evals::Valid { count: 2, .. }), "{both:?}");
+        assert_eq!(warnings(&both), (EvalsFile::Official, vec![EvalsWarning::BothFiles]));
+        fs::remove_file(skill.root.join("evals/evals.json")).unwrap();
+        let root = read(&skill.root).unwrap();
+        assert!(matches!(root, Evals::Valid { count: 1, .. }), "{root:?}");
+        assert_eq!(warnings(&root), (EvalsFile::Root, vec![EvalsWarning::RootFile]));
+        // An `evals` folder with only EVAL.md: the root file is read.
+        fs::write(skill.root.join("evals/EVAL.md"), "## Questions\n").unwrap();
+        assert_eq!(warnings(&read(&skill.root).unwrap()).0, EvalsFile::Root);
+    }
+
+    /// 0.8 item 45: `assertions` first; `expectations` without them is
+    /// counted with a warning; with both, `assertions` count and a warning.
+    #[test]
+    fn item45_expectations_are_counted_only_without_assertions_and_with_a_warning() {
+        let skill = Skill::new();
+        official(
+            &skill,
+            &json!({"skill_name": "review-tool", "evals": [
+                {"id": 1, "prompt": "P", "expected_output": "", "expectations": ["a", "b"]},
+                {"id": 2, "prompt": "P", "expected_output": "", "assertions": ["a"], "expectations": ["x", "y", "z"]},
+                {"id": 3, "prompt": "P", "expected_output": "", "assertions": ["a", "b", "c", "d"]}
+            ]}),
+        );
+        let evals = read(&skill.root).unwrap();
+        let Evals::Valid { items, .. } = &evals else { panic!("{evals:?}") };
+        assert_eq!(
+            items.iter().map(|item| item.expectations).collect::<Vec<_>>(),
+            [2, 1, 4]
+        );
+        assert_eq!(
+            warnings(&evals),
+            (
+                EvalsFile::Official,
+                vec![EvalsWarning::ExpectationsField, EvalsWarning::BothFields]
+            )
+        );
+        let value = serde_json::to_value(&evals).unwrap();
+        assert_eq!(value["file"], "evals/evals.json");
+        assert_eq!(value["warnings"], json!(["EVALS_EXPECTATIONS_FIELD", "EVALS_BOTH_FIELDS"]));
+        // A malformed `assertions` is a schema error, as `expectations` was.
+        official(
+            &skill,
+            &json!({"skill_name": "review-tool", "evals": [
+                {"id": 1, "prompt": "P", "expected_output": "", "assertions": [true]}
+            ]}),
+        );
+        assert_eq!(reason(read(&skill.root).unwrap()), EvalsReason::Schema);
+    }
+
+    /// 0.8 item 45: an official file that is invalid is reported as such; the
+    /// root file is not read in its place. An `evals` link is not followed.
+    #[test]
+    fn item45_an_invalid_official_file_is_not_replaced_by_the_root_one() {
+        let skill = Skill::new();
+        fs::write(skill.root.join(EVALS_FILE), valid().to_string()).unwrap();
+        official(&skill, &json!({"skill_name": "other-skill", "evals": []}));
+        let evals = read(&skill.root).unwrap();
+        assert_eq!(
+            evals,
+            Evals::Invalid {
+                reason_code: EvalsReason::NameMismatch,
+                file: EvalsFile::Official,
+                warnings: vec![EvalsWarning::BothFiles],
+            }
+        );
+        #[cfg(unix)]
+        {
+            let elsewhere = skill.base.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(
+                elsewhere.join(EVALS_FILE),
+                json!({"skill_name": "review-tool", "evals": []}).to_string(),
+            )
+            .unwrap();
+            fs::remove_dir_all(skill.root.join(EVALS_DIR)).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, skill.root.join(EVALS_DIR)).unwrap();
+            assert_eq!(
+                read(&skill.root).unwrap(),
+                Evals::Invalid {
+                    reason_code: EvalsReason::Schema,
+                    file: EvalsFile::Official,
+                    warnings: vec![],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn item45_every_warning_serializes_as_its_code() {
+        for warning in [
+            EvalsWarning::RootFile,
+            EvalsWarning::BothFiles,
+            EvalsWarning::ExpectationsField,
+            EvalsWarning::BothFields,
+        ] {
+            assert_eq!(serde_json::to_value(warning).unwrap(), json!(warning.code()));
+        }
     }
 
     #[test]

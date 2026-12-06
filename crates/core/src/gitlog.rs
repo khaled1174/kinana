@@ -1,5 +1,5 @@
 use crate::{Error, Result, SourceInfo, UndoReport};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -1199,6 +1199,138 @@ pub(crate) fn history_records_locations(root: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The subject every automatic approval commit starts with, r5 (0.3) and
+/// later: "... for N clean skill(s): ..." then "... for N skill(s) that
+/// is/are not risky: ...".
+pub const AUTOMATIC_APPROVAL_SUBJECT: &str = "Approve descriptions automatically for ";
+
+/// KIN-27 (owner, 2026-12-04): for each skill ID, every `approved_at` value
+/// an automatic approval commit wrote to `meta/<id>.toml`, from every commit
+/// reachable from HEAD whose subject starts with
+/// [`AUTOMATIC_APPROVAL_SUBJECT`]. Reads Git objects only: no checkout,
+/// filter or conversion runs.
+pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let repository = Repository::open(root)?;
+    let log = checked(
+        repository
+            .command()
+            .args([
+                "log",
+                // Only the approval commits get a diff: the subject is
+                // checked again below, --grep merely skips the others.
+                // --grep matches the message line by line, so a commit whose
+                // subject ran over two lines with the prefix split between
+                // them would be skipped. Kinana writes this subject as one
+                // line (the `format!` of the automatic approval message in
+                // review.rs), so its own commits are all found (round 3, R3-3).
+                "--fixed-strings",
+                "--grep",
+                AUTOMATIC_APPROVAL_SUBJECT,
+                "--format=%x00%s",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "HEAD",
+                "--",
+                "meta",
+            ])
+            .output()?,
+    )?;
+    // Each commit: "\0<subject>", then raw lines
+    // ":<mode> <mode> <old blob> <new blob> <status>\t<path>".
+    let mut blobs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut automatic = false;
+    for line in String::from_utf8_lossy(&log.stdout).lines() {
+        if let Some(subject) = line.strip_prefix('\0') {
+            automatic = subject.starts_with(AUTOMATIC_APPROVAL_SUBJECT);
+            continue;
+        }
+        if !automatic {
+            continue;
+        }
+        let Some((fields, path)) = line.strip_prefix(':').and_then(|l| l.split_once('\t')) else {
+            continue;
+        };
+        let Some(id) = path
+            .strip_prefix("meta/")
+            .and_then(|name| name.strip_suffix(".toml"))
+            .filter(|id| crate::vault::validate_id(id).is_ok())
+        else {
+            continue;
+        };
+        if let Some(blob) = fields
+            .split_whitespace()
+            .nth(3)
+            .filter(|blob| blob.bytes().any(|byte| byte != b'0'))
+        {
+            blobs
+                .entry(blob.to_string())
+                .or_default()
+                .insert(id.to_string());
+        }
+    }
+    let mut times: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if blobs.is_empty() {
+        return Ok(times);
+    }
+    let mut child = repository
+        .command()
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::new("GIT_ERROR", "Git did not accept the object list"))?;
+    let input = blobs
+        .keys()
+        .map(|blob| format!("{blob}\n"))
+        .collect::<String>();
+    // Write from another thread: Git answers while it still reads the list.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = checked(child.wait_with_output()?)?;
+    writer
+        .join()
+        .map_err(|_| Error::new("GIT_ERROR", "Git object list writer failed"))??;
+    let mut rest = output.stdout.as_slice();
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..end]).to_string();
+        rest = &rest[end + 1..];
+        let (blob, size) = match header.split(' ').collect::<Vec<_>>()[..] {
+            [blob, "blob", size] => (
+                blob.to_string(),
+                size.parse::<usize>()
+                    .map_err(|_| Error::new("GIT_ERROR", "Invalid Git object size"))?,
+            ),
+            _ => continue,
+        };
+        let bytes = rest
+            .get(..size)
+            .ok_or_else(|| Error::new("GIT_ERROR", "Truncated Git object"))?;
+        rest = rest.get(size + 1..).unwrap_or_default();
+        let Ok(value) = toml::from_str::<toml::Value>(&String::from_utf8_lossy(bytes)) else {
+            continue;
+        };
+        let Some(approved_at) = value
+            .get("description")
+            .and_then(|description| description.get("approved_at"))
+            .and_then(toml::Value::as_str)
+            .filter(|at| !at.trim().is_empty())
+        else {
+            continue;
+        };
+        for id in blobs.get(&blob).into_iter().flatten() {
+            times
+                .entry(id.clone())
+                .or_default()
+                .insert(approved_at.to_string());
+        }
+    }
+    Ok(times)
 }
 
 /// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
