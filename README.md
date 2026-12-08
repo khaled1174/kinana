@@ -137,6 +137,11 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 - **Suggest an improvement was tested with a live model on three synthetic skills only.** The size estimate is preliminary, because it is not calibrated on live calls of this feature yet.
 - When a source update makes the copy of a skill as built risky, the update preview still shows the source's own check. You cannot confirm the update from the app, and in the CLI `--allow-risky` is required without the findings being listed.
 - 0.7 and 0.8 ignore approved improvements. If either rebuilds the vault, the skill is built without the edit until 0.9 builds it again.
+- A vault on a network disk is not supported.
+- On a network disk, a lost connection in the middle of a write was simulated, not tested on a real disk.
+- The skill health line for Claude Code is experimental, and its live acceptance test has not run yet.
+- If Claude replies that an input is too long, Kinana can show it as a used-up usage limit, which stops the batch. A fix needs real Claude Code error messages.
+- The quote check reads only the copied sentence. A restriction or a condition in another sentence of the skill, for example "Only when the user asks." just above it, does not stop the automatic approval and gives no hint. This is one reason automatic approval is off by default; use the **Approved automatically, not reviewed** filter if you turn it on.
 - Windows is not part of this release. Kinana 0.9 is for Apple Silicon Macs only.
 
 [Full 0.9.0 beta release notes](RELEASE_NOTES_0.9.0-beta.md)
