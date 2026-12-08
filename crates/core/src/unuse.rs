@@ -236,8 +236,13 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
     } else {
         index::write_project_cache(&database, &project, &lock)?;
     }
-    let mut filesystem =
-        ActivationTransaction::prepare_network(writes, observations, anchors, &|_, _| Ok(()), network)?;
+    let mut filesystem = ActivationTransaction::prepare_network(
+        writes,
+        observations,
+        anchors,
+        &|_, _| Ok(()),
+        network,
+    )?;
     if let Err(error) = filesystem.apply().and_then(|_| filesystem.verify()) {
         return Err(filesystem.abort(error));
     }

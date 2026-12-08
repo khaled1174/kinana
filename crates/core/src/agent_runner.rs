@@ -355,6 +355,83 @@ fn classify_claude(
         deadline,
         ..
     } = request;
+    let schema = proposal_schema(&allowed).to_string();
+    let prompt = || classification_prompt(id, raw, files, &allowed, existing, &schema, guide);
+    let answer = |value: &serde_json::Value, path: &str| response::proposal(value, &allowed, path);
+    let (mut outcome, proposal) = run_claude(
+        vault,
+        ClaudeRun {
+            id,
+            existing,
+            claude,
+            claude_events,
+            deadline,
+        },
+        Structured {
+            schema: &schema,
+            prompt: &prompt,
+            answer: &answer,
+        },
+        control,
+    )?;
+    if let Some(mut proposal) = proposal {
+        resolve_overlaps(id, existing, &mut proposal);
+        outcome.proposal = Some(proposal);
+        outcome.prompt_version = Some(if guide.is_some() {
+            PROMPT_VERSION
+        } else {
+            PROMPT_VERSION_NAMES_ONLY
+        });
+        outcome.classified_by = "claude".into();
+        outcome.reason_code = None;
+    }
+    Ok(outcome)
+}
+
+/// What one structured request through the isolated runner is (0.9): the
+/// schema the answer must meet, the request text, and the check of one
+/// answer object. Classification passes its own; «اقترح تحسينًا» passes
+/// another. The isolation, the limits, the deadline and the one retry on an
+/// invalid answer are the same for both.
+pub(crate) struct Structured<'a, T> {
+    /// The JSON schema, as passed to `--json-schema`.
+    pub(crate) schema: &'a str,
+    /// Builds the request text; called after the capability probes, as the
+    /// classification always did. An error is `AGENT_PROMPT_UNAVAILABLE`.
+    pub(crate) prompt: &'a dyn Fn() -> Result<String>,
+    /// Checks one answer object at `path` (agent output: data). An error
+    /// coded `INVALID_AGENT_PROPOSAL` is retried once; any other is final.
+    pub(crate) answer: &'a dyn Fn(&serde_json::Value, &str) -> Result<T>,
+}
+
+/// The Claude settings and run context of one structured request.
+pub(crate) struct ClaudeRun<'a> {
+    /// Names the request in the event summaries only.
+    pub(crate) id: &'a str,
+    /// Skills whose sources stay excluded from the executable lookup.
+    pub(crate) existing: &'a [SkillRecord],
+    pub(crate) claude: Option<&'a crate::ClaudeSettings>,
+    pub(crate) claude_events: bool,
+    pub(crate) deadline: Option<Instant>,
+}
+
+/// One structured request to Claude, isolated as the classification is:
+/// the outcome (its `proposal` is never set here) and the checked answer,
+/// when one was accepted.
+#[cfg(unix)]
+pub(crate) fn run_claude<T>(
+    vault: &Vault,
+    run: ClaudeRun<'_>,
+    task: Structured<'_, T>,
+    control: Option<&crate::classify::ClassifyControl>,
+) -> Result<(AgentOutcome, Option<T>)> {
+    let ClaudeRun {
+        id,
+        existing,
+        claude,
+        claude_events,
+        deadline,
+    } = run;
     let default = crate::ClaudeSettings::default();
     let settings = claude.unwrap_or(&default);
     validate_claude_settings(settings)?;
@@ -364,10 +441,13 @@ fn classify_claude(
     let excluded = match excluded_directories(vault, existing) {
         Ok(paths) => paths,
         Err(_) => {
-            return Ok(AgentOutcome::fallback(Some((
-                "AGENT_SOURCE_METADATA_UNREADABLE",
-                "Claude executable trust could not be established from source metadata; using keywords.",
-            ))));
+            return Ok((
+                AgentOutcome::fallback(Some((
+                    "AGENT_SOURCE_METADATA_UNREADABLE",
+                    "Claude executable trust could not be established from source metadata; using keywords.",
+                ))),
+                None,
+            ));
         }
     };
     // One plan per skill: the admin-membership answer is asked at most once.
@@ -383,7 +463,7 @@ fn classify_claude(
             ),
         );
         outcome.searched_locations = lookup.locations();
-        return Ok(outcome);
+        return Ok((outcome, None));
     };
     // PATH: the system directories, plus a private directory with a trusted
     // node only for a Node.js script (owner decision, 2026-11-18). Kept
@@ -399,17 +479,20 @@ fn classify_claude(
             let mut outcome = AgentOutcome::fallback(None);
             outcome.refuse(refusal.code, refusal.message);
             outcome.searched_locations = refusal.locations;
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
     };
     let trusted_path = agent_path.path.clone();
     let cwd = match EmptyDirectory::create(vault, &excluded) {
         Ok(directory) => directory,
         Err(_) => {
-            return Ok(AgentOutcome::fallback(Some((
-                "AGENT_WORKDIR_UNAVAILABLE",
-                "An isolated empty Claude working directory could not be created; using keywords.",
-            ))));
+            return Ok((
+                AgentOutcome::fallback(Some((
+                    "AGENT_WORKDIR_UNAVAILABLE",
+                    "An isolated empty Claude working directory could not be created; using keywords.",
+                ))),
+                None,
+            ));
         }
     };
     let help = run_probe(
@@ -421,10 +504,13 @@ fn classify_claude(
         control,
     );
     if !cwd.is_empty() {
-        return Ok(AgentOutcome::fallback(Some((
-            "AGENT_WORKDIR_UNAVAILABLE",
-            "Claude capability probe changed its empty working directory; using keywords.",
-        ))));
+        return Ok((
+            AgentOutcome::fallback(Some((
+                "AGENT_WORKDIR_UNAVAILABLE",
+                "Claude capability probe changed its empty working directory; using keywords.",
+            ))),
+            None,
+        ));
     }
     let version = run_probe(
         &executable,
@@ -451,22 +537,27 @@ fn classify_claude(
         _ => false,
     };
     if !capable {
-        return Ok(AgentOutcome::fallback(Some((
-            "AGENT_CAPABILITY_UNPROVEN",
-            "Installed Claude did not prove all required text-only isolation and JSON capabilities in bounded help/version probes; using keywords.",
-        ))));
+        return Ok((
+            AgentOutcome::fallback(Some((
+                "AGENT_CAPABILITY_UNPROVEN",
+                "Installed Claude did not prove all required text-only isolation and JSON capabilities in bounded help/version probes; using keywords.",
+            ))),
+            None,
+        ));
     }
-    let schema = proposal_schema(&allowed).to_string();
-    let prompt = match classification_prompt(id, raw, files, &allowed, existing, &schema, guide) {
+    let prompt = match (task.prompt)() {
         Ok(prompt) => prompt,
         Err(_) => {
-            return Ok(AgentOutcome::fallback(Some((
-                "AGENT_PROMPT_UNAVAILABLE",
-                "A random classification data delimiter could not be generated; using keywords.",
-            ))));
+            return Ok((
+                AgentOutcome::fallback(Some((
+                    "AGENT_PROMPT_UNAVAILABLE",
+                    "A random classification data delimiter could not be generated; using keywords.",
+                ))),
+                None,
+            ));
         }
     };
-    let args = claude_arguments(&schema, settings);
+    let args = claude_arguments(task.schema, settings);
     let mut outcome = AgentOutcome::fallback(None);
     for attempt in 1..=2 {
         // Nothing is placed in cwd by us, and an unexpected probe/CLI artifact is
@@ -476,14 +567,14 @@ fn classify_claude(
                 "AGENT_WORKDIR_UNAVAILABLE",
                 "Claude working directory is no longer empty; using keywords.".into(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let Some(timeout) = remaining_timeout(deadline, skill_timeout()) else {
             outcome.refuse(
                 ProcessFailure::Timeout.code(),
                 ProcessFailure::Timeout.warning(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         };
         outcome.attempts = attempt;
         let output = match run_program(
@@ -504,11 +595,11 @@ fn classify_claude(
             Ok(output) => output,
             Err(ProcessFailure::Stop(code, message)) => {
                 outcome.stop = Some(Error::new(&code, message));
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(failure) => {
                 outcome.refuse(failure.code(), failure.warning());
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
         };
         if claude_events {
@@ -520,16 +611,16 @@ fn classify_claude(
         // and its fixed wording is the only part of the output reported.
         if let Some(stop) = response::usage_limit(&output.stdout) {
             outcome.stop = Some(stop);
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         // Every later skill would fail the same way: stop the run here.
         if let Some(stop) = response::not_logged_in(&output.stdout) {
             outcome.stop = Some(stop);
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let parsed = std::str::from_utf8(&output.stdout)
             .map_err(|_| invalid_proposal("stdout: UTF-8 JSON text is required"))
-            .and_then(|text| parse_proposal(text, &allowed));
+            .and_then(|text| response::parse_structured(text, task.answer));
         if !output.status.success()
             && !parsed
                 .as_ref()
@@ -539,21 +630,10 @@ fn classify_claude(
                 "AGENT_EXIT_FAILED",
                 "Claude classification failed; subprocess diagnostics were withheld to protect credentials. Using keywords.".into(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         match parsed {
-            Ok(mut proposal) => {
-                resolve_overlaps(id, existing, &mut proposal);
-                outcome.proposal = Some(proposal);
-                outcome.prompt_version = Some(if guide.is_some() {
-                    PROMPT_VERSION
-                } else {
-                    PROMPT_VERSION_NAMES_ONLY
-                });
-                outcome.classified_by = "claude".into();
-                outcome.reason_code = None;
-                return Ok(outcome);
-            }
+            Ok(answer) => return Ok((outcome, Some(answer))),
             Err(error) if error.code != "INVALID_AGENT_PROPOSAL" => {
                 outcome.refuse(
                     &error.code,
@@ -562,7 +642,7 @@ fn classify_claude(
                         error.code, error.message
                     ),
                 );
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(error) => outcome.refuse(
                 "INVALID_AGENT_PROPOSAL",
@@ -579,18 +659,13 @@ fn classify_claude(
             ),
         }
     }
-    Ok(outcome)
+    Ok((outcome, None))
 }
 
 /// Fields added to the schema after the token calibration was measured with
 /// the eight-field schema: the two dimensions (8.3), the reason (0.3) and
 /// the quotes (0.8, KIN-27).
-const DIMENSION_FIELDS: [&str; 4] = [
-    "stack",
-    "stage",
-    "category_reason",
-    "description_support",
-];
+const DIMENSION_FIELDS: [&str; 4] = ["stack", "stage", "category_reason", "description_support"];
 
 /// Zero or more literal values of one configured list. An empty list cannot
 /// be an `enum`, so it constrains the array to stay empty instead.
@@ -744,7 +819,11 @@ fn overlap_inventory(id: &str, records: &[SkillRecord]) -> Vec<serde_json::Value
 
 /// The prompt lists overlap peers by one-based position: turns each answer
 /// into the peer's skill id (an id given as is is kept), dropping the rest.
-pub(super) fn resolve_overlaps(id: &str, existing: &[SkillRecord], proposal: &mut ClassificationProposal) {
+pub(super) fn resolve_overlaps(
+    id: &str,
+    existing: &[SkillRecord],
+    proposal: &mut ClassificationProposal,
+) {
     let peers = overlap_candidates(id, existing);
     proposal.overlaps_with = proposal
         .overlaps_with

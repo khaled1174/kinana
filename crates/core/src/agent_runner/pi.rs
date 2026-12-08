@@ -1041,6 +1041,17 @@ pub fn parse_output(
     stdout: &str,
     allowed: &super::AllowedValues<'_>,
 ) -> Result<ClassificationProposal> {
+    parse_output_with(stdout, &|value, path| {
+        super::response::proposal(value, allowed, path)
+    })
+}
+
+/// [`parse_output`] for any structured answer (0.9): `check` reads the one
+/// JSON object of Pi's final answer at the path `answer`.
+pub(crate) fn parse_output_with<T>(
+    stdout: &str,
+    check: &dyn Fn(&Value, &str) -> Result<T>,
+) -> Result<T> {
     let mut answer = None;
     for line in stdout.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -1094,7 +1105,7 @@ pub fn parse_output(
     let value = serde_json::from_str::<super::response::UniqueJson>(text)
         .map_err(|_| invalid_proposal("answer: one JSON object with unique keys is required"))?
         .0;
-    super::response::proposal(&value, allowed, "answer")
+    check(&value, "answer")
 }
 
 /// Where Pi 1.5.2 looks for its user's APPEND_SYSTEM.md, for the
@@ -2124,18 +2135,81 @@ pub(super) fn classify_pi(
         guide,
         ..
     } = request;
+    let schema = proposal_schema(&allowed).to_string();
+    let prompt =
+        || super::classification_prompt(id, raw, files, &allowed, existing, &schema, guide);
+    let answer = |value: &Value, path: &str| super::response::proposal(value, &allowed, path);
+    let (mut outcome, proposal) = run_pi(
+        vault,
+        PiRun {
+            existing,
+            settings,
+            plan: request.pi_plan,
+            unreviewed: request.pi_unreviewed,
+            deadline: request.deadline,
+        },
+        super::Structured {
+            schema: &schema,
+            prompt: &prompt,
+            answer: &answer,
+        },
+        control,
+    )?;
+    if let Some(mut proposal) = proposal {
+        super::resolve_overlaps(id, existing, &mut proposal);
+        outcome.proposal = Some(proposal);
+        outcome.classified_by = "pi".into();
+        outcome.reason_code = None;
+        outcome.prompt_version = Some(if guide.is_some() {
+            super::PROMPT_VERSION
+        } else {
+            super::PROMPT_VERSION_NAMES_ONLY
+        });
+    }
+    Ok(outcome)
+}
+
+/// The Pi settings and run context of one structured request (0.9).
+pub(crate) struct PiRun<'a> {
+    /// Skills whose sources stay excluded from the executable lookup.
+    pub(crate) existing: &'a [crate::SkillRecord],
+    /// The box.toml settings; a change before an attempt stops the run.
+    pub(crate) settings: &'a PiSettings,
+    pub(crate) plan: Option<&'a std::result::Result<ModelPlan, Closed>>,
+    /// The unreviewed version the user confirmed ([`unreviewed_warning`]).
+    pub(crate) unreviewed: Option<&'a str>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+/// One structured request to Pi behind the classification's gate: the
+/// outcome (its `proposal` is never set here) and the checked answer, when
+/// one was accepted. `task.schema` is not passed to Pi, which has no
+/// enforced schema; the request text carries it.
+pub(crate) fn run_pi<T>(
+    vault: &Vault,
+    run: PiRun<'_>,
+    task: super::Structured<'_, T>,
+    control: Option<&crate::classify::ClassifyControl>,
+) -> Result<(AgentOutcome, Option<T>)> {
+    let PiRun {
+        existing,
+        settings,
+        plan: pi_plan,
+        unreviewed: pi_unreviewed,
+        deadline,
+    } = run;
     let mut outcome = AgentOutcome::fallback(None);
     // A hand-edited box.toml is checked like a saved one, before any lookup.
     if let Err(error) = validate_settings(settings) {
         refused(&mut outcome, &error.code, error.message);
-        return Ok(outcome);
+        return Ok((outcome, None));
     }
-    let planned = match request.pi_plan {
+    let planned = match pi_plan {
         Some(Ok(plan)) => plan,
         Some(Err(closed)) => {
             refused(&mut outcome, &closed.code, closed.message.clone());
             outcome.searched_locations.clone_from(&closed.searched);
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         None => {
             return Err(Error::new(
@@ -2145,22 +2219,20 @@ pub(super) fn classify_pi(
         }
     };
     // What is left of the skill's budget after Claude under `auto` (item 22).
-    let deadline = request
-        .deadline
-        .unwrap_or_else(|| Instant::now() + super::skill_timeout());
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + super::skill_timeout());
     let gate = match open_gate(
         vault,
         existing,
         deadline,
         control,
         Some(&planned.version),
-        request.pi_unreviewed,
+        pi_unreviewed,
     ) {
         Ok(gate) => gate,
         Err(closed) => {
             refused(&mut outcome, &closed.code, closed.message);
             outcome.searched_locations = closed.searched;
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
     };
     // An isolated run reaches the provider only through Kinana's proxy, and
@@ -2171,7 +2243,7 @@ pub(super) fn classify_pi(
             let Some(targets) = provider_targets(&planned.model.provider) else {
                 let closed = not_in_table(&gate.version, &planned.model.provider);
                 refused(&mut outcome, &closed.code, closed.message);
-                return Ok(outcome);
+                return Ok((outcome, None));
             };
             match sandbox::Proxy::start(targets) {
                 Ok(proxy) => Some(proxy),
@@ -2182,7 +2254,7 @@ pub(super) fn classify_pi(
                         "Kinana's provider proxy could not be started. Pi was not started and was sent no text."
                             .into(),
                     );
-                    return Ok(outcome);
+                    return Ok((outcome, None));
                 }
             }
         }
@@ -2193,16 +2265,13 @@ pub(super) fn classify_pi(
         &gate.cwd,
         &gate.auth_locks,
     );
-    let schema = proposal_schema(&allowed).to_string();
-    let Ok(prompt) =
-        super::classification_prompt(id, raw, files, &allowed, existing, &schema, guide)
-    else {
+    let Ok(prompt) = (task.prompt)() else {
         refused(
             &mut outcome,
             "AGENT_PROMPT_UNAVAILABLE",
             "A random classification data delimiter could not be generated.".into(),
         );
-        return Ok(outcome);
+        return Ok((outcome, None));
     };
     let args = arguments(
         &planned.model.provider,
@@ -2216,7 +2285,7 @@ pub(super) fn classify_pi(
                 "AGENT_WORKDIR_UNAVAILABLE",
                 "Pi's working directory is no longer empty.".into(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let Some(timeout) = remaining_timeout(deadline, super::skill_timeout()) else {
             refused(
@@ -2224,11 +2293,11 @@ pub(super) fn classify_pi(
                 ProcessFailure::Timeout.code(),
                 "Pi classification timed out.".into(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         };
         if let Err(closed) = gate.require_unchanged() {
             refused(&mut outcome, &closed.code, closed.message);
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         // The version probe and the first attempt can take time. A later
         // settings edit must stop even a retry before the prompt leaves.
@@ -2246,7 +2315,7 @@ pub(super) fn classify_pi(
             Ok(launch) => launch,
             Err(closed) => {
                 refused(&mut outcome, &closed.code, closed.message);
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
         };
         outcome.attempts = attempt;
@@ -2269,7 +2338,7 @@ pub(super) fn classify_pi(
             Ok(output) => output,
             Err(ProcessFailure::Stop(code, message)) => {
                 outcome.stop = Some(Error::new(&code, message));
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(ProcessFailure::ConnectionFailed(detail)) => {
                 refused(
@@ -2279,7 +2348,7 @@ pub(super) fn classify_pi(
                         "Pi classification stopped: AGENT_CONNECTION_FAILED: {detail}. The Pi process was stopped before its retry and nothing it returned was used."
                     ),
                 );
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(ProcessFailure::NotIsolated(detail)) => {
                 refused(
@@ -2289,7 +2358,7 @@ pub(super) fn classify_pi(
                         "Pi classification refused: AGENT_TOOLS_NOT_ISOLATED: {detail}. The Pi process was stopped and nothing it returned was used."
                     ),
                 );
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(failure) => {
                 refused(
@@ -2297,24 +2366,24 @@ pub(super) fn classify_pi(
                     failure.code(),
                     format!("Pi classification failed: {}", failure.code()),
                 );
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
         };
         if !output.status.success() {
             if let Some(code) = output.stderr_code {
                 outcome.stop = Some(known_stop(code, settings));
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             // A known reason in Pi's answer counts as well; any proposal
             // from a failed exit is still never used.
             if opened_with_system(&output.stdout)
                 && let Err(error) = std::str::from_utf8(&output.stdout)
                     .map_err(|_| invalid_proposal("stdout: UTF-8 is required"))
-                    .and_then(|text| parse_output(text, &allowed))
+                    .and_then(|text| parse_output_with(text, task.answer))
                 && KNOWN_STOPS.contains(&error.code.as_str())
             {
                 outcome.stop = Some(known_stop(&error.code, settings));
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             refused(
                 &mut outcome,
@@ -2322,7 +2391,7 @@ pub(super) fn classify_pi(
                 "Pi classification failed; its diagnostics were withheld to protect credentials."
                     .into(),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         if !opened_with_system(&output.stdout) {
             refused(
@@ -2332,27 +2401,16 @@ pub(super) fn classify_pi(
                     "Pi classification refused: AGENT_TOOLS_NOT_ISOLATED: {NO_SYSTEM}. Nothing it returned was used."
                 ),
             );
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let parsed = String::from_utf8(output.stdout)
             .map_err(|_| invalid_proposal("stdout: UTF-8 is required"))
-            .and_then(|text| parse_output(&text, &allowed));
+            .and_then(|text| parse_output_with(&text, task.answer));
         match parsed {
-            Ok(mut proposal) => {
-                super::resolve_overlaps(id, existing, &mut proposal);
-                outcome.proposal = Some(proposal);
-                outcome.classified_by = "pi".into();
-                outcome.reason_code = None;
-                outcome.prompt_version = Some(if guide.is_some() {
-                    super::PROMPT_VERSION
-                } else {
-                    super::PROMPT_VERSION_NAMES_ONLY
-                });
-                return Ok(outcome);
-            }
+            Ok(answer) => return Ok((outcome, Some(answer))),
             Err(error) if KNOWN_STOPS.contains(&error.code.as_str()) => {
                 outcome.stop = Some(known_stop(&error.code, settings));
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(error) if error.code != "INVALID_AGENT_PROPOSAL" => {
                 refused(
@@ -2363,7 +2421,7 @@ pub(super) fn classify_pi(
                         error.code, error.message
                     ),
                 );
-                return Ok(outcome);
+                return Ok((outcome, None));
             }
             Err(error) => refused(
                 &mut outcome,
@@ -2380,7 +2438,7 @@ pub(super) fn classify_pi(
             ),
         }
     }
-    Ok(outcome)
+    Ok((outcome, None))
 }
 
 #[cfg(test)]

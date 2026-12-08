@@ -953,8 +953,19 @@ fn isolated_dimension_flow_entrypoint() {
     // This flow reviews the proposal by hand: the automatic approval of
     // descriptions (owner, 2026-11-24, r5/r6) is turned off for it.
     let config = vault.root.join("box.toml");
+    // Since 0.9 a new vault names it already (owner, 2026-12-05): the line
+    // is replaced and moves to the top, so the commit below has a change.
     let text = fs::read_to_string(&config).unwrap();
-    fs::write(&config, format!("auto_approve_descriptions = false\n{text}")).unwrap();
+    let rest: String = text
+        .lines()
+        .filter(|line| !line.starts_with("auto_approve_descriptions"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(
+        &config,
+        format!("auto_approve_descriptions = false\n{rest}"),
+    )
+    .unwrap();
     assert!(
         std::process::Command::new("git")
             .arg("-C")
@@ -965,6 +976,7 @@ fn isolated_dimension_flow_entrypoint() {
                 "-c",
                 "user.email=test@example.invalid",
                 "commit",
+                "--allow-empty",
                 "-qam",
                 "Review descriptions by hand",
             ])
@@ -1260,26 +1272,47 @@ fn agent_output_that_a1_withholds_is_not_repeated_in_proposal_errors() {
     let encoded = serde_json::to_string(&proposal()).unwrap();
     let cases = [
         // an out-of-list stack value
-        ("stack value", encoded.replace("\"stack\":[\"react\"]", &format!("\"stack\":[\"{marker}\"]"))),
+        (
+            "stack value",
+            encoded.replace(
+                "\"stack\":[\"react\"]",
+                &format!("\"stack\":[\"{marker}\"]"),
+            ),
+        ),
         // an unknown proposal field name
-        ("unknown key", encoded.replacen('{', &format!("{{\"{marker}\":\"x\","), 1)),
+        (
+            "unknown key",
+            encoded.replacen('{', &format!("{{\"{marker}\":\"x\","), 1),
+        ),
         // a tool_use with another name in a result stream
-        ("tool_use name", format!(
-            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"{marker}\",\"input\":{{}}}}]}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
-        )),
+        (
+            "tool_use name",
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"{marker}\",\"input\":{{}}}}]}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+            ),
+        ),
         // a key in the path of another tool_use
-        ("key in a tool path", format!(
-            "{{\"type\":\"assistant\",\"message\":{{\"{marker}\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{{}}}}}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
-        )),
+        (
+            "key in a tool path",
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"{marker}\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{{}}}}}}}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+            ),
+        ),
         // a duplicated key in a stream event
-        ("duplicate key in an event", format!(
-            "{{\"type\":\"assistant\",\"{marker}\":1,\"{marker}\":2}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
-        )),
+        (
+            "duplicate key in an event",
+            format!(
+                "{{\"type\":\"assistant\",\"{marker}\":1,\"{marker}\":2}}\n{{\"type\":\"result\",\"subtype\":\"success\",\"structured_output\":{encoded}}}"
+            ),
+        ),
         // a duplicated key in the result text
-        ("duplicate key in result text", format!(
-            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{}}}",
-            serde_json::to_string(&format!("{{\"{marker}\":1,\"{marker}\":2}}")).unwrap()
-        )),
+        (
+            "duplicate key in result text",
+            format!(
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{}}}",
+                serde_json::to_string(&format!("{{\"{marker}\":1,\"{marker}\":2}}")).unwrap()
+            ),
+        ),
     ];
     let mut leaked = Vec::new();
     for (what, text) in cases {
@@ -1288,7 +1321,11 @@ fn agent_output_that_a1_withholds_is_not_repeated_in_proposal_errors() {
             leaked.push(format!("{what}: {}", error.message));
         }
     }
-    assert!(leaked.is_empty(), "A1 would withhold these, the error repeats them:\n{}", leaked.join("\n"));
+    assert!(
+        leaked.is_empty(),
+        "A1 would withhold these, the error repeats them:\n{}",
+        leaked.join("\n")
+    );
 }
 
 /// KIN-27 (owner, 2026-12-04): for every sentence of the proposed description
@@ -1319,7 +1356,10 @@ fn the_agent_returns_a_quote_for_every_new_sentence() {
     // Asked for, but an answer without it is used: its new sentences have no
     // quote, so they count as unsupported later.
     let mut missing = value.clone();
-    missing.as_object_mut().unwrap().remove("description_support");
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("description_support");
     assert!(
         parse_proposal(&missing.to_string(), &lists().allowed())
             .unwrap()
@@ -1349,7 +1389,11 @@ fn the_agent_returns_a_quote_for_every_new_sentence() {
         kinana_core::agent_runner::PRODUCT_PROMPT_VERSION
     );
     assert_eq!(kinana_core::agent_runner::PRODUCT_PROMPT_VERSION, 3);
-    assert!(preview.text.contains("description_support"), "{}", preview.text);
+    assert!(
+        preview.text.contains("description_support"),
+        "{}",
+        preview.text
+    );
     assert!(preview.text.contains("word for word"), "{}", preview.text);
     assert!(preview.template_hash.starts_with("p3."));
 }

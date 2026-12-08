@@ -666,7 +666,10 @@ fn item44_claude_output_limit_skips_that_skill_by_name_and_the_batch_goes_on() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|item| (item["id"].as_str().unwrap(), item["classified_by"].as_str().unwrap()))
+                .map(|item| (
+                    item["id"].as_str().unwrap(),
+                    item["classified_by"].as_str().unwrap()
+                ))
                 .collect::<Vec<_>>(),
             [("a", "claude"), ("c", "claude")],
             "{agent}"

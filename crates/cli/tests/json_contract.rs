@@ -698,6 +698,49 @@ command_contracts! {
         assert!(items[0].get("fix").is_none());
         assert_eq!(items[1]["fix"], "Retry");
         assert!(!serde_json::to_string(&loud).unwrap().contains(&secret));
+        // 0.9: `improvement` is absent until a round is approved, then
+        // optional fields of the same contract (13).
+        assert!(empty.get("improvement").is_none(), "{empty}");
+        assert!(quiet.get("improvement").is_none(), "{quiet}");
+        let meta = s.vault.join("meta/manual.toml");
+        let original = fs::read_to_string(&meta).unwrap();
+        let approved = kinana_core::skill_health::format_utc(kinana_core::skill_health::now().unwrap() - 86_400);
+        let approve = |old: &str| {
+            let mut doc: toml::Table = toml::from_str(&original).unwrap();
+            let improvement = kinana_core::improvement::Improvement {
+                rounds: vec![kinana_core::improvement::Round {
+                    approved_at: approved.clone(),
+                    source_hash: "blake3:00".into(),
+                    before: "blake3:11".into(),
+                    after: "blake3:22".into(),
+                    evidence: vec!["rule:ST-2".into()],
+                    edits: vec![kinana_core::improvement::Edit { old: old.into(), new: "# Release notes".into() }],
+                }],
+            };
+            doc.insert("improvement".into(), toml::Value::try_from(&improvement).unwrap());
+            fs::write(&meta, toml::to_string(&doc).unwrap()).unwrap();
+        };
+        approve("# Notes");
+        let improved = run(&["health", "manual"], 0);
+        let improvement = &improved["improvement"];
+        assert_eq!(improvement["rounds"], 1);
+        assert_eq!(improvement["pending"], "none");
+        assert_eq!(improvement["last_round"], json!({"approved_at": approved, "evidence": ["rule:ST-2"]}));
+        assert_eq!(improvement["applies"], true);
+        assert!(improvement.get("no_longer_applies").is_none());
+        let follow = &improvement["follow_up"];
+        assert_eq!(follow["approved_at"], approved);
+        assert_eq!(follow["before"]["total"], 0);
+        assert_eq!(follow["after"]["total"], 2);
+        assert_eq!((follow["after"]["failed"].clone(), follow["after"]["partial"].clone()), (json!(1), json!(1)));
+        assert_eq!(follow["worse"], false, "two reports after: below the minimum of three");
+        assert_eq!(follow["stale_copies"], json!([]));
+        // A round whose text is gone: a warning, not an error.
+        approve("# Gone");
+        let gone = run(&["health", "manual"], 0)["improvement"].clone();
+        assert_eq!(gone["applies"], false);
+        assert_eq!(gone["no_longer_applies"], json!({"code": "IMPROVEMENT_NO_LONGER_APPLIES", "round": 0, "edit": 0, "reason": "not_found"}));
+        fs::write(&meta, &original).unwrap();
         let missing = checked(&s, "error", &["health", "nothing"], 1);
         assert_eq!(missing["error"]["code"], "SKILL_NOT_FOUND");
     }
@@ -883,7 +926,11 @@ fn a_network_volume_refusal_is_a_documented_error() {
             .output()
             .unwrap();
         let context = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert_eq!(output.status.code(), Some(documented_exit(code)), "{context}");
+        assert_eq!(
+            output.status.code(),
+            Some(documented_exit(code)),
+            "{context}"
+        );
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         let doc = contract::document();
         contract::validate(&doc, &doc["x-error"], &value)
@@ -1446,7 +1493,12 @@ fn n2_token_shapes_and_url_forms_are_withheld_end_to_end() {
     )
     .unwrap();
     let path = source.to_str().unwrap();
-    let preview = checked(&sandbox, "add", &["add", path, "--dry-run", "--allow-risky"], 0);
+    let preview = checked(
+        &sandbox,
+        "add",
+        &["add", path, "--dry-run", "--allow-risky"],
+        0,
+    );
     assert!(!preview.to_string().contains(value), "{preview}");
     checked(&sandbox, "add", &["add", path, "--allow-risky"], 0);
     let shown = checked(&sandbox, "show", &["show", "samplen2"], 0);
@@ -1460,16 +1512,15 @@ fn n2_token_shapes_and_url_forms_are_withheld_end_to_end() {
         format!("{token}@github.com:org/repo"),
         ["AK", "IA", "FIXTURE0VALUE0123456789"].concat(),
     ] {
-        let mut stored: toml::Value =
-            toml::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        let mut stored: toml::Value = toml::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
         stored["audit"]["details"].as_array_mut().unwrap()[0]
             .as_table_mut()
             .unwrap()
             .insert("path".into(), stored_path.clone().into());
-        stored["audit"]
-            .as_table_mut()
-            .unwrap()
-            .insert("findings".into(), vec![format!("{stored_path}: reason")].into());
+        stored["audit"].as_table_mut().unwrap().insert(
+            "findings".into(),
+            vec![format!("{stored_path}: reason")].into(),
+        );
         fs::write(&meta, toml::to_string(&stored).unwrap()).unwrap();
         let shown = checked(&sandbox, "show", &["show", "samplen2"], 0);
         let audit = shown["metadata"]["audit"].to_string();

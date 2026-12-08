@@ -672,6 +672,15 @@ fn plan_skipping(
             ));
         }
         apply_description(&mut payload, &metadata, id)?;
+        // 0.9: the approved rounds, all or none; dist is built without them
+        // when one no longer applies, and the report says so.
+        if let Some(failure) = apply_improvement(&mut payload, &metadata) {
+            report
+                .warnings
+                .push(crate::improvement::apply::no_longer_applies_warning(
+                    id, &failure,
+                ));
+        }
         let payload = ActivationPayload {
             content_hash: payload_hash(&payload),
             entries: payload,
@@ -756,6 +765,19 @@ pub(crate) fn described_source_payload(
     path: &Path,
     meta: &SkillMetadata,
 ) -> Result<ActivationPayload> {
+    Ok(built_source_payload(path, meta)?.0)
+}
+
+/// The payload a build makes of the skill at `path` with `meta`: the active
+/// description, then the approved improvement rounds (0.9), and why the
+/// rounds were left out when one no longer applies. Writes nothing.
+pub(crate) fn built_source_payload(
+    path: &Path,
+    meta: &SkillMetadata,
+) -> Result<(
+    ActivationPayload,
+    Option<crate::improvement::apply::NoLongerApplies>,
+)> {
     let mut payload = source_payload(path)?;
     if payload.content_hash != meta.content_hash {
         return Err(Error::new(
@@ -764,8 +786,34 @@ pub(crate) fn described_source_payload(
         ));
     }
     apply_description(&mut payload.entries, meta, &meta.id)?;
+    let failure = apply_improvement(&mut payload.entries, meta);
     payload.content_hash = payload_hash(&payload.entries);
-    Ok(payload)
+    Ok((payload, failure))
+}
+
+/// 0.9 (SPEC «0.9 — اقترح تحسينًا», «وقت البناء»): the rounds of
+/// `[improvement]` applied in order to the body of SKILL.md, after the
+/// active description. When one replacement of one round fails, none is
+/// applied and the failure is returned; SKILL.md stays as the source and
+/// the active description made it. Call after [`apply_description`], which
+/// has checked that SKILL.md is UTF-8 with readable frontmatter.
+fn apply_improvement(
+    payload: &mut [PayloadEntry],
+    metadata: &SkillMetadata,
+) -> Option<crate::improvement::apply::NoLongerApplies> {
+    let skill = payload
+        .iter_mut()
+        .find(|entry| entry.relative == Path::new("SKILL.md"))
+        .and_then(|entry| entry.bytes.as_mut())?;
+    let text = std::str::from_utf8(skill).ok()?;
+    match crate::improvement::apply::improved_text(text, metadata.improvement.as_ref()) {
+        Ok(Some(improved)) => {
+            *skill = improved.into_bytes();
+            None
+        }
+        Ok(None) => None,
+        Err(failure) => Some(failure),
+    }
 }
 
 fn apply_description(

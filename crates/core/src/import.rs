@@ -847,6 +847,7 @@ fn execute(
                     SkillMetadata {
                         proposal_source_changed: None,
                         classification_context: None,
+                        improvement: None,
                         pinned: false,
                         id: id.clone(),
                         content_hash: content_hash.clone(),
@@ -939,6 +940,7 @@ fn execute(
         if let Some(c) = control {
             c.begin("staging", new_paths.len())?;
         }
+        crate::settings::record_auto_approval_off(vault)?;
         let mut transaction = ImportTransaction::new(vault, excluded)?;
         for (id, path) in &new_paths {
             if let Some(c) = control {

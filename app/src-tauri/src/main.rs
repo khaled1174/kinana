@@ -89,7 +89,15 @@ fn main() {
             bridge::commit_import,
             bridge::start_sources,
             bridge::sources_status,
-            bridge::cancel_sources
+            bridge::cancel_sources,
+            bridge::improvement_estimate,
+            bridge::improvement_run,
+            bridge::improvement_cancel,
+            bridge::improvement_preview,
+            bridge::improvement_apply,
+            bridge::improvement_discard,
+            bridge::improvement_revert_preview,
+            bridge::improvement_revert
         ]);
     #[cfg(feature = "e2e")]
     let app = app

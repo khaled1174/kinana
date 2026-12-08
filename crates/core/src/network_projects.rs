@@ -60,8 +60,8 @@ fn decode(snapshot: &Snapshot) -> Result<Record> {
             "The local record of network project consents is invalid",
         )
     };
-    let record: Record = serde_json::from_slice(snapshot.bytes().ok_or_else(invalid)?)
-        .map_err(|_| invalid())?;
+    let record: Record =
+        serde_json::from_slice(snapshot.bytes().ok_or_else(invalid)?).map_err(|_| invalid())?;
     if record.version != 1 {
         return Err(invalid());
     }

@@ -23,6 +23,10 @@ export function classificationFixture(base, repo) {
  // r6: while this file exists its text is the proposed description, to
  // reclassify a skill with the same description or another one.
  const description=path.join(base,'classification-description');
+ // 0.9 «اقترح تحسينًا»: while this file exists, an improvement prompt (it
+ // starts with core's improvement::propose::INSTRUCTIONS) is answered with
+ // its JSON as the structured output. Other prompts are not affected.
+ const improvement=path.join(base,'improvement-reply.json');
  mkdirSync(bin,{recursive:true});
  const help=readFileSync(path.join(repo,'docs/evidence/phase-3/claude-help.txt'),'utf8');
  const proposal={category:'design-ui',category_reason:'Synthetic interface design fixture',stack:['react'],stage:['review'],tags:['review'],role:'Review interface design',when_to_use:'When reviewing interface spacing and color',when_not:'For backend database work',improved_description:describedLine,overlaps_with:[],confidence:0.9};
@@ -41,6 +45,11 @@ os.makedirs(${JSON.stringify(prompts)},exist_ok=True)
 with open(os.path.join(${JSON.stringify(prompts)},'%020d-%d.txt'%(time.time_ns(),os.getpid())),'wb') as f: f.write(raw)
 with open(${JSON.stringify(trace)},'a') as f:
  f.write(json.dumps({'kind':'model','pid':os.getpid(),'prompt_bytes':len(prompt.encode()),'args':args,'started':time.time(),'fixture':True})+'\\n')
+if prompt.startswith('You suggest an improvement to one coding-agent skill') and os.path.exists(${JSON.stringify(improvement)}):
+ with open(${JSON.stringify(improvement)}) as f: reply=json.load(f)
+ print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}),flush=True)
+ print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':reply}))
+ sys.exit(0)
 while os.path.exists(${JSON.stringify(silent)}):time.sleep(0.02)
 if os.path.exists(${JSON.stringify(broken)}):
  sys.exit(1)
@@ -130,5 +139,5 @@ proposal['description_support']=[{'sentence':sentence,'file':'SKILL.md','quote':
 print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':proposal}))
 `;
  const executable=path.join(bin,'claude');writeFileSync(executable,script);chmodSync(executable,0o700);
- return {bin,trace,hold,silent,broken,description,prompts,uses_paid_provider:false};
+ return {bin,trace,hold,silent,broken,description,improvement,prompts,uses_paid_provider:false};
 }

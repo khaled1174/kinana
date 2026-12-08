@@ -37,12 +37,12 @@ pub(crate) fn refuse_network(path: &Path) -> Result<()> {
 /// pointing to the vault on this Mac, would read as local (found on the
 /// owner's SMB share, 2026-12-04).
 pub(crate) fn network_type(path: &Path) -> Option<String> {
-    let start = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        path.parent()?
-    } else {
-        path
-    };
+    let start =
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            path.parent()?
+        } else {
+            path
+        };
     let existing = start.ancestors().find(|ancestor| ancestor.exists())?;
     filesystem_type(existing).filter(|name| is_network_type(name))
 }

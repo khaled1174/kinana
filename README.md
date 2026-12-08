@@ -4,10 +4,10 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.8.0 beta](https://img.shields.io/badge/version-0.8.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.8.0-beta)
+[![Version 0.9.0 beta](https://img.shields.io/badge/version-0.9.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.9.0-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.8.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.9.0-beta.md)
 
 ## What is Kinana?
 
@@ -23,6 +23,7 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 - **Projects on network disks.** Activate, update and remove skills in a project on a network disk (SMB, NFS, AFP or WebDAV) after you consent for that project. **Copy** is the default there. The vault stays on your Mac.
 - **Use the optional router.** Ask Claude Code or Codex for suggestions from the vault and approve activation when you need it.
 - **Check skill health.** See which agents can load each skill, its `evals.json` tests (listed, never run), and failure reports an agent sent with `kinana report` after you turned skill health on for a project (experimental, off by default).
+- **Suggest an improvement.** From a skill's health section, ask your local agent for a small edit of `SKILL.md` or its description, backed by your failure reports or by rules that fire on the skill. Kinana checks the evidence and runs the security audit before and after the edit. Nothing is written until you approve it, and you can revert it later.
 - **Undo vault changes.** Git records changes to the vault so you can undo the last one. Use deactivation to remove Kinana-managed links and copies from a project.
 
 ## How it works
@@ -91,7 +92,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.8.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.8.0-beta), download `Kinana-0.8.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.9.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.9.0-beta), download `Kinana-0.9.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -132,13 +133,13 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 
 ## Known issues
 
-- A suggested description can contain restrictions that are not in the skill. Review the differences before you accept it, or turn off automatic approval.
-- The skill health line for Claude Code is experimental and its live acceptance test has not run yet.
-- A Claude reply about a too-long input can be shown as a used-up usage limit, which stops the batch. A fix waits for real Claude Code error messages.
-- A vault on a network disk is not supported. On a network disk, a lost connection in the middle of a write was simulated; the full cycle was tested on one real SMB share.
-- Windows is not part of this release. Kinana 0.8 is for Apple Silicon Macs only.
+- **Review the coloured words before you approve.** The protected-line check does not read plain prose. An instruction written as ordinary words (for example, one telling the agent to install a package) is not refused; it shows as coloured words in the review.
+- **Suggest an improvement was tested with a live model on three synthetic skills only.** The size estimate is preliminary, because it is not calibrated on live calls of this feature yet.
+- When a source update makes the copy of a skill as built risky, the update preview still shows the source's own check. You cannot confirm the update from the app, and in the CLI `--allow-risky` is required without the findings being listed.
+- 0.7 and 0.8 ignore approved improvements. If either rebuilds the vault, the skill is built without the edit until 0.9 builds it again.
+- Windows is not part of this release. Kinana 0.9 is for Apple Silicon Macs only.
 
-[Full 0.8.0 beta release notes](RELEASE_NOTES_0.8.0-beta.md)
+[Full 0.9.0 beta release notes](RELEASE_NOTES_0.9.0-beta.md)
 
 ## Roadmap
 

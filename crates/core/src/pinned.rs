@@ -383,6 +383,43 @@ impl Dir {
         }
     }
 
+    /// A new directory `name` in this directory with `mode` (less the
+    /// umask), made relative to the descriptor (`mkdirat`, 0.9 item 4): it
+    /// fails with `EEXIST` when anything, a link included, is at `name`, and
+    /// a link put in place of a folder on the way after this directory was
+    /// opened is not followed.
+    pub(crate) fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            sys::mkdir_at(&self.file, name, mode)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            builder.create(self.path.join(name))
+        }
+    }
+
+    /// Gives this directory `permissions` through its descriptor (`fchmod`,
+    /// 0.9 item 4): the directory opened, whatever its path names now.
+    pub(crate) fn set_permissions(&self, permissions: std::fs::Permissions) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            self.file.set_permissions(permissions)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::fs::set_permissions(&self.path, permissions)
+        }
+    }
+
     /// The device and inode of `name` in this directory, a link not
     /// followed; `None` when nothing is there (0.8 re-review N5).
     #[cfg(unix)]
@@ -534,12 +571,7 @@ mod sys {
     unsafe extern "C" {
         #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
         fn fstatat(fd: c_int, path: *const c_char, buf: *mut Stat, flag: c_int) -> c_int;
-        fn renameat(
-            from_fd: c_int,
-            from: *const c_char,
-            to_fd: c_int,
-            to: *const c_char,
-        ) -> c_int;
+        fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char) -> c_int;
         fn linkat(
             from_fd: c_int,
             from: *const c_char,
@@ -548,6 +580,7 @@ mod sys {
             flag: c_int,
         ) -> c_int;
         fn unlinkat(fd: c_int, path: *const c_char, flag: c_int) -> c_int;
+        fn mkdirat(fd: c_int, path: *const c_char, mode: u16) -> c_int;
         fn symlinkat(destination: *const c_char, fd: c_int, path: *const c_char) -> c_int;
         fn readlinkat(fd: c_int, path: *const c_char, buf: *mut c_char, size: usize) -> isize;
         fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
@@ -661,7 +694,12 @@ mod sys {
         // SAFETY: `dir` is open, `name` NUL-terminated and `stat` larger
         // than the `struct stat` written, all valid for the call.
         let result = unsafe {
-            fstatat(dir.as_raw_fd(), name.as_ptr(), &mut stat, AT_SYMLINK_NOFOLLOW)
+            fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                AT_SYMLINK_NOFOLLOW,
+            )
         };
         if result < 0 {
             let error = io::Error::last_os_error();
@@ -690,7 +728,12 @@ mod sys {
         };
         // SAFETY: as in `kind_at`.
         let result = unsafe {
-            fstatat(dir.as_raw_fd(), name.as_ptr(), &mut stat, AT_SYMLINK_NOFOLLOW)
+            fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                AT_SYMLINK_NOFOLLOW,
+            )
         };
         if result < 0 {
             let error = io::Error::last_os_error();
@@ -704,21 +747,42 @@ mod sys {
         Ok(Some((stat.st_dev as u64, stat.st_ino)))
     }
 
-    pub(super) fn rename_at(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    pub(super) fn rename_at(
+        from_dir: &File,
+        from: &OsStr,
+        to_dir: &File,
+        to: &OsStr,
+    ) -> io::Result<()> {
         let (from, to) = (c_name(from)?, c_name(to)?);
         // SAFETY: both descriptors are open and both names NUL-terminated
         // for the duration of the call.
         checked(unsafe {
-            renameat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr())
+            renameat(
+                from_dir.as_raw_fd(),
+                from.as_ptr(),
+                to_dir.as_raw_fd(),
+                to.as_ptr(),
+            )
         })
     }
 
-    pub(super) fn link_at(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    pub(super) fn link_at(
+        from_dir: &File,
+        from: &OsStr,
+        to_dir: &File,
+        to: &OsStr,
+    ) -> io::Result<()> {
         let (from, to) = (c_name(from)?, c_name(to)?);
         // SAFETY: as for `rename_at`; flag 0 does not follow a link at
         // `from`.
         checked(unsafe {
-            linkat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr(), 0)
+            linkat(
+                from_dir.as_raw_fd(),
+                from.as_ptr(),
+                to_dir.as_raw_fd(),
+                to.as_ptr(),
+                0,
+            )
         })
     }
 
@@ -734,7 +798,20 @@ mod sys {
         checked(unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) })
     }
 
-    pub(super) fn symlink_at(destination: &std::path::Path, dir: &File, name: &OsStr) -> io::Result<()> {
+    /// A new directory `name` relative to `dir` with `mode`; `EEXIST` when
+    /// anything (a link too) is there.
+    pub(super) fn mkdir_at(dir: &File, name: &OsStr, mode: c_uint) -> io::Result<()> {
+        let name = c_name(name)?;
+        let mode = u16::try_from(mode & 0o7777).expect("a mode fits mode_t");
+        // SAFETY: `dir` is open and `name` NUL-terminated for the call.
+        checked(unsafe { mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) })
+    }
+
+    pub(super) fn symlink_at(
+        destination: &std::path::Path,
+        dir: &File,
+        name: &OsStr,
+    ) -> io::Result<()> {
         let (destination, name) = (c_name(destination.as_os_str())?, c_name(name)?);
         // SAFETY: `dir` is open and both strings NUL-terminated for the call.
         checked(unsafe { symlinkat(destination.as_ptr(), dir.as_raw_fd(), name.as_ptr()) })

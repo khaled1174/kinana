@@ -202,9 +202,8 @@ fn a_single_accept_of_a_replaced_description_is_refused() -> Result<()> {
     save_proposal(&vault, replaced)?;
     let head = gitlog::head(&vault.root)?;
     for dry_run in [true, false] {
-        let error =
-            review::review_shown(&vault, ID, ReviewDecision::Accept, dry_run, Some(shown))
-                .unwrap_err();
+        let error = review::review_shown(&vault, ID, ReviewDecision::Accept, dry_run, Some(shown))
+            .unwrap_err();
         assert_eq!(error.code, "REVIEW_PREVIEW_CHANGED", "dry_run={dry_run}");
     }
     let metadata = edit::read_metadata(&vault, ID)?;
@@ -220,8 +219,7 @@ fn a_single_accept_of_a_replaced_description_is_refused() -> Result<()> {
     assert_eq!(gitlog::head(&vault.root)?, head);
     assert_eq!(dist_description(&vault)?, ORIGINAL);
     // The text that is shown now is accepted.
-    let report =
-        review::review_shown(&vault, ID, ReviewDecision::Accept, false, Some(replaced))?;
+    let report = review::review_shown(&vault, ID, ReviewDecision::Accept, false, Some(replaced))?;
     assert!(report.committed);
     assert_eq!(dist_description(&vault)?, replaced);
     Ok(())
@@ -233,7 +231,10 @@ fn a_single_accept_of_a_replaced_description_is_refused() -> Result<()> {
 fn an_undo_bound_to_a_commit_refuses_once_a_newer_commit_is_head() -> Result<()> {
     let temp = Temp::new()?;
     let vault = temp.vault()?;
-    save_proposal(&vault, "Before implementing REST endpoints, review the API contract.")?;
+    save_proposal(
+        &vault,
+        "Before implementing REST endpoints, review the API contract.",
+    )?;
     let checked = gitlog::head(&vault.root)?;
     assert_eq!(vault.undo(true)?.reverted_commit, checked);
     // Another writer commits between the check and the undo.

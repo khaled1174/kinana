@@ -75,7 +75,11 @@ fn import(s: &Sandbox) {
 
 /// `deployer` with `original` as its description.
 fn import_with(s: &Sandbox, original: &str) {
-    import_body(s, original, "# Deployer\nScore three directions before choosing one.\n");
+    import_body(
+        s,
+        original,
+        "# Deployer\nScore three directions before choosing one.\n",
+    );
 }
 
 /// `deployer` with `original` as its description and `body` after the
@@ -89,7 +93,11 @@ fn import_body(s: &Sandbox, original: &str, body: &str) {
     )
     .unwrap();
     let out = s.run(&["add", source.to_str().unwrap(), "--allow-risky", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 /// Imports `deployer` with `original`, classifies it with a fake answer of
@@ -123,7 +131,11 @@ fn classify(s: &Sandbox, name: &str, improved: &str, support: Value) -> Value {
 fn assert_waits(s: &Sandbox, report: &Value, improved: &str) {
     assert!(report.get("auto_approved").is_none(), "{report}");
     let meta = meta(s);
-    assert_eq!(meta["description"]["active"].as_str(), Some("original"), "{meta}");
+    assert_eq!(
+        meta["description"]["active"].as_str(),
+        Some("original"),
+        "{meta}"
+    );
     assert_eq!(
         meta["proposal"]["improved_description"].as_str(),
         Some(improved),
@@ -157,7 +169,10 @@ fn c1_a_truncated_restriction_is_not_approved_automatically() {
     let report = classify(&s, "c1", reversed, json!([]));
     assert_waits(&s, &report, reversed);
     let refusal = refusal(&report);
-    assert_eq!(refusal["reason_code"], "DESCRIPTION_UNSUPPORTED", "{report}");
+    assert_eq!(
+        refusal["reason_code"], "DESCRIPTION_UNSUPPORTED",
+        "{report}"
+    );
     let cut = sentence(refusal, "deploy to production without a signed release.");
     assert_eq!(cut["supported"], false);
     assert_eq!(cut["reason_code"], "QUOTE_MISSING");
@@ -182,7 +197,10 @@ fn i1_an_unrelated_quote_is_not_approved_automatically() {
     );
     assert_waits(&s, &report, &improved);
     let refusal = refusal(&report);
-    assert_eq!(refusal["reason_code"], "DESCRIPTION_UNSUPPORTED", "{report}");
+    assert_eq!(
+        refusal["reason_code"], "DESCRIPTION_UNSUPPORTED",
+        "{report}"
+    );
     let item = sentence(refusal, invented);
     assert_eq!(item["supported"], false);
     assert_eq!(item["reason_code"], "QUOTE_UNRELATED", "{refusal}");
@@ -199,13 +217,17 @@ fn i2_dropping_the_confirmation_restriction_is_not_approved_automatically() {
     s.initialize();
     support::automatic_approval(&s.vault);
     import(&s);
-    let improved = "Never deploy to production without a signed release. Deletes the staging database.";
+    let improved =
+        "Never deploy to production without a signed release. Deletes the staging database.";
     let path = fake_claude(&s, "i2", improved, json!([]));
     let (code, report) = run(&s, &path, &["classify", "--all", "--yes"]);
     assert_eq!(code, Some(0), "{report}");
     assert_waits(&s, &report, improved);
     let refusal = refusal(&report);
-    assert_eq!(refusal["reason_code"], "DESCRIPTION_DROPS_ORIGINAL", "{report}");
+    assert_eq!(
+        refusal["reason_code"], "DESCRIPTION_DROPS_ORIGINAL",
+        "{report}"
+    );
     let dropped = json!({"sentence": "Only run it after the user confirms.", "supported": false, "reason_code": "ORIGINAL_SENTENCE_DROPPED", "file": null, "quote": null, "hints": ["CONDITION"]});
     assert_eq!(refusal["sentences"], json!([dropped]), "{refusal}");
     let doc = contract::document();
@@ -226,12 +248,18 @@ fn i2_dropping_the_confirmation_restriction_is_not_approved_automatically() {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     };
     let review = text(&["review", "deployer"]);
     assert!(
-        review.contains("\nDropped from the current description:\n  Only run it after the user confirms."),
+        review.contains(
+            "\nDropped from the current description:\n  Only run it after the user confirms."
+        ),
         "{review}"
     );
     assert!(!review.contains("New sentences:"), "{review}");
@@ -261,7 +289,11 @@ fn bidi_direction_controls_stop_the_automatic_approval() {
         json!([{"sentence": "Weighs three\u{202E} directions.", "file": "SKILL.md", "quote": "Score three directions before choosing one."}]),
     );
     assert_waits(&s, &report, &improved);
-    assert_eq!(refusal(&report)["reason_code"], "DESCRIPTION_INVALID_TEXT", "{report}");
+    assert_eq!(
+        refusal(&report)["reason_code"],
+        "DESCRIPTION_INVALID_TEXT",
+        "{report}"
+    );
     // In a quote that is word for word in the skill (SKILL.md holds it).
     let s = Sandbox::new();
     s.initialize();
@@ -274,7 +306,11 @@ fn bidi_direction_controls_stop_the_automatic_approval() {
     )
     .unwrap();
     let out = s.run(&["add", source.to_str().unwrap(), "--allow-risky", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let improved = format!("{ORIGINAL} Weighs three directions.");
     let report = classify(
         &s,
@@ -283,7 +319,11 @@ fn bidi_direction_controls_stop_the_automatic_approval() {
         json!([{"sentence": "Weighs three directions.", "file": "SKILL.md", "quote": "Score three directions\u{200F} before choosing one."}]),
     );
     assert_waits(&s, &report, &improved);
-    assert_eq!(refusal(&report)["reason_code"], "DESCRIPTION_INVALID_TEXT", "{report}");
+    assert_eq!(
+        refusal(&report)["reason_code"],
+        "DESCRIPTION_INVALID_TEXT",
+        "{report}"
+    );
 }
 
 /// Frontmatter (automated security review of the fixes, high): the C1 cut
@@ -306,7 +346,10 @@ fn frontmatter_a_cut_sentence_quoted_from_the_original_is_not_approved_automatic
     );
     assert_waits(&s, &report, &reversed);
     let refusal = refusal(&report);
-    assert_eq!(refusal["reason_code"], "DESCRIPTION_UNSUPPORTED", "{report}");
+    assert_eq!(
+        refusal["reason_code"], "DESCRIPTION_UNSUPPORTED",
+        "{report}"
+    );
     let item = sentence(refusal, cut);
     assert_eq!(item["supported"], false);
     assert_eq!(item["reason_code"], "QUOTE_NOT_FOUND", "{refusal}");
@@ -321,7 +364,7 @@ fn hidden_zero_width_characters_stop_the_automatic_approval() {
     for (round, hidden) in ['\u{200B}', '\u{2060}', '\u{FEFF}'].into_iter().enumerate() {
         let s = Sandbox::new();
         s.initialize();
-    support::automatic_approval(&s.vault);
+        support::automatic_approval(&s.vault);
         import(&s);
         let improved = format!("{ORIGINAL} Weighs three{hidden} directions.");
         let report = classify(
@@ -331,7 +374,11 @@ fn hidden_zero_width_characters_stop_the_automatic_approval() {
             json!([{"sentence": format!("Weighs three{hidden} directions."), "file": "SKILL.md", "quote": "Score three directions before choosing one."}]),
         );
         assert_waits(&s, &report, &improved);
-        assert_eq!(refusal(&report)["reason_code"], "DESCRIPTION_INVALID_TEXT", "{hidden:?}: {report}");
+        assert_eq!(
+            refusal(&report)["reason_code"],
+            "DESCRIPTION_INVALID_TEXT",
+            "{hidden:?}: {report}"
+        );
     }
 }
 
@@ -368,7 +415,10 @@ fn n1_dropping_any_sentence_of_the_active_description_is_not_approved_automatica
             "{original}: {refusal}"
         );
         let item = sentence(&refusal, dropped);
-        assert_eq!(item["reason_code"], "ORIGINAL_SENTENCE_DROPPED", "{refusal}");
+        assert_eq!(
+            item["reason_code"], "ORIGINAL_SENTENCE_DROPPED",
+            "{refusal}"
+        );
     }
 }
 
@@ -397,8 +447,15 @@ fn n2_a_quote_supports_a_sentence_only_with_all_of_its_words() {
             &improved,
             json!([{"sentence": added, "file": "SKILL.md", "quote": quote}]),
         );
-        assert_eq!(refusal["reason_code"], "DESCRIPTION_UNSUPPORTED", "{added}: {refusal}");
-        assert_eq!(sentence(&refusal, added)["reason_code"], "QUOTE_UNRELATED", "{refusal}");
+        assert_eq!(
+            refusal["reason_code"], "DESCRIPTION_UNSUPPORTED",
+            "{added}: {refusal}"
+        );
+        assert_eq!(
+            sentence(&refusal, added)["reason_code"],
+            "QUOTE_UNRELATED",
+            "{refusal}"
+        );
     }
     // The quote's sentence itself, whole in the body: approved (owner's
     // rule of 2026-12-05; a close sentence is not, above).
@@ -417,7 +474,11 @@ fn n2_a_quote_supports_a_sentence_only_with_all_of_its_words() {
         &format!("Deploys the app to staging. {added}"),
         json!([{"sentence": added, "file": "SKILL.md", "quote": quote}]),
     );
-    assert_eq!(report["auto_approved"]["ids"], json!(["deployer"]), "{report}");
+    assert_eq!(
+        report["auto_approved"]["ids"],
+        json!(["deployer"]),
+        "{report}"
+    );
 }
 
 /// R3-1 (security re-review of 0.8, round 3): the N2 rule took the
@@ -460,9 +521,16 @@ fn refused_for(original: &str, body: &str, added: &str, quote: &str, code: &str)
     );
     assert_waits(&s, &report, &improved);
     let refusal = refusal(&report);
-    assert_eq!(refusal["reason_code"], "DESCRIPTION_UNSUPPORTED", "{added}: {refusal}");
+    assert_eq!(
+        refusal["reason_code"], "DESCRIPTION_UNSUPPORTED",
+        "{added}: {refusal}"
+    );
     assert_eq!(sentence(refusal, added)["reason_code"], code, "{refusal}");
-    let (exit, preview) = run(&s, &fake_claude(&s, "round3-review", &improved, json!([])), &["review", "deployer"]);
+    let (exit, preview) = run(
+        &s,
+        &fake_claude(&s, "round3-review", &improved, json!([])),
+        &["review", "deployer"],
+    );
     assert_eq!(exit, Some(0), "{preview}");
     let shown = preview["support"]
         .as_array()
@@ -558,7 +626,7 @@ fn r3_a_kept_negation_waits_and_a_quote_without_one_is_approved() {
     ] {
         let s = Sandbox::new();
         s.initialize();
-    support::automatic_approval(&s.vault);
+        support::automatic_approval(&s.vault);
         import_body(&s, original, body);
         let report = classify(
             &s,
@@ -566,7 +634,11 @@ fn r3_a_kept_negation_waits_and_a_quote_without_one_is_approved() {
             &format!("{original} {added}"),
             json!([{"sentence": added, "file": "SKILL.md", "quote": quote}]),
         );
-        assert_eq!(report["auto_approved"]["ids"], json!(["deployer"]), "{added}: {report}");
+        assert_eq!(
+            report["auto_approved"]["ids"],
+            json!(["deployer"]),
+            "{added}: {report}"
+        );
     }
 }
 
@@ -744,7 +816,11 @@ fn r4_9_an_indented_continuation_under_a_negated_lead_in_is_the_rules_limit() {
         &format!("{original} {added}"),
         json!([{"sentence": added, "file": "SKILL.md", "quote": added}]),
     );
-    assert_eq!(report["auto_approved"]["ids"], json!(["deployer"]), "{report}");
+    assert_eq!(
+        report["auto_approved"]["ids"],
+        json!(["deployer"]),
+        "{report}"
+    );
 }
 
 #[test]

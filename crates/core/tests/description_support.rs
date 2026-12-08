@@ -5,8 +5,8 @@
 //! The real case of RC2 of 0.7 is built synthetically here: the owner's vault
 //! is never read.
 use kinana_core::description_support::{
-    self, QUOTE_FILE_NOT_ALLOWED, QUOTE_MISSING, QUOTE_NOT_FOUND, QUOTE_TOO_SHORT,
-    QUOTE_UNRELATED, SentenceSupport,
+    self, QUOTE_FILE_NOT_ALLOWED, QUOTE_MISSING, QUOTE_NOT_FOUND, QUOTE_TOO_SHORT, QUOTE_UNRELATED,
+    SentenceSupport,
 };
 use kinana_core::{ClassificationProposal, SupportClaim};
 use std::fs;
@@ -138,7 +138,11 @@ fn the_invented_founder_restriction_is_not_supported() {
         ],
         vec![
             supported.clone(),
-            claim(INVENTED, "references/discovery-and-positioning.md", REAL_LINE),
+            claim(
+                INVENTED,
+                "references/discovery-and-positioning.md",
+                REAL_LINE,
+            ),
         ],
     ] {
         let results =
@@ -182,11 +186,7 @@ fn every_new_sentence_quoted_word_for_word_is_supported() {
         &proposal(
             &description,
             vec![
-                claim(
-                    SUPPORTED,
-                    "SKILL.md",
-                    "Writes the brand   brief\nas JSON.",
-                ),
+                claim(SUPPORTED, "SKILL.md", "Writes the brand   brief\nas JSON."),
                 claim(line, "references/discovery-and-positioning.md", line),
             ],
         ),
@@ -195,7 +195,10 @@ fn every_new_sentence_quoted_word_for_word_is_supported() {
     assert!(description_support::all_supported(&results), "{results:?}");
     // The owner's positive case keeps its restriction word: a hint for
     // «إظهار الفروق», which does not stop the approval.
-    assert_eq!(result_for(&results, line).hints, [description_support::HINT_RESTRICTION]);
+    assert_eq!(
+        result_for(&results, line).hints,
+        [description_support::HINT_RESTRICTION]
+    );
     assert!(result_for(&results, SUPPORTED).hints.is_empty());
     assert_eq!(
         result_for(&results, line).file.as_deref(),
@@ -209,7 +212,11 @@ fn every_new_sentence_quoted_word_for_word_is_supported() {
         ORIGINAL,
         &proposal(
             &format!("{ORIGINAL} {SUPPORTED}"),
-            vec![claim(SUPPORTED, "SKILL.md", "WRITES THE BRAND BRIEF AS JSON.")],
+            vec![claim(
+                SUPPORTED,
+                "SKILL.md",
+                "WRITES THE BRAND BRIEF AS JSON.",
+            )],
         ),
     );
     assert_eq!(results[0].reason_code.as_deref(), Some(QUOTE_NOT_FOUND));
@@ -291,14 +298,20 @@ fn quotes_from_outside_the_skill_links_the_proposal_itself_or_too_short_do_not_c
     // A link in place of SKILL.md is not followed either.
     let linked = support::temp_dir().unwrap();
     fs::create_dir(linked.join("skill")).unwrap();
-    std::os::unix::fs::symlink(s.root.join("skills/outside.md"), linked.join("skill/SKILL.md"))
-        .unwrap();
+    std::os::unix::fs::symlink(
+        s.root.join("skills/outside.md"),
+        linked.join("skill/SKILL.md"),
+    )
+    .unwrap();
     let results = description_support::check(
         &linked.join("skill"),
         ORIGINAL,
         &proposal(&description, vec![claim(INVENTED, "SKILL.md", quote)]),
     );
-    assert_eq!(results[0].reason_code.as_deref(), Some(QUOTE_FILE_NOT_ALLOWED));
+    assert_eq!(
+        results[0].reason_code.as_deref(),
+        Some(QUOTE_FILE_NOT_ALLOWED)
+    );
     fs::remove_dir_all(&linked).unwrap();
     // The quote copied from the proposed description is not in the skill.
     assert_eq!(
@@ -308,7 +321,11 @@ fn quotes_from_outside_the_skill_links_the_proposal_itself_or_too_short_do_not_c
     // Empty, blank, one word or too few characters.
     for short in ["", "  \n ", "JSON", "brand brief", "as JSON for"] {
         let result = check("SKILL.md", short);
-        assert_eq!(result.reason_code.as_deref(), Some(QUOTE_TOO_SHORT), "{short:?}");
+        assert_eq!(
+            result.reason_code.as_deref(),
+            Some(QUOTE_TOO_SHORT),
+            "{short:?}"
+        );
     }
     assert_eq!(check("SKILL.md", "").quote, None);
     // A file over the limit is not read, even with the quote in it.

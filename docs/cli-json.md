@@ -79,7 +79,7 @@
 
 إضافة3 المعتمدة: `outdated` يجمع حسب المستودع والمرجع ونوعه، بسحب واحد للمجموعة، ويعيد Outdated برمز0 إذا complete=true وبرمز1 عند أخطاء العناصر مع بقائها في التقرير. الحالات: unchanged، source_advanced، outdated، tracking_required، unsupported_source، error. complete تعني اكتمال الفحص دون خطأ؛ tracking_required وunsupported_source حالتا معلومة دون سحب، ولا تعنيان أن المهارة محدثة.
 
-`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي رمز0، وكذلك عدم الحاجة لتغيير مع رمز المعاينة الحالية أو بلا `--confirm`. **0.8، البند 24 (أ):** `--confirm` برمز معاينة أخرى حين لم يبقَ تغيير (مثل تكرار تأكيد طُبّق) Error ‏`SOURCE_PREVIEW_STALE` برمز2 بلا كتابة، لا Update برمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله.
+`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي رمز0، وكذلك عدم الحاجة لتغيير مع رمز المعاينة الحالية أو بلا `--confirm`. **0.8، البند 24 (أ):** `--confirm` برمز معاينة أخرى حين لم يبقَ تغيير (مثل تكرار تأكيد طُبّق) Error ‏`SOURCE_PREVIEW_STALE` برمز2 بلا كتابة، لا Update برمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله. **0.9 («اقترح تحسينًا»، §3.9 من المقترح):** إذا كان للمهارة تحسين معتمد (`[improvement]` في meta) ولا تنطبق جولاته على النسخة الجديدة، تحمل `warnings` عنصرًا `reason_code` فيه `IMPROVEMENT_NO_LONGER_APPLIES`، ومعه حقل اختياري `improvement`: ‏`round` و`index` (يبدآن من 0) لأول استبدال لا ينطبق، و`reason` (`not_found` أو `not_unique` أو `empty` أو `unchanged` أو `overlaps`). لا يُطبَّق شيء من الجولات، وتبقى محفوظة في meta، وdist يُبنى من المصدر الجديد والوصف النشط. الحقل لا يظهر مع أي تحذير آخر، وهو إضافة اختيارية: رقم العقد كما هو.
 
 FileDiff يعلن نوع وحجم وصلاحيات وتجزئة الطرفين، وunified_diff للنص المعروض. diff_byte_limit=524288، والملف النصي الذي يتجاوز مجموع نصه القديم والجديد65536 بايت لا يُعرض نصه، مع truncated=true وزيادة omitted_files؛ تبقى تجزئاته ومعلوماته. null في unified_diff قد يعني ثنائيًا أو تغيير صلاحية/نوع بلا فرق نصي، أو نصًا لم يُعرض؛ truncated يميز الحذف بسبب الحد.
 
@@ -95,7 +95,7 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.8.0-beta",
+  "x-development-release": "0.9.0-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
@@ -263,6 +263,9 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         },
         "eval_guide": {
           "$ref": "#/$defs/EvalGuide"
+        },
+        "improvement": {
+          "$ref": "#/$defs/HealthImprovement"
         }
       },
       "required": [
@@ -273,6 +276,181 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "agent_load",
         "evals",
         "eval_guide"
+      ],
+      "additionalProperties": false
+    },
+    "HealthImprovement": {
+      "type": "object",
+      "properties": {
+        "pending": {
+          "type": "string",
+          "enum": [
+            "none",
+            "pending",
+            "stale",
+            "unreadable"
+          ]
+        },
+        "rounds": {
+          "type": "integer"
+        },
+        "last_round": {
+          "$ref": "#/$defs/HealthImprovementRound"
+        },
+        "applies": {
+          "type": "boolean"
+        },
+        "no_longer_applies": {
+          "$ref": "#/$defs/HealthNoLongerApplies"
+        },
+        "follow_up": {
+          "$ref": "#/$defs/HealthFollowUp"
+        }
+      },
+      "required": [
+        "pending",
+        "rounds"
+      ],
+      "additionalProperties": false
+    },
+    "HealthImprovementRound": {
+      "type": "object",
+      "properties": {
+        "approved_at": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "approved_at",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "HealthNoLongerApplies": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "IMPROVEMENT_NO_LONGER_APPLIES"
+          ]
+        },
+        "round": {
+          "type": "integer"
+        },
+        "edit": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "empty",
+            "not_found",
+            "not_unique",
+            "unchanged",
+            "overlaps"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "round",
+        "edit",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "HealthFollowUp": {
+      "type": "object",
+      "properties": {
+        "approved_at": {
+          "type": "string"
+        },
+        "window_seconds": {
+          "type": "integer"
+        },
+        "before": {
+          "$ref": "#/$defs/HealthFollowWindow"
+        },
+        "after": {
+          "$ref": "#/$defs/HealthFollowWindow"
+        },
+        "worse": {
+          "type": "boolean"
+        },
+        "stale_copies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HealthStaleCopy"
+          }
+        }
+      },
+      "required": [
+        "approved_at",
+        "window_seconds",
+        "before",
+        "after",
+        "worse",
+        "stale_copies"
+      ],
+      "additionalProperties": false
+    },
+    "HealthFollowWindow": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "failed": {
+          "type": "integer"
+        },
+        "partial": {
+          "type": "integer"
+        },
+        "worked": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "total",
+        "failed",
+        "partial",
+        "worked"
+      ],
+      "additionalProperties": false
+    },
+    "HealthStaleCopy": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "cursor"
+          ]
+        }
+      },
+      "required": [
+        "project",
+        "agent"
       ],
       "additionalProperties": false
     },
@@ -4196,6 +4374,26 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
               "type": "null"
             }
           ]
+        },
+        "improvement": {
+          "type": "object",
+          "properties": {
+            "round": {
+              "type": "integer"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "round",
+            "index",
+            "reason"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -4873,7 +5071,7 @@ cargo test --locked -p kinana --test json_contract
   - **`classify --json`:** حقل اختياري جديد `auto_approved: {ids: string[], commit: string}`، يظهر فقط حين اعتُمد وصف واحد على الأقل. `ids` بترتيب التقرير، و`commit` هو commit الاعتماد (بعد commit التصنيف إن وُجد). قد تحمل `warnings` سطرًا يبدأ بـ`AUTO_APPROVAL_FAILED:`. باقي الحقول كما هي، و`committed` يخص commit التصنيف: قد يكون `false` مع `auto_approved` حين لم يغيّر التصنيف ملفًا (اقتراح مطابق للمنتظر). لم يعد CLI يكتب تنبيه `AUTO_APPROVED:`؛ الناتج النصي يذكر الاعتماد بسطر `Approved automatically: …`.
   - **إعادة تصنيف مهارة لها وصف معتمد (r6):** المقترح المطابق للوصف المختار لا يحتاج حقلًا جديدًا: `proposal_created = false` لمهارة صنّفها مزوّد (`classified_by` ليس `keywords`)، وفي `warnings` الخاصة بها `The proposed description matches the one you chose; nothing waits for review.`
   - **سلوك:** `classify` غير الجاف بمزوّد قد ينتهي بـcommit للاعتماد بعد commit التصنيف. `undo` بعده يتراجع عن الاعتماد وحده.
-  - **`box.toml`:** مفتاح أعلى جديد `auto_approve_descriptions` (منطقي، افتراضي true، لا يُكتب إلا false). يقرأ بيتا 0.2 المخزن معه (اختبار التعايش)، ويحذفه إن حفظ إعداداته فيعود مفعّلًا. **منذ 2026-12-05 (KIN-27، قرار المالك):** الافتراضي false، ولا يُكتب إلا true. المخزن الذي لم يكتبه يصير مطفأً بعد التحديث. والإصدار الأقدم (0.7 وما قبله) يقرأ غيابه مفعّلًا (حد معروف، ينتظر المالك).
+  - **`box.toml`:** مفتاح أعلى جديد `auto_approve_descriptions` (منطقي، افتراضي true، لا يُكتب إلا false). يقرأ بيتا 0.2 المخزن معه (اختبار التعايش)، ويحذفه إن حفظ إعداداته فيعود مفعّلًا. **منذ 2026-12-05 (KIN-27، قرار المالك):** الافتراضي false، ولا يُكتب إلا true. المخزن الذي لم يكتبه يصير مطفأً بعد التحديث. والإصدار الأقدم (0.7 وما قبله) يقرأ غيابه مفعّلًا (حد معروف، ينتظر المالك). **منذ 0.9 (قرار المالك 2026-12-05 بعد RC2، وأمر 0.9 في 2026-12-06):** يُكتب دائمًا بقيمته، و`false` منها: المخزن الجديد يُكتب فيه، والمخزن الذي كتبه إصدار أقدم بلا السطر يُضاف له `auto_approve_descriptions = false` في commit مستقل (`Record auto_approve_descriptions = false in box.toml`) قبل أول commit يكتبه 0.9، وإطفاؤه بعد تشغيله يكتب `false` بدل حذف السطر. عقد JSON لا يتغير. التفصيل في SPEC §5.3، والاختباران `auto_approval_explicit.rs` و`beta_auto_approval_explicit.rs`.
   - **حفظ الإعدادات (سطح المكتب):** `auto_approve_descriptions?: boolean` في فعل `save`؛ الغياب يبقي الحالي.
   - **سطح المكتب:** أمر جسر `undo_auto_approval(commit)` يتراجع فقط إذا كان `commit` هو HEAD، وإلا `AUTO_APPROVAL_NOT_LATEST`.
 
@@ -4990,9 +5188,16 @@ cargo test --locked -p kinana --test json_contract
 
 `health <skill-id> [--text]` يعيد Health، وهو قراءة فقط: لا يكتب شيئًا، ولا يبدأ عملية، ولا يعتمد على المستوى. `levels` فيها كل مشروع مسجّل ووكيل مستواه 1، ومستوى 0 فقط لمشروع ووكيل لهما تقارير محفوظة لهذه المهارة. `reports.total` و`by_outcome` لتقارير المهارة في مدة الاحتفاظ من المشاريع المسجّلة، و`items` حتى 10 تقارير، الأحدث أولًا. `same_skill_version` يقارن `skill_digest` وقت التقرير ببصمة المهارة الحالية. بلا `--text` لا تظهر `tried` و`expected` و`happened` و`fix`؛ ومعه تظهر بشكلها في Report. `agent_load` و`evals` و`eval_guide` تُقرأ من النسخة المبنية في `dist` إن وُجدت، وإلا من المصدر. الخطأ الجديد الوحيد `REPORT_STATE_UNREADABLE` (خروج 1)، والمهارة غير الموجودة `SKILL_NOT_FOUND`.
 
+**0.9 (SPEC «0.9 — اقترح تحسينًا»):** `health` يضيف الحقل الاختياري `improvement`، ولا يتغير أي حقل قائم، ورقم العقد يبقى 13. الحقل يغيب إذا ما فيه جولة معتمدة في `[improvement]` من `meta/<id>.toml` ولا اقتراح منتظر. وهو قراءة فقط مثل باقي `health`، وما يشغّل أي عملية:
+- `pending` حالة الاقتراح المنتظر في الحالة المحلية: `none`، أو `pending` (ينتظر المراجعة في التطبيق)، أو `stale` (انعمل على `SKILL.md` أو وصف أقدم، `IMPROVEMENT_SOURCE_CHANGED`، وما ينعتمد)، أو `unreadable` (ملف الاقتراحات ما ينقرأ، و`health` يجاوب مع ذلك).
+- `rounds` عدد الجولات المعتمدة (قد يكون 0 مع اقتراح منتظر). والحقول التالية تظهر فقط إذا ما كان 0: `last_round` لآخر جولة: `approved_at` و`evidence` كما حُفظا (`report:<id>` أو `rule:<RULE-ID>`). و`commit` آخر اعتماد ما يظهر هنا لأنه من git و`health` ما يشغّل عملية؛ التطبيق يعرضه مع معاينة التراجع.
+- `applies`: هل تنطبق الجولات كلها بترتيبها على متن `SKILL.md` المبني من الأصل والوصف النشط (كل `old` مرة وحدة بالضبط). ومع `false` يظهر `no_longer_applies`: `code` قيمته `IMPROVEMENT_NO_LONGER_APPLIES`، و`round` و`edit` (يبدآن من 0) لأول استبدال ما انطبق، و`reason` واحد من `empty` و`not_found` و`not_unique` و`unchanged` و`overlaps`. هذا تحذير، مو خطأ: الأمر يخرج بـ0.
+- `follow_up`: المتابعة. `approved_at` لآخر جولة، و`window_seconds` طول كل نافذة (الأقصر من المدة منذ الاعتماد و30 يومًا)، و`before` و`after` لكل منهما `from` و`to` و`total` و`failed` و`partial` و`worked` من تقارير المهارة المحفوظة (`before` تنتهي قبل الاعتماد، و`after` تبدأ منه). `worse` يصير `true` إذا كانت تقارير `after` ثلاثة على الأقل ونسبة `failed` مع `partial` فيها أعلى من `before` (بلا تقارير قبل، النسبة قبل صفر). `stale_copies` المشاريع المسجّلة اللي فيها المهارة بالنسخ ولسا نسختها أقدم من dist، بـ`project` و`agent`؛ تقاريرها تبقى في العدد.
+- أسماء الحقول وترقيم `round` و`edit` من 0، ونافذة `after` بعد 30 يومًا (أول 30 يومًا بعد الاعتماد)، ومعاملة غياب التقارير قبل، وقيمة `unreadable`، وغياب `commit`: توصية المنفّذ، تنتظر المالك.
+
 ### L1 — توافق التحميل (0.6)
 
-`show` يضيف الحقل الاختياري `agent_load`، ولا يتغير أي حقل قائم. `agent_load` قائمة بالوكلاء الذين لهم نتيجة فقط، بالترتيب claude ثم codex ثم cursor ثم any، و`[]` تعني لا نتيجة. `status` لكل صف أشد أثر تحميل فيه، ونتائج `hint` لا ترفعه، وحالة صف `any` دائمًا `hint`. `source` و`read_on` لفئتي `docs` و`spec` فقط؛ والمصادر `code.claude.com/docs/en/skills` و`learn.chatgpt.com/docs/build-skills` و`cursor.com/docs/skills` و`agentskills.io/specification`، مقروءة في 2026-11-28. النتيجة تلميح: لا تغيّر `audit_level` ولا تمنع التفعيل. في `evals`، `id` نص دائمًا، والمعرّف العددي يُكتب بصيغته العشرية، ولا يُرجع نص الطلبات ولا التوقعات.
+`show` يضيف الحقل الاختياري `agent_load`، ولا يتغير أي حقل قائم. `agent_load` قائمة بالوكلاء الذين لهم نتيجة فقط، بالترتيب claude ثم codex ثم cursor ثم any، و`[]` تعني لا نتيجة. `status` لكل صف أشد أثر تحميل فيه، ونتائج `hint` لا ترفعه، وحالة صف `any` دائمًا `hint`. `source` و`read_on` لفئتي `docs` و`spec` فقط؛ والمصادر `code.claude.com/docs/en/skills` و`learn.chatgpt.com/docs/build-skills` و`cursor.com/docs/skills` و`agentskills.io/specification`. ولكل قاعدة تاريخ قراءتها في `read_on` (من 0.9، SPEC «C18»): CL-2 وCL-4 في 2026-12-06، والباقي في 2026-11-28. النتيجة تلميح: لا تغيّر `audit_level` ولا تمنع التفعيل. في `evals`، `id` نص دائمًا، والمعرّف العددي يُكتب بصيغته العشرية، ولا يُرجع نص الطلبات ولا التوقعات.
 
 ### C19 — Pi غير المراجَع معزولًا على macOS (0.7)
 

@@ -53,6 +53,21 @@ pub struct UpdateWarning {
     pub reason_code: String,
     pub old_description: Option<String>,
     pub new_description: Option<String>,
+    /// 0.9, with `IMPROVEMENT_NO_LONGER_APPLIES` only: the replacement of
+    /// the approved improvement that fails on the new source. Absent
+    /// otherwise (an optional addition; the contract number stays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvement: Option<ImprovementWarning>,
+}
+/// The first replacement of the approved rounds that no longer applies to
+/// the new source: 0-based `round` and `index`, and why (`not_found`,
+/// `not_unique`, `empty`, `unchanged` or `overlaps`). None of the rounds is
+/// applied; they stay saved in meta.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImprovementWarning {
+    pub round: usize,
+    pub index: usize,
+    pub reason: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateReport {
@@ -623,6 +638,7 @@ pub fn update(
             reason_code: "SOURCE_UPDATE_LOCAL_GIT_PRESERVED".into(),
             old_description: None,
             new_description: None,
+            improvement: None,
         });
     }
     if old_meta.description.original != manifest.description
@@ -632,6 +648,7 @@ pub fn update(
             reason_code: "SOURCE_DESCRIPTION_CHANGED_WITH_APPROVAL".into(),
             old_description: Some(old_meta.description.original.clone()),
             new_description: Some(manifest.description.clone()),
+            improvement: None,
         });
     }
     if content_changed && old_meta.proposal.is_some() {
@@ -639,6 +656,31 @@ pub fn update(
             reason_code: "SOURCE_CHANGED_WITH_PENDING_PROPOSAL".into(),
             old_description: None,
             new_description: None,
+            improvement: None,
+        });
+    }
+    // 0.9 (proposal §3.9): the approved rounds are kept, and applied to the
+    // new source when it is built; when one no longer applies, none is, and
+    // the preview says so before anything is written.
+    if let Some(failure) = payload
+        .entries
+        .iter()
+        .find(|entry| entry.relative == Path::new("SKILL.md"))
+        .and_then(|entry| entry.bytes.as_deref())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| {
+            crate::improvement::apply::improved_text(text, old_meta.improvement.as_ref()).err()
+        })
+    {
+        warnings.push(UpdateWarning {
+            reason_code: crate::improvement::apply::NO_LONGER_APPLIES.into(),
+            old_description: None,
+            new_description: None,
+            improvement: Some(ImprovementWarning {
+                round: failure.round,
+                index: failure.index,
+                reason: crate::improvement::apply::reason_code(failure.reason).into(),
+            }),
         });
     }
     let mut report = UpdateReport {
@@ -830,8 +872,13 @@ pub fn update(
     if content_changed || cache.changed.contains_key(&options.id) {
         refresh_manual(&dist, &options.id, generated, &mut writes)?;
     }
-    let guarded =
-        crate::activation_risk::guard_cache_writes(vault, &writes, updated.audit.level == "risky")?;
+    // The gate reads dist as it is built (S6, cross review of 0.9; SPEC 0.9:
+    // A2 checks the built copy): the new source with the active description
+    // and the approved rounds of «اقترح تحسينًا» when they apply. `audit`
+    // in meta stays the source's.
+    let risky =
+        updated.audit.level == "risky" || audit::audit_payload(&generated.entries).level == "risky";
+    let guarded = crate::activation_risk::guard_cache_writes(vault, &writes, risky)?;
     for path in [
         &vault.root,
         &vault.root.join("skills"),
@@ -851,7 +898,7 @@ pub fn update(
             "Source, metadata, audit or generated targets changed after preview",
         ));
     }
-    if updated.audit.level == "risky" && !options.allow_risky {
+    if risky && !options.allow_risky {
         return Err(Error::decision(
             "SOURCE_RISK_APPROVAL_REQUIRED",
             "Review the new audit and explicitly pass --allow-risky",
@@ -939,6 +986,7 @@ pub fn update(
             reason_code: "SOURCE_CLEANUP_PRESERVED".into(),
             old_description: None,
             new_description: None,
+            improvement: None,
         });
     }
     report.committed = true;

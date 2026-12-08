@@ -35,6 +35,7 @@ impl Fixture {
         let mut metadata = SkillMetadata {
             proposal_source_changed: None,
             classification_context: None,
+            improvement: None,
             pinned: false,
             id: id.into(),
             content_hash: hash::hash_directory(&path).unwrap(),

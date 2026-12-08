@@ -197,6 +197,7 @@ fn save_definition_checked(
         return Ok(report);
     }
     check_input()?;
+    crate::settings::record_auto_approval_off(vault)?;
     let bytes = toml::to_string_pretty(&report.bundle)?.into_bytes();
     let relative = PathBuf::from("bundles").join(format!("{}.toml", report.bundle.name));
     let mut transaction = BundleSave::new(vault, target, relative, before, bytes, source_roots)?;
@@ -281,6 +282,7 @@ pub fn delete(vault: &Vault, name: &str, dry_run: bool) -> Result<BundleDeleteRe
     if dry_run {
         return Ok(report);
     }
+    crate::settings::record_auto_approval_off(&vault)?;
     crate::remove::publish(
         &vault,
         writes,

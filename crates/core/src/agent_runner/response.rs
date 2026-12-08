@@ -9,6 +9,16 @@ use std::fmt;
 /// Transport metadata is ignored as data. Proposal fields remain strict, and
 /// every event is inspected for prohibited tools, including events after result.
 pub fn parse_proposal(text: &str, allowed: &AllowedValues<'_>) -> Result<ClassificationProposal> {
+    parse_structured(text, &|value, path| proposal(value, allowed, path))
+}
+
+/// [`parse_proposal`] for any structured answer (0.9): the same envelope,
+/// tool and refusal rules, with `answer` checking every answer object found
+/// (the StructuredOutput calls' input included) at its path.
+pub(crate) fn parse_structured<T>(
+    text: &str,
+    answer: &dyn Fn(&Value, &str) -> Result<T>,
+) -> Result<T> {
     let events = serde_json::Deserializer::from_str(text)
         .into_iter::<UniqueJson>()
         .enumerate()
@@ -23,13 +33,13 @@ pub fn parse_proposal(text: &str, allowed: &AllowedValues<'_>) -> Result<Classif
     if events.is_empty() {
         return Err(invalid_proposal("$: a JSON response is required"));
     }
-    validate_tools(&events, allowed)?;
+    validate_tools(&events, answer)?;
     if events.len() == 1
         && events[0].get("type").is_none()
         && events[0].get("structured_output").is_none()
         && events[0].get("result").is_none()
     {
-        return proposal(&events[0], allowed, "$");
+        return answer(&events[0], "$");
     }
     let results = events
         .iter()
@@ -80,7 +90,7 @@ pub fn parse_proposal(text: &str, allowed: &AllowedValues<'_>) -> Result<Classif
         .get("structured_output")
         .filter(|value| !value.is_null())
     {
-        return proposal(value, allowed, "structured_output");
+        return answer(value, "structured_output");
     }
     let text = result
         .get("result")
@@ -94,8 +104,8 @@ pub fn parse_proposal(text: &str, allowed: &AllowedValues<'_>) -> Result<Classif
         ))
     })?;
     // The fallback string is also untrusted and must not hide a tool call.
-    validate_tools(std::slice::from_ref(&value.0), allowed)?;
-    proposal(&value.0, allowed, "result.result")
+    validate_tools(std::slice::from_ref(&value.0), answer)?;
+    answer(&value.0, "result.result")
 }
 
 fn stop_signal(event: &Value) -> Option<(&'static str, &'static str)> {
@@ -314,7 +324,7 @@ fn collect_tools(
     }
 }
 
-fn validate_tools(events: &[Value], allowed: &AllowedValues<'_>) -> Result<()> {
+fn validate_tools<T>(events: &[Value], answer: &dyn Fn(&Value, &str) -> Result<T>) -> Result<()> {
     // The runner already stopped any session whose first init event offered
     // another tool; a later init event in the same stream gets the same rule.
     for (index, event) in events.iter().enumerate() {
@@ -388,7 +398,7 @@ fn validate_tools(events: &[Value], allowed: &AllowedValues<'_>) -> Result<()> {
         }
     }
     for (path, call) in calls {
-        proposal(&call["input"], allowed, &format!("{path}.input"))?;
+        answer(&call["input"], &format!("{path}.input"))?;
     }
     Ok(())
 }

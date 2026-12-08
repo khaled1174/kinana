@@ -1033,8 +1033,24 @@ fn a_refused_risky_activation_does_not_build_the_index_first() {
     let index = setup.state.join("index-v2.db");
     let project = setup.project.to_str().unwrap();
     for args in [
-        vec!["use", "keyed", "--project", project, "--agent", "claude", "--json"],
-        vec!["adopt", "--project", &risky, "--agent", "claude", "--yes", "--json"],
+        vec![
+            "use",
+            "keyed",
+            "--project",
+            project,
+            "--agent",
+            "claude",
+            "--json",
+        ],
+        vec![
+            "adopt",
+            "--project",
+            &risky,
+            "--agent",
+            "claude",
+            "--yes",
+            "--json",
+        ],
     ] {
         let before = fingerprint(&s.root);
         let output = s.run(&args);

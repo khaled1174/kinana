@@ -155,7 +155,12 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
         let cut = bytes
             .iter()
             .rposition(u8::is_ascii_whitespace)
-            .unwrap_or_else(|| (0..=SCAN_LIMIT).rev().find(|&n| text.is_char_boundary(n)).unwrap_or(0));
+            .unwrap_or_else(|| {
+                (0..=SCAN_LIMIT)
+                    .rev()
+                    .find(|&n| text.is_char_boundary(n))
+                    .unwrap_or(0)
+            });
         &text[..cut]
     } else {
         text
@@ -391,14 +396,12 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
         let value = spaces(b, next);
         let assigned = match b.get(value) {
             Some(b'=') => b.get(value + 1) != Some(&b'='),
-            Some(b':') => {
-                b.get(value + 1) != Some(&b':') && (value == 0 || b[value - 1] != b':')
-            }
+            Some(b':') => b.get(value + 1) != Some(&b':') && (value == 0 || b[value - 1] != b':'),
             _ => false,
         };
         let lower = name.to_ascii_lowercase();
-        let token_name =
-            lower.starts_with("aws_") || (lower.contains('_') && lower.split('_').any(|p| p == "token"));
+        let token_name = lower.starts_with("aws_")
+            || (lower.contains('_') && lower.split('_').any(|p| p == "token"));
         let secret_key = assigned && (environment::secret_name(name) || lower == "token");
         if lower == "authorization" && assigned {
             forms.push(format!("{name}: …"));
@@ -442,7 +445,12 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
         forms.push(".env".into());
     }
     // The words of a weak finding (owner's examples: credentials, passwords).
-    for word in ["credentials", "passwords", "password", "environment variables"] {
+    for word in [
+        "credentials",
+        "passwords",
+        "password",
+        "environment variables",
+    ] {
         if lower.contains(word)
             && !forms
                 .list
@@ -521,7 +529,10 @@ mod tests {
             r#"bearer_token_env_var = "GITHUB_PAT_TOKEN""#.into(),
             format!("-----BEGIN {}PRIVATE KEY-----", "RSA "),
         ];
-        let mut given = texts.iter().flat_map(|text| forms(text)).collect::<Vec<_>>();
+        let mut given = texts
+            .iter()
+            .flat_map(|text| forms(text))
+            .collect::<Vec<_>>();
         given.extend(secret_forms("API_KEY=abc$def\nHOME_DIR=$HOME", true));
         let hidden = given
             .iter()
@@ -552,9 +563,15 @@ mod tests {
             forms("key = os.environ.get(name)"),
             ["os.environ.get(…)", "key = …"]
         );
-        assert_eq!(forms(r#"os.environ["API_KEY"]"#), [r#"os.environ["API_KEY"]"#]);
+        assert_eq!(
+            forms(r#"os.environ["API_KEY"]"#),
+            [r#"os.environ["API_KEY"]"#]
+        );
         assert_eq!(forms("env = dict(os.environ)"), ["os.environ"]);
-        assert_eq!(forms("const t = process.env.GITHUB_TOKEN;"), ["process.env.GITHUB_TOKEN"]);
+        assert_eq!(
+            forms("const t = process.env.GITHUB_TOKEN;"),
+            ["process.env.GITHUB_TOKEN"]
+        );
         assert_eq!(forms("spawn(cmd, {env: process.env})"), ["process.env"]);
         assert_eq!(forms("process.env[key]"), ["process.env[…]"]);
         assert_eq!(forms(r#"os.getenv("HOME")"#), [r#"os.getenv("HOME")"#]);
@@ -570,8 +587,14 @@ mod tests {
         assert_eq!(forms("source .env"), [".env"]);
         assert_eq!(forms("cp .aws/credentials x"), [".aws/credentials"]);
         assert_eq!(forms(r#"MINUTES="${1:-60}""#), ["${1}"]);
-        assert_eq!(forms(r#"cd "$(dirname "${BASH_SOURCE[0]}")""#), ["${BASH_SOURCE[…]}"]);
-        assert_eq!(forms("log('codex_core::session::turn')"), Vec::<String>::new());
+        assert_eq!(
+            forms(r#"cd "$(dirname "${BASH_SOURCE[0]}")""#),
+            ["${BASH_SOURCE[…]}"]
+        );
+        assert_eq!(
+            forms("log('codex_core::session::turn')"),
+            Vec::<String>::new()
+        );
         assert_eq!(forms("Do not invent credentials."), ["credentials"]);
     }
 
@@ -600,7 +623,11 @@ mod tests {
             [PRIVATE_KEY]
         );
         // A "name" that is itself a token is never shown.
-        assert!(forms(&format!("echo ${token}")).iter().all(|f| !f.contains(&token)));
+        assert!(
+            forms(&format!("echo ${token}"))
+                .iter()
+                .all(|f| !f.contains(&token))
+        );
         // Review of 3d3f2ed: a `$` inside a value is part of that value.
         let shown = forms("PASSWORD='p@ss$wordXYZ'").join(" ");
         assert!(!shown.contains("wordXYZ"), "{shown}");
@@ -609,22 +636,52 @@ mod tests {
         assert!(!shown.contains("defGHI"), "{shown}");
         assert_eq!(forms("echo 'costs $HOME dollars'"), Vec::<String>::new());
         // A credential file gives the assigned names only.
-        assert_eq!(secret_forms("API_KEY=abc$def\nHOME_DIR=$HOME", true), ["API_KEY = …"]);
+        assert_eq!(
+            secret_forms("API_KEY=abc$def\nHOME_DIR=$HOME", true),
+            ["API_KEY = …"]
+        );
     }
 
-    /// Review of 3d3f2ed: linear in the text, and bounded (owner, round 6).
-    #[test]
-    fn many_references_stay_bounded_and_fast() {
+    /// The three long texts of the review of 3d3f2ed.
+    fn many_references() -> [String; 3] {
         let same = "$HOME ".repeat(200_000);
         let distinct = (0..100_000).map(|n| format!("$v{n} ")).collect::<String>();
-        let names = (0..100_000).map(|n| format!("a_token_{n} ")).collect::<String>();
+        let names = (0..100_000)
+            .map(|n| format!("a_token_{n} "))
+            .collect::<String>();
+        [same, distinct, names]
+    }
+
+    /// Review of 3d3f2ed: bounded (owner, round 6). The time limit is in
+    /// the perf suite below (owner, 2026-12-06, item 4).
+    #[test]
+    fn many_references_stay_bounded() {
+        let [same, distinct, names] = many_references();
         for text in [&same, &distinct, &names] {
-            let started = std::time::Instant::now();
             let found = forms(text);
             assert!(found.len() <= LIMIT, "{found:?}");
-            assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         }
         assert_eq!(forms(&same), ["$HOME"]);
         assert_eq!(forms(&distinct).len(), LIMIT);
+    }
+
+    /// Timed, so outside the merge checks (owner, 2026-12-06, item 4):
+    /// `scripts/test-without-agents.sh cargo test -p kinana-core --features perf perf::`
+    #[cfg(feature = "perf")]
+    mod perf {
+        use super::*;
+
+        /// Review of 3d3f2ed: linear in the text (owner, round 6): each
+        /// long text in under two seconds in a debug build.
+        #[test]
+        fn many_references_are_read_in_linear_time() {
+            for text in many_references() {
+                let started = std::time::Instant::now();
+                let found = forms(&text);
+                let elapsed = started.elapsed();
+                assert!(found.len() <= LIMIT, "{found:?}");
+                assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+            }
+        }
     }
 }

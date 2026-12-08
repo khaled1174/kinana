@@ -38,7 +38,9 @@ impl Temp {
         fs::create_dir(&source)?;
         fs::write(
             source.join("SKILL.md"),
-            format!("---\nname: {ID}\ndescription: {original}\n---\n# Deployer\nScore three directions before choosing one.\n"),
+            format!(
+                "---\nname: {ID}\ndescription: {original}\n---\n# Deployer\nScore three directions before choosing one.\n"
+            ),
         )?;
         import::add(
             &vault,
@@ -118,14 +120,18 @@ fn reading_quotes_from_meta_are_limited_as_an_agent_answer() -> Result<()> {
     let vault = temp.vault(ORIGINAL)?;
     let quote = "Score three directions before choosing one.";
     let mut metadata = edit::read_metadata(&vault, ID)?;
-    metadata.proposal.as_mut().expect("pending").description_support = vec![
-            SupportClaim {
-                sentence: "Scores three directions.".into(),
-                file: "SKILL.md".into(),
-                quote: quote.into(),
-            };
-            SUPPORT_ITEMS_LIMIT
-        ];
+    metadata
+        .proposal
+        .as_mut()
+        .expect("pending")
+        .description_support = vec![
+        SupportClaim {
+            sentence: "Scores three directions.".into(),
+            file: "SKILL.md".into(),
+            quote: quote.into(),
+        };
+        SUPPORT_ITEMS_LIMIT
+    ];
     edit::apply(
         &vault,
         &BTreeMap::from([(ID.to_string(), metadata)]),
@@ -202,13 +208,23 @@ fn active_dropping_a_restriction_of_the_approved_description_waits() -> Result<(
     );
     let outcome = review::approve_not_risky(&vault, &[ID.to_string()])?;
     assert!(outcome.approved.is_none(), "{outcome:?}");
-    assert_eq!(outcome.refused[ID].reason_code, review::DESCRIPTION_DROPS_ORIGINAL);
+    assert_eq!(
+        outcome.refused[ID].reason_code,
+        review::DESCRIPTION_DROPS_ORIGINAL
+    );
     assert_eq!(outcome.refused[ID].sentences, [dropped]);
     // Kept, it is approved.
     let mut metadata = edit::read_metadata(&vault, ID)?;
-    metadata.proposal.as_mut().expect("pending").improved_description =
-        format!("{approved} Deploys on request.");
-    metadata.proposal.as_mut().expect("pending").description_support = vec![kinana_core::SupportClaim {
+    metadata
+        .proposal
+        .as_mut()
+        .expect("pending")
+        .improved_description = format!("{approved} Deploys on request.");
+    metadata
+        .proposal
+        .as_mut()
+        .expect("pending")
+        .description_support = vec![kinana_core::SupportClaim {
         sentence: "Deploys on request.".into(),
         file: "SKILL.md".into(),
         quote: "Score three directions before choosing one.".into(),
@@ -219,7 +235,11 @@ fn active_dropping_a_restriction_of_the_approved_description_waits() -> Result<(
         "Keep the restriction",
         false,
     )?;
-    assert!(review::pending_support(&vault, ID)?.iter().all(|item| item.reason_code.as_deref() != Some("ORIGINAL_SENTENCE_DROPPED")));
+    assert!(
+        review::pending_support(&vault, ID)?
+            .iter()
+            .all(|item| item.reason_code.as_deref() != Some("ORIGINAL_SENTENCE_DROPPED"))
+    );
     Ok(())
 }
 
@@ -239,7 +259,11 @@ fn restriction_words_dropping_each_restriction_stops_the_automatic_approval() ->
         let outcome = review::approve_not_risky(&vault, &[ID.to_string()])?;
         assert!(outcome.approved.is_none(), "{restriction}: {outcome:?}");
         let refusal = &outcome.refused[ID];
-        assert_eq!(refusal.reason_code, review::DESCRIPTION_DROPS_ORIGINAL, "{restriction}");
+        assert_eq!(
+            refusal.reason_code,
+            review::DESCRIPTION_DROPS_ORIGINAL,
+            "{restriction}"
+        );
         assert_eq!(
             refusal
                 .sentences

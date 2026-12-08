@@ -49,6 +49,7 @@ fn seed(s: &Sandbox, id: &str, description: &str, classification: Classification
     let metadata = SkillMetadata {
         proposal_source_changed: None,
         classification_context: None,
+        improvement: None,
         pinned: false,
         id: id.into(),
         content_hash: hash_directory(&skill).unwrap(),

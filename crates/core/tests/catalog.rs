@@ -256,7 +256,11 @@ fn catalog_reads_the_approval_history_only_when_a_skill_could_be_automatic() {
     // history cannot be read, and the catalog still answers without a
     // warning, with or without the filter.
     let f = Fixture::new();
-    fs::write(f.vault.root.join(".git/HEAD"), "ref: refs/heads/no-such-branch\n").unwrap();
+    fs::write(
+        f.vault.root.join(".git/HEAD"),
+        "ref: refs/heads/no-such-branch\n",
+    )
+    .unwrap();
     let listed = catalog::list(&f.vault, &Default::default()).unwrap();
     assert_eq!(listed.items.len(), 1);
     assert!(

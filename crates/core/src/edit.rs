@@ -72,6 +72,7 @@ pub fn set_pinned(
     if dry_run || !report.changed {
         return Ok(report);
     }
+    crate::settings::record_auto_approval_off(&vault)?;
     let mut value: toml::Value = toml::from_str(
         std::str::from_utf8(&bytes).map_err(|e| Error::new("INVALID_METADATA", e.to_string()))?,
     )?;
@@ -309,6 +310,69 @@ pub fn apply_checked(
             writes.insert(id.clone(), (bytes, serialized));
         }
     }
+    publish(&vault, updates, expected, writes, message, dry_run)
+}
+
+/// 0.9 (revert of «اقترح تحسينًا»): puts `restored`, exactly these bytes,
+/// back as `meta/<id>.toml` while the file holds `expected`, and rebuilds
+/// dist from it, in one commit `message`. `restored` comes from the vault's
+/// own history: an earlier version of this file, with the same source hash.
+pub(crate) fn restore_checked(
+    vault: &Vault,
+    id: &str,
+    expected: &[u8],
+    restored: Vec<u8>,
+    message: &str,
+) -> Result<EditResult> {
+    let _state_guard = crate::state::write_guard(&vault.index_path, false)?;
+    let vault = Vault::new(
+        index::validate_path(&vault.root)?,
+        index::validate_path(&vault.index_path)?,
+    );
+    check_git_trust(&vault)?;
+    gitlog::ensure_clean(&vault.root)?;
+    index::check(&vault.index_path)?;
+    let (before, bytes) = read_snapshot(&vault, id)?;
+    if bytes != expected {
+        return Err(Error::decision(
+            "METADATA_CHANGED",
+            format!("Metadata changed while preparing '{id}'; review the new state and retry"),
+        ));
+    }
+    let text = std::str::from_utf8(&restored)
+        .map_err(|e| Error::new("INVALID_METADATA", e.to_string()))?;
+    let update: SkillMetadata = toml::from_str(text)?;
+    if update.id != id || update.content_hash != before.content_hash {
+        return Err(Error::new(
+            "INVALID_METADATA_UPDATE",
+            "Metadata edits cannot replace the skill ID or source hash",
+        ));
+    }
+    let mut writes = BTreeMap::new();
+    if restored != bytes {
+        writes.insert(id.to_owned(), (bytes, restored));
+    }
+    publish(
+        &vault,
+        &BTreeMap::from([(id.to_owned(), update)]),
+        &BTreeMap::from([(id.to_owned(), expected.to_vec())]),
+        writes,
+        message,
+        false,
+    )
+}
+
+/// Writes the prepared metadata bytes, rebuilds dist from `updates`, and
+/// commits `message`; dist and metadata roll back together on failure.
+fn publish(
+    vault: &Vault,
+    updates: &BTreeMap<String, SkillMetadata>,
+    expected: &BTreeMap<String, Vec<u8>>,
+    writes: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
+    message: &str,
+    dry_run: bool,
+) -> Result<EditResult> {
+    let vault = vault.clone();
     let ids = updates.keys().cloned().collect::<Vec<_>>();
     let changed = writes.keys().cloned().collect::<Vec<_>>();
     if dry_run {
@@ -317,6 +381,9 @@ pub fn apply_checked(
             built: build::preview(&vault, &ids, updates)?,
             committed: false,
         });
+    }
+    if !changed.is_empty() {
+        crate::settings::record_auto_approval_off(&vault)?;
     }
     let mut generated = build::prepare(&vault, &ids, updates)?;
     // Check snapshots again after the potentially slow dist staging step.
@@ -430,6 +497,24 @@ fn patched(bytes: &[u8], update: &SkillMetadata) -> Result<Vec<u8>> {
         }
         None => {
             root.remove("classification_context");
+        }
+    }
+    // 0.9: `[improvement]` is written only when the update changes it, so
+    // every other write keeps the stored table exactly, fields a later
+    // version adds inside it included.
+    let stored = root
+        .get("improvement")
+        .cloned()
+        .map(toml::Value::try_into::<crate::improvement::Improvement>)
+        .transpose()?;
+    if stored != update.improvement {
+        match &update.improvement {
+            Some(improvement) => {
+                root.insert("improvement".into(), toml::Value::try_from(improvement)?);
+            }
+            None => {
+                root.remove("improvement");
+            }
         }
     }
     // `stack` and `stage` of a waiting proposal are stored beside the

@@ -20,7 +20,12 @@ fn network_env(paths: &[&Path]) -> OsString {
 }
 
 /// Run the CLI with `network` reported as smbfs and the extra variables.
-fn run(sandbox: &Sandbox, network: &[&Path], extra: &[(&str, &str)], args: &[&str]) -> (i32, Value) {
+fn run(
+    sandbox: &Sandbox,
+    network: &[&Path],
+    extra: &[(&str, &str)],
+    args: &[&str],
+) -> (i32, Value) {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_kinana"));
     command
         .env("HOME", &sandbox.home)
@@ -144,14 +149,26 @@ fn a_network_project_needs_consent_and_consent_can_be_withdrawn() {
     let net = [project.as_path()];
     let before = tree(&project);
     let use_args = |extra: &[&'static str]| {
-        let mut args = vec!["use", id.as_str(), "--project", path, "--agent", "claude", "--mode", "copy"];
+        let mut args = vec![
+            "use",
+            id.as_str(),
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+        ];
         args.extend_from_slice(extra);
         args
     };
     for args in [use_args(&[]), use_args(&["--dry-run"])] {
         let value = refused(&sandbox, &net, &args, "NETWORK_PROJECT_CONSENT_REQUIRED");
         let message = value["error"]["message"].as_str().unwrap();
-        assert!(message.contains(path) && message.contains("smbfs"), "{message}");
+        assert!(
+            message.contains(path) && message.contains("smbfs"),
+            "{message}"
+        );
         assert!(message.contains("--accept-network-project"), "{message}");
     }
     refused(
@@ -165,7 +182,11 @@ fn a_network_project_needs_consent_and_consent_can_be_withdrawn() {
     assert_eq!(status["volume"], "smbfs", "{status}");
     assert_eq!(status["consented"], false, "{status}");
     // A preview with the flag is allowed and records nothing.
-    ok(&sandbox, &net, &use_args(&["--dry-run", "--accept-network-project"]));
+    ok(
+        &sandbox,
+        &net,
+        &use_args(&["--dry-run", "--accept-network-project"]),
+    );
     assert_eq!(
         ok(&sandbox, &net, &["network-project", "--project", path])["consented"],
         false
@@ -183,18 +204,35 @@ fn a_network_project_needs_consent_and_consent_can_be_withdrawn() {
     );
     ok(&sandbox, &net, &use_args(&["--dry-run"]));
     // Withdrawn: refused again.
-    let revoked = ok(&sandbox, &net, &["network-project", "--project", path, "--revoke"]);
+    let revoked = ok(
+        &sandbox,
+        &net,
+        &["network-project", "--project", path, "--revoke"],
+    );
     assert_eq!(revoked["consented"], false, "{revoked}");
     assert_eq!(revoked["changed"], true, "{revoked}");
-    refused(&sandbox, &net, &use_args(&["--dry-run"]), "NETWORK_PROJECT_CONSENT_REQUIRED");
-    let accepted = ok(&sandbox, &net, &["network-project", "--project", path, "--accept"]);
+    refused(
+        &sandbox,
+        &net,
+        &use_args(&["--dry-run"]),
+        "NETWORK_PROJECT_CONSENT_REQUIRED",
+    );
+    let accepted = ok(
+        &sandbox,
+        &net,
+        &["network-project", "--project", path, "--accept"],
+    );
     assert_eq!(accepted["consented"], true, "{accepted}");
     ok(&sandbox, &net, &use_args(&["--dry-run"]));
     assert_eq!(tree(&project), before, "nothing was written in the project");
     assert_no_staging(&project);
     // A local project is not a network project and needs no consent.
     let local = self::project(&sandbox, "local-project");
-    let status = ok(&sandbox, &[], &["network-project", "--project", local.to_str().unwrap()]);
+    let status = ok(
+        &sandbox,
+        &[],
+        &["network-project", "--project", local.to_str().unwrap()],
+    );
     assert_eq!(status["network"], false, "{status}");
     assert_eq!(status["consented"], false, "{status}");
 }
@@ -235,11 +273,27 @@ fn the_vault_on_a_network_volume_stays_refused_for_a_consented_project() {
             "the vault is named: {message}"
         );
     }
-    refused(&sandbox, &net, &["remove", &id], "NETWORK_VOLUME_UNSUPPORTED");
-    assert_eq!(tree(&sandbox.vault), vault_before, "nothing written in the vault");
-    assert_eq!(tree(&network_project), project_before, "nothing written in the project");
+    refused(
+        &sandbox,
+        &net,
+        &["remove", &id],
+        "NETWORK_VOLUME_UNSUPPORTED",
+    );
+    assert_eq!(
+        tree(&sandbox.vault),
+        vault_before,
+        "nothing written in the vault"
+    );
+    assert_eq!(
+        tree(&network_project),
+        project_before,
+        "nothing written in the project"
+    );
     assert_no_staging(&sandbox.root);
-    assert!(tree(&local_project).len() == 1, "only .gitignore in the local project");
+    assert!(
+        tree(&local_project).len() == 1,
+        "only .gitignore in the local project"
+    );
 }
 
 fn approve_description(sandbox: &Sandbox, id: &str, text: &str) {
@@ -278,7 +332,16 @@ fn use_update_and_unuse_work_in_both_modes_on_a_simulated_network_project() {
     let target = project.join(".claude/skills/modes-probe");
     let dist = sandbox.vault.join("dist").join(&id);
     let use_mode = |mode: &'static str, accept: bool| {
-        let mut args = vec!["use", id.as_str(), "--project", path, "--agent", "claude", "--mode", mode];
+        let mut args = vec![
+            "use",
+            id.as_str(),
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            mode,
+        ];
         if accept {
             args.push("--accept-network-project");
         }
@@ -300,7 +363,11 @@ fn use_update_and_unuse_work_in_both_modes_on_a_simulated_network_project() {
     let updated = use_mode("copy", false);
     assert_eq!(updated["changed"], true, "{updated}");
     same_as_dist(&target);
-    assert!(fs::read_to_string(target.join("SKILL.md")).unwrap().contains("network share"));
+    assert!(
+        fs::read_to_string(target.join("SKILL.md"))
+            .unwrap()
+            .contains("network share")
+    );
     assert_no_staging(&project);
     ok(&sandbox, &net, &["unuse", &id, "--project", path]);
     assert_eq!(tree(&project), first, "the project is as it was");
@@ -339,12 +406,30 @@ fn a_simulated_disconnect_mid_write_rolls_back_and_names_operation_path_and_os_e
     let path = project.to_str().unwrap();
     let net = [project.as_path()];
     let target = project.join(".claude/skills/fault-probe");
-    ok(&sandbox, &net, &["network-project", "--project", path, "--accept"]);
+    ok(
+        &sandbox,
+        &net,
+        &["network-project", "--project", path, "--accept"],
+    );
     let faulted = |point: &str, mode: &str, label: &str| {
         let before = tree(&project);
         let vault_before = tree(&sandbox.vault);
-        let args = ["use", id.as_str(), "--project", path, "--agent", "claude", "--mode", mode];
-        let (code, value) = run(&sandbox, &net, &[("KINANA_TEST_NETWORK_FAULT", point)], &args);
+        let args = [
+            "use",
+            id.as_str(),
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            mode,
+        ];
+        let (code, value) = run(
+            &sandbox,
+            &net,
+            &[("KINANA_TEST_NETWORK_FAULT", point)],
+            &args,
+        );
         assert_eq!(code, 1, "{point} {mode} {label}: {value}");
         let error = &value["error"];
         assert_eq!(error["code"], "IO_ERROR", "{point} {mode} {label}: {value}");
@@ -355,29 +440,67 @@ fn a_simulated_disconnect_mid_write_rolls_back_and_names_operation_path_and_os_e
             _ => "verify (re-read) failed for ",
         };
         assert!(message.contains(operation), "{point} {label}: {message}");
-        assert!(message.contains(path), "{point} {label}: the path: {message}");
+        assert!(
+            message.contains(path),
+            "{point} {label}: the path: {message}"
+        );
         if point == "digest" {
             assert_eq!(error["reason_code"], "IO_VERIFY_MISMATCH", "{value}");
         } else {
-            assert!(message.contains("(os error 57)"), "{point} {label}: {message}");
+            assert!(
+                message.contains("(os error 57)"),
+                "{point} {label}: {message}"
+            );
         }
-        assert_eq!(tree(&project), before, "{point} {mode} {label}: rolled back");
-        assert_eq!(tree(&sandbox.vault), vault_before, "{point} {mode} {label}: vault");
+        assert_eq!(
+            tree(&project),
+            before,
+            "{point} {mode} {label}: rolled back"
+        );
+        assert_eq!(
+            tree(&sandbox.vault),
+            vault_before,
+            "{point} {mode} {label}: vault"
+        );
         assert_no_staging(&project);
         assert_no_staging(&sandbox.vault);
         ok(&sandbox, &net, &args);
         assert_no_staging(&project);
     };
-    for (round, point) in ["sync", "rename", "reread", "digest"].into_iter().enumerate() {
+    for (round, point) in ["sync", "rename", "reread", "digest"]
+        .into_iter()
+        .enumerate()
+    {
         for mode in ["copy", "link"] {
             faulted(point, mode, "first activation");
             assert!(fs::symlink_metadata(&target).is_ok());
             ok(&sandbox, &net, &["unuse", &id, "--project", path]);
         }
-        ok(&sandbox, &net, &["use", &id, "--project", path, "--agent", "claude", "--mode", "copy"]);
-        approve_description(&sandbox, &id, &format!("Review network projects, round {round}"));
+        ok(
+            &sandbox,
+            &net,
+            &[
+                "use",
+                &id,
+                "--project",
+                path,
+                "--agent",
+                "claude",
+                "--mode",
+                "copy",
+            ],
+        );
+        approve_description(
+            &sandbox,
+            &id,
+            &format!("Review network projects, round {round}"),
+        );
         faulted(point, "copy", "update");
-        assert!(fs::read_to_string(target.join("SKILL.md")).unwrap().contains(&format!("round {round}")));
+        assert!(
+            fs::read_to_string(target.join("SKILL.md"))
+                .unwrap()
+                .contains(&format!("round {round}"))
+        );
         ok(&sandbox, &net, &["unuse", &id, "--project", path]);
     }
 }
@@ -402,27 +525,52 @@ fn copy_is_the_default_mode_and_link_carries_a_warning_on_a_network_project() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|warning| warning.as_str().unwrap().contains("broken from any other machine"))
+            .any(|warning| {
+                warning
+                    .as_str()
+                    .unwrap()
+                    .contains("broken from any other machine")
+            })
     };
     let path = network.to_str().unwrap();
     let base = ["use", id.as_str(), "--project", path, "--agent", "claude"];
     // The preview resolves the same default.
-    let preview = ok(&sandbox, &net, &[&base[..], &["--accept-network-project", "--dry-run"]].concat());
+    let preview = ok(
+        &sandbox,
+        &net,
+        &[&base[..], &["--accept-network-project", "--dry-run"]].concat(),
+    );
     assert_eq!(preview["items"][0]["mode"], "copy", "{preview}");
-    let copied = ok(&sandbox, &net, &[&base[..], &["--accept-network-project"]].concat());
+    let copied = ok(
+        &sandbox,
+        &net,
+        &[&base[..], &["--accept-network-project"]].concat(),
+    );
     assert_eq!(copied["items"][0]["mode"], "copy", "{copied}");
-    assert!(fs::symlink_metadata(network.join(".claude/skills/default-probe")).unwrap().is_dir());
+    assert!(
+        fs::symlink_metadata(network.join(".claude/skills/default-probe"))
+            .unwrap()
+            .is_dir()
+    );
     assert_eq!(copied["network"]["volume"], "smbfs", "{copied}");
     assert_eq!(copied["network"]["links_local_only"], false, "{copied}");
     assert!(!warned(&copied), "{copied}");
     let linked = ok(&sandbox, &net, &[&base[..], &["--mode", "link"]].concat());
     assert_eq!(linked["items"][0]["mode"], "link", "{linked}");
-    assert!(fs::symlink_metadata(network.join(".claude/skills/default-probe")).unwrap().is_symlink());
+    assert!(
+        fs::symlink_metadata(network.join(".claude/skills/default-probe"))
+            .unwrap()
+            .is_symlink()
+    );
     assert_eq!(linked["network"]["links_local_only"], true, "{linked}");
     assert!(warned(&linked), "{linked}");
     // A local project: link by default, no network object, no warning.
     let local_path = local.to_str().unwrap();
-    let here = ok(&sandbox, &net, &["use", &id, "--project", local_path, "--agent", "claude"]);
+    let here = ok(
+        &sandbox,
+        &net,
+        &["use", &id, "--project", local_path, "--agent", "claude"],
+    );
     assert_eq!(here["items"][0]["mode"], "link", "{here}");
     assert!(here.get("network").is_none(), "{here}");
     assert!(!warned(&here), "{here}");

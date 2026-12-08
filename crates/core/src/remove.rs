@@ -175,6 +175,7 @@ pub fn remove(vault: &Vault, id: &str, dry_run: bool) -> Result<RemoveReport> {
     if dry_run {
         return Ok(report);
     }
+    crate::settings::record_auto_approval_off(vault)?;
 
     let mut paths = payload
         .entries

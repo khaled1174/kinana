@@ -31,12 +31,21 @@ if (!existsSync(fixturePath)) {
     // Automatic approval is off by default since 2026-12-05 (KIN-27); the
     // seed vault still names it off, as before, so these specs cover the
     // manual review either way; the classification spec tests the approval.
+    // Since 0.9 `init` writes the line itself (item 5), and a second one is
+    // a duplicate key that box.toml cannot hold: the line is added only
+    // when it is missing, and one that is there must say false.
     {
       const box = path.join(vault, 'box.toml');
-      writeFileSync(box, 'auto_approve_descriptions = false\n' + readFileSync(box, 'utf8'));
-      for (const args of [['add', '--', 'box.toml'], ['commit', '-m', 'Review descriptions by hand']]) {
-        const result = spawnSync('/usr/bin/git', ['-C', vault, ...args], {env, encoding: 'utf8'});
-        if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+      const text = readFileSync(box, 'utf8');
+      const named = text.split('\n').filter(line => line.startsWith('auto_approve_descriptions'));
+      if (named.length) {
+        if (named.join('\n') !== 'auto_approve_descriptions = false') throw new Error(`Unexpected seed approval: ${named.join(' | ')}`);
+      } else {
+        writeFileSync(box, 'auto_approve_descriptions = false\n' + text);
+        for (const args of [['add', '--', 'box.toml'], ['commit', '-m', 'Review descriptions by hand']]) {
+          const result = spawnSync('/usr/bin/git', ['-C', vault, ...args], {env, encoding: 'utf8'});
+          if (result.status !== 0) throw new Error(result.stderr || result.stdout);
+        }
       }
     }
     for (const name of names) run(['add', path.join(sources, name)]);
@@ -74,7 +83,7 @@ process.env.KINANA_UI_SOURCE_FIXTURE = fixture.source;
 process.env.KINANA_UI_AGENT_PATH = agentCase ? '/usr/bin:/bin:/usr/sbin:/sbin'
   : [fixture.bin, fixture.provider, process.env.PATH].join(path.delimiter);
 export const config={
- runner:'local',specs:['./tests/shell.e2e.mjs','./tests/vault.e2e.mjs','./tests/projects.e2e.mjs','./tests/settings.e2e.mjs','./tests/acceptance.e2e.mjs','./tests/cursor.e2e.mjs','./tests/source-updates.e2e.mjs','./tests/description-quotes.e2e.mjs','./tests/vault-location.e2e.mjs'],maxInstances:1,
+ runner:'local',specs:['./tests/shell.e2e.mjs','./tests/vault.e2e.mjs','./tests/projects.e2e.mjs','./tests/settings.e2e.mjs','./tests/acceptance.e2e.mjs','./tests/cursor.e2e.mjs','./tests/source-updates.e2e.mjs','./tests/description-quotes.e2e.mjs','./tests/improvement.e2e.mjs','./tests/vault-location.e2e.mjs'],maxInstances:1,
  logLevel:'warn',outputDir:evidence,framework:'mocha',reporters:['spec'],
  before:prepareTestDriver,beforeTest:focusTestWindow,
  mochaOpts:{timeout:180000},connectionRetryCount:0,

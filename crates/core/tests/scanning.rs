@@ -378,7 +378,10 @@ fn item20_scan_hash_leaves_out_the_skill_root_git_like_import() {
 
     assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
     assert_eq!(report.entries[0].status, ScanStatus::Duplicate);
-    assert_eq!(report.entries[0].content_hash.as_deref(), Some(recorded.as_str()));
+    assert_eq!(
+        report.entries[0].content_hash.as_deref(),
+        Some(recorded.as_str())
+    );
     assert_eq!(report.entries[0].skill_id.as_deref(), Some("vault-review"));
 
     // A nested repository is part of the payload: a different hash.

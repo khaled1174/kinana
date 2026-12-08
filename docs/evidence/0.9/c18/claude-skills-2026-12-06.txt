@@ -1,0 +1,9 @@
+source: https://code.claude.com/docs/en/skills
+fetched: 2026-12-06T05:31:45Z (curl -sSL, HTTP 200, no redirect, no login, no model)
+html_sha256: 83027f9b6b14f41cb3aa33f96403ee834bc0318c34a64989007a43db048a74b8
+
+CL-2 (grep -o on the fetched HTML):
+Keep <code>SKILL.md</code> under 500 lines. Move detailed reference material to separate files.
+
+CL-4 (grep -o on the fetched HTML):
+Set to <code>true</code> to prevent Claude from automatically loading this skill. Use for workflows you want to trigger manually with <code>/name</code>. Also prevents the skill from being 

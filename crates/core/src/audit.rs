@@ -26,6 +26,9 @@ enum Severity {
 
 struct Findings {
     severity: Severity,
+    /// Keep every detail, past the byte budget (the comparison of «اقترح
+    /// تحسينًا», S2); never for an audit that is stored or shown.
+    unbounded: bool,
     retained_bytes: [usize; 2],
     omitted: usize,
     reasons: Vec<String>,
@@ -66,15 +69,25 @@ impl Findings {
             + 6 * (reason.len()
                 + excerpt.as_ref().map_or(0, String::len)
                 + forms.iter().map(String::len).sum::<usize>());
-        if *budget + size > 128 * 1024 {
+        if self.unbounded {
+            // The comparison keeps details only, up to a hard limit; past it
+            // the caller treats the comparison as worse (fail closed).
+            if self.details.len() >= COMPLETE_DETAIL_LIMIT {
+                self.omitted += 1;
+                return;
+            }
+        } else if *budget + size > 128 * 1024 {
             self.omitted += 1;
             return;
+        } else {
+            *budget += size;
         }
-        *budget += size;
         let forced_delete = rule == "destructive" && reason == evidence::FORCED_DELETE;
-        let reason = format!("{}: {reason}", path.display());
-        if !self.reasons.contains(&reason) {
-            self.reasons.push(reason);
+        if !self.unbounded {
+            let reason = format!("{}: {reason}", path.display());
+            if !self.reasons.contains(&reason) {
+                self.reasons.push(reason);
+            }
         }
         self.details.push(AuditFinding {
             rule: rule.into(),
@@ -225,9 +238,32 @@ pub(crate) fn audit_payload(entries: &[crate::build::PayloadEntry]) -> Audit {
     finish(findings)
 }
 
+/// The most details [`audit_payload_complete`] keeps.
+pub(crate) const COMPLETE_DETAIL_LIMIT: usize = 20_000;
+
+/// [`audit_payload`] with the details kept past the byte budget, up to
+/// [`COMPLETE_DETAIL_LIMIT`]: for the comparison before and after an
+/// improvement only (S2, security review of 0.9), never stored or shown.
+/// The level and the rules are the same; `reasons` is left empty. The
+/// second value is true when the limit was reached and details were left
+/// out: the caller must then treat the comparison as worse.
+pub(crate) fn audit_payload_complete(entries: &[crate::build::PayloadEntry]) -> (Audit, bool) {
+    let mut findings = empty_findings();
+    findings.unbounded = true;
+    for entry in entries {
+        if let Some(bytes) = &entry.bytes {
+            inspect_bytes(&entry.relative, &entry.permissions, bytes, &mut findings);
+        }
+    }
+    let overflow = findings.omitted != 0;
+    findings.omitted = 0;
+    (finish(findings), overflow)
+}
+
 fn empty_findings() -> Findings {
     Findings {
         severity: Severity::Clean,
+        unbounded: false,
         retained_bytes: [0; 2],
         omitted: 0,
         reasons: Vec::new(),

@@ -110,6 +110,11 @@ async function settleAnimations() {
   });
 }
 
+// One readiness check after a refresh: a trivial script, which the driver
+// answers on its first 50 ms poll; a check lost with the old document fails
+// after this instead of the session's 30 s, and is asked again.
+const REFRESH_CHECK_SCRIPT_MS = 2000;
+
 export function prepareTestDriver() {
   if (process.env.KINANA_PARITY_CAPTURE === '1') {
     browser.overwriteCommand('saveScreenshot', async function(original, file, ...args) {
@@ -128,12 +133,29 @@ export function prepareTestDriver() {
   }
   browser.overwriteCommand('refresh', async function (original) {
     const previousDocument = await browser.execute(() => performance.timeOrigin);
-    await original();
-    // WebKit may acknowledge refresh before replacing the old document.
-    await browser.waitUntil(() => browser.execute(
-      previous => performance.timeOrigin !== previous && document.readyState === 'complete',
-      previousDocument,
-    ));
+    const {script: scriptTimeout} = await browser.getTimeouts();
+    if (!Number.isInteger(scriptTimeout)) throw new Error(`Unexpected script timeout: ${scriptTimeout}`);
+    // The embedded driver's refresh only calls location.reload() and returns,
+    // so the old document may still be there (0.9 item 4). Its execute/sync
+    // injects the script, which stores its result on `window`, then polls
+    // `window` for it until the session's script timeout (30 s by default). A
+    // check injected into the old document just before the reload replaces it
+    // stores its result in a window that is gone, and the poll waited out the
+    // whole 30 s: "Script execution timed out" here in description-quotes
+    // (0.8 RC2 night; the new document was up 30.0 s before the error). Each
+    // check gets a short script timeout instead, so waitUntil asks again in
+    // the new document; waitUntil's own time limit is unchanged.
+    await browser.setTimeout({script: REFRESH_CHECK_SCRIPT_MS});
+    try {
+      await original();
+      // WebKit may acknowledge refresh before replacing the old document.
+      await browser.waitUntil(() => browser.execute(
+        previous => performance.timeOrigin !== previous && document.readyState === 'complete',
+        previousDocument,
+      ));
+    } finally {
+      await browser.setTimeout({script: scriptTimeout});
+    }
     await connectTestBridge();
     await installFixedClock();
   });

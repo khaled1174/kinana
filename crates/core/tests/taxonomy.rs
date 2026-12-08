@@ -598,8 +598,14 @@ fn invisible_and_separator_characters_are_refused() {
 fn the_templates_before_the_quotes_are_kept_as_superseded_and_not_sent() {
     let config = BoxConfig::default();
     for (version, kept) in [
-        (1, include_str!("../src/agent_runner/superseded/prompt-v1.txt")),
-        (2, include_str!("../src/agent_runner/superseded/prompt-v2.txt")),
+        (
+            1,
+            include_str!("../src/agent_runner/superseded/prompt-v1.txt"),
+        ),
+        (
+            2,
+            include_str!("../src/agent_runner/superseded/prompt-v2.txt"),
+        ),
     ] {
         assert!(agent_runner::SUPERSEDED_PROMPT_VERSIONS.contains(&version));
         assert!(kept.contains("Return only the eleven JSON fields"));
@@ -612,7 +618,9 @@ fn the_templates_before_the_quotes_are_kept_as_superseded_and_not_sent() {
         );
     }
     for version in [PROMPT_VERSION, PROMPT_VERSION_NAMES_ONLY] {
-        let text = agent_runner::prompt_preview_for(&config, version).unwrap().text;
+        let text = agent_runner::prompt_preview_for(&config, version)
+            .unwrap()
+            .text;
         assert!(text.contains("Return only the twelve JSON fields"));
         assert!(text.contains("description_support"));
     }

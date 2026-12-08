@@ -218,7 +218,8 @@ fn kin26_project_list_says_whether_the_project_is_registered() {
         assert!(listed[0].registered, "registered by its first activation");
     }
     // The value is serialized for the window.
-    let value = kinana_core::diagnostics::project(&projects::list(&f.vault, &[]).unwrap()[0]).unwrap();
+    let value =
+        kinana_core::diagnostics::project(&projects::list(&f.vault, &[]).unwrap()[0]).unwrap();
     assert_eq!(value["registered"], true);
 }
 
@@ -275,23 +276,89 @@ fn only_the_exact_desktop_preview_can_confirm_risk() {
     let f = Fixture::new();
     let source = f.root.join("risky-source");
     fs::create_dir(&source).unwrap();
-    fs::write(source.join("SKILL.md"), "---\nname: risky\ndescription: Test risk\n---\nrm -rf \"$TEST_ROOT\"\n").unwrap();
-    import::add(&f.vault, source.to_str().unwrap(), &f.root.join("scratch"),
-        &ImportOptions { allow_risky: true, ..ImportOptions::default() }).unwrap();
-    let request = Request::Use { project: f.project.clone(), selections: vec!["risky".into()], agent: "claude".into(), mode: "copy".into(), include_secondary: vec![] };
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: risky\ndescription: Test risk\n---\nrm -rf \"$TEST_ROOT\"\n",
+    )
+    .unwrap();
+    import::add(
+        &f.vault,
+        source.to_str().unwrap(),
+        &f.root.join("scratch"),
+        &ImportOptions {
+            allow_risky: true,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let request = Request::Use {
+        project: f.project.clone(),
+        selections: vec!["risky".into()],
+        agent: "claude".into(),
+        mode: "copy".into(),
+        include_secondary: vec![],
+    };
     let before = tree(&f.project);
-    let preview = projects::preview(&f.vault,&f.root,&request).unwrap();
-    assert_eq!(preview.risky.len(),1);
-    assert!(preview.risky[0].details.iter().any(|detail| detail.line==Some(5)));
-    assert_eq!(projects::apply(&f.vault,&f.root,&request,&preview.token,&Control::default()).unwrap_err().code,"RISKY_ACTIVATION_REQUIRES_CONFIRMATION");
-    assert_eq!(projects::apply_desktop(&f.vault,&f.root,&request,"wrong",true,&Control::default()).unwrap_err().code,"PROJECT_PREVIEW_CHANGED");
-    let cancelled=Control::default();
+    let preview = projects::preview(&f.vault, &f.root, &request).unwrap();
+    assert_eq!(preview.risky.len(), 1);
+    assert!(
+        preview.risky[0]
+            .details
+            .iter()
+            .any(|detail| detail.line == Some(5))
+    );
+    assert_eq!(
+        projects::apply(
+            &f.vault,
+            &f.root,
+            &request,
+            &preview.token,
+            &Control::default()
+        )
+        .unwrap_err()
+        .code,
+        "RISKY_ACTIVATION_REQUIRES_CONFIRMATION"
+    );
+    assert_eq!(
+        projects::apply_desktop(
+            &f.vault,
+            &f.root,
+            &request,
+            "wrong",
+            true,
+            &Control::default()
+        )
+        .unwrap_err()
+        .code,
+        "PROJECT_PREVIEW_CHANGED"
+    );
+    let cancelled = Control::default();
     cancelled.cancel();
-    assert_eq!(projects::apply_desktop(&f.vault,&f.root,&request,&preview.token,true,&cancelled).unwrap_err().code,"PROJECT_CANCELLED");
-    assert_eq!(tree(&f.project),before);
-    projects::apply_desktop(&f.vault,&f.root,&request,&preview.token,true,&Control::default()).unwrap();
+    assert_eq!(
+        projects::apply_desktop(
+            &f.vault,
+            &f.root,
+            &request,
+            &preview.token,
+            true,
+            &cancelled
+        )
+        .unwrap_err()
+        .code,
+        "PROJECT_CANCELLED"
+    );
+    assert_eq!(tree(&f.project), before);
+    projects::apply_desktop(
+        &f.vault,
+        &f.root,
+        &request,
+        &preview.token,
+        true,
+        &Control::default(),
+    )
+    .unwrap();
     assert!(f.project.join(".claude/skills/risky/SKILL.md").is_file());
-    let next=projects::preview(&f.vault,&f.root,&request).unwrap();
+    let next = projects::preview(&f.vault, &f.root, &request).unwrap();
     assert!(next.risky.is_empty());
     assert!(!next.changed);
 }

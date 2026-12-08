@@ -272,8 +272,7 @@ fn without_comments(text: &str) -> String {
 /// `--` is text, not a heading.
 fn underline(line: &str) -> bool {
     let core = line.trim_matches([' ', '\t']);
-    core.chars().count() >= 3
-        && (core.chars().all(|c| c == '=') || core.chars().all(|c| c == '-'))
+    core.chars().count() >= 3 && (core.chars().all(|c| c == '=') || core.chars().all(|c| c == '-'))
 }
 
 /// `^[ \t]*#{1,6}([ \t].*)?$`

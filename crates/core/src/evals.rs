@@ -242,7 +242,13 @@ pub(crate) fn read_in(root: &Dir, skill_name: &str) -> Result<Evals> {
     if !root_file {
         return Ok(Evals::Absent);
     }
-    read_file(root, root, skill_name, EvalsFile::Root, vec![EvalsWarning::RootFile])
+    read_file(
+        root,
+        root,
+        skill_name,
+        EvalsFile::Root,
+        vec![EvalsWarning::RootFile],
+    )
 }
 
 /// Read `evals.json` in `folder`; `files[]` are relative to the skill `root`.
@@ -904,8 +910,14 @@ mod tests {
     fn item45_root_evals_json_is_read_only_without_the_official_and_with_a_warning() {
         let skill = Skill::new();
         let one = |id: u64| json!({"id": id, "prompt": "Review", "expected_output": "", "assertions": ["a"]});
-        official(&skill, &json!({"skill_name": "review-tool", "evals": [one(1), one(2)]}));
-        assert_eq!(warnings(&read(&skill.root).unwrap()), (EvalsFile::Official, vec![]));
+        official(
+            &skill,
+            &json!({"skill_name": "review-tool", "evals": [one(1), one(2)]}),
+        );
+        assert_eq!(
+            warnings(&read(&skill.root).unwrap()),
+            (EvalsFile::Official, vec![])
+        );
         fs::write(
             skill.root.join(EVALS_FILE),
             json!({"skill_name": "review-tool", "evals": [one(9)]}).to_string(),
@@ -913,11 +925,17 @@ mod tests {
         .unwrap();
         let both = read(&skill.root).unwrap();
         assert!(matches!(both, Evals::Valid { count: 2, .. }), "{both:?}");
-        assert_eq!(warnings(&both), (EvalsFile::Official, vec![EvalsWarning::BothFiles]));
+        assert_eq!(
+            warnings(&both),
+            (EvalsFile::Official, vec![EvalsWarning::BothFiles])
+        );
         fs::remove_file(skill.root.join("evals/evals.json")).unwrap();
         let root = read(&skill.root).unwrap();
         assert!(matches!(root, Evals::Valid { count: 1, .. }), "{root:?}");
-        assert_eq!(warnings(&root), (EvalsFile::Root, vec![EvalsWarning::RootFile]));
+        assert_eq!(
+            warnings(&root),
+            (EvalsFile::Root, vec![EvalsWarning::RootFile])
+        );
         // An `evals` folder with only EVAL.md: the root file is read.
         fs::write(skill.root.join("evals/EVAL.md"), "## Questions\n").unwrap();
         assert_eq!(warnings(&read(&skill.root).unwrap()).0, EvalsFile::Root);
@@ -937,9 +955,14 @@ mod tests {
             ]}),
         );
         let evals = read(&skill.root).unwrap();
-        let Evals::Valid { items, .. } = &evals else { panic!("{evals:?}") };
+        let Evals::Valid { items, .. } = &evals else {
+            panic!("{evals:?}")
+        };
         assert_eq!(
-            items.iter().map(|item| item.expectations).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|item| item.expectations)
+                .collect::<Vec<_>>(),
             [2, 1, 4]
         );
         assert_eq!(
@@ -951,7 +974,10 @@ mod tests {
         );
         let value = serde_json::to_value(&evals).unwrap();
         assert_eq!(value["file"], "evals/evals.json");
-        assert_eq!(value["warnings"], json!(["EVALS_EXPECTATIONS_FIELD", "EVALS_BOTH_FIELDS"]));
+        assert_eq!(
+            value["warnings"],
+            json!(["EVALS_EXPECTATIONS_FIELD", "EVALS_BOTH_FIELDS"])
+        );
         // A malformed `assertions` is a schema error, as `expectations` was.
         official(
             &skill,
@@ -1008,7 +1034,10 @@ mod tests {
             EvalsWarning::ExpectationsField,
             EvalsWarning::BothFields,
         ] {
-            assert_eq!(serde_json::to_value(warning).unwrap(), json!(warning.code()));
+            assert_eq!(
+                serde_json::to_value(warning).unwrap(),
+                json!(warning.code())
+            );
         }
     }
 

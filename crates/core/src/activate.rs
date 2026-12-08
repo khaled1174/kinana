@@ -875,7 +875,9 @@ fn plan(
     suggestions.sort();
     suggestions.dedup();
     let network_use = crate::volumes::network_type(&project).map(|volume| {
-        let links_local_only = items.iter().any(|item: &ActivationItem| item.mode == "link");
+        let links_local_only = items
+            .iter()
+            .any(|item: &ActivationItem| item.mode == "link");
         if links_local_only {
             warnings.push(NETWORK_LINK_WARNING.into());
         }

@@ -4,6 +4,7 @@
 //! (independent review, verification of 8cbb1e8): nothing here starts a
 //! program or opens a network connection.
 use crate::output;
+use kinana_core::improvement::health::PendingState;
 use kinana_core::vault::Vault;
 use kinana_core::{Error, Result};
 
@@ -89,6 +90,53 @@ pub(crate) fn health(vault: &Vault, id: &str, with_text: bool, json: bool) -> Re
             .as_str()
             .unwrap_or_default()
     ));
+    if let Some(improvement) = &health.improvement {
+        match improvement.pending {
+            PendingState::None => {}
+            PendingState::Pending => {
+                text.push_str("\nImprovement: a proposal is waiting for review in the app")
+            }
+            PendingState::Stale => text.push_str(
+                "\nImprovement: the waiting proposal was made for an earlier version of the skill",
+            ),
+            PendingState::Unreadable => {
+                text.push_str("\nImprovement: the waiting proposals cannot be read")
+            }
+        }
+        if let Some(last) = &improvement.last_round {
+            text.push_str(&format!(
+                "\nImprovement: {} round(s), last approved {}",
+                improvement.rounds, last.approved_at
+            ));
+        }
+        if let Some(gone) = &improvement.no_longer_applies {
+            text.push_str(&format!(
+                "\n{}: round {}, replacement {} ({})",
+                gone.code,
+                gone.round + 1,
+                gone.edit + 1,
+                json_value(&gone.reason)?.as_str().unwrap_or_default()
+            ));
+        }
+        if let Some(follow) = &improvement.follow_up {
+            for (label, window) in [("before", &follow.before), ("after", &follow.after)] {
+                text.push_str(&format!(
+                    "\nReports {label} approval: {} (failed {}, partial {}, worked {})",
+                    window.total, window.failed, window.partial, window.worked
+                ));
+            }
+            if follow.worse {
+                text.push_str("\nMore failed or partial reports after approval than before");
+            }
+            for copy in &follow.stale_copies {
+                text.push_str(&format!(
+                    "\nCopy not activated again since: {} in {}",
+                    copy.agent,
+                    kinana_core::names::visible(&copy.project.to_string_lossy())
+                ));
+            }
+        }
+    }
     output::emit(&health, json, &text)
 }
 

@@ -18,7 +18,10 @@ fn run(sandbox: &Sandbox, network: &[&Path], args: &[&str]) -> (i32, Value) {
         .env_remove("KINANA_TEST_NETWORK_FAULT")
         .env_remove("KINANA_TEST_NETWORK_RACE");
     if !network.is_empty() {
-        command.env("KINANA_TEST_NETWORK_VOLUME", std::env::join_paths(network).unwrap());
+        command.env(
+            "KINANA_TEST_NETWORK_VOLUME",
+            std::env::join_paths(network).unwrap(),
+        );
     }
     let output = command
         .arg("--vault")
@@ -79,17 +82,40 @@ fn p1a_consent_is_not_recorded_when_the_command_is_refused() {
     let path = network_project.to_str().unwrap();
     let net = [sandbox.vault.as_path(), network_project.as_path()];
     for mode in ["copy", "link"] {
-        let args = ["use", &id, "--project", path, "--agent", "claude", "--mode", mode, "--accept-network-project"];
+        let args = [
+            "use",
+            &id,
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            mode,
+            "--accept-network-project",
+        ];
         let (code, value) = run(&sandbox, &net, &args);
         assert_eq!(code, 2, "{args:?}: {value}");
-        assert_eq!(value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED", "{value}");
+        assert_eq!(
+            value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED",
+            "{value}"
+        );
         assert!(!consented(&sandbox, &network_project), "{args:?}");
     }
     // A command that succeeds records it.
     let (code, value) = run(
         &sandbox,
         &[network_project.as_path()],
-        &["use", &id, "--project", path, "--agent", "claude", "--mode", "copy", "--accept-network-project"],
+        &[
+            "use",
+            &id,
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+            "--accept-network-project",
+        ],
     );
     assert_eq!(code, 0, "{value}");
     assert!(consented(&sandbox, &network_project));
@@ -110,7 +136,17 @@ fn p1b_unuse_is_refused_with_the_vault_on_a_network_volume() {
     let (code, value) = run(
         &sandbox,
         &[network_project.as_path()],
-        &["use", &id, "--project", path, "--agent", "claude", "--mode", "copy", "--accept-network-project"],
+        &[
+            "use",
+            &id,
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+            "--accept-network-project",
+        ],
     );
     assert_eq!(code, 0, "{value}");
     let target = network_project.join(".claude/skills/probe-b");
@@ -123,13 +159,23 @@ fn p1b_unuse_is_refused_with_the_vault_on_a_network_volume() {
     ] {
         let (code, value) = run(&sandbox, &net, &args);
         assert_eq!(code, 2, "{args:?}: {value}");
-        assert_eq!(value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED", "{value}");
+        assert_eq!(
+            value["error"]["code"], "NETWORK_VOLUME_UNSUPPORTED",
+            "{value}"
+        );
         let message = value["error"]["message"].as_str().unwrap();
-        assert!(message.contains(sandbox.vault.to_str().unwrap()), "{message}");
+        assert!(
+            message.contains(sandbox.vault.to_str().unwrap()),
+            "{message}"
+        );
         assert!(target.is_dir(), "{args:?}");
     }
     // Back on this Mac's disk, it runs.
-    let (code, value) = run(&sandbox, &[network_project.as_path()], &["unuse", &id, "--project", path]);
+    let (code, value) = run(
+        &sandbox,
+        &[network_project.as_path()],
+        &["unuse", &id, "--project", path],
+    );
     assert_eq!(code, 0, "{value}");
     assert!(!target.exists());
 }
@@ -161,7 +207,14 @@ fn use_with_race(
         .arg("--vault")
         .arg(&sandbox.vault)
         .arg("--json")
-        .args(["use", id, "--project", project.to_str().unwrap(), "--agent", "claude"])
+        .args([
+            "use",
+            id,
+            "--project",
+            project.to_str().unwrap(),
+            "--agent",
+            "claude",
+        ])
         .args(["--mode", mode, "--accept-network-project"])
         .output()
         .unwrap();
@@ -192,10 +245,19 @@ fn i3_a_race_at_publication_on_a_network_volume_is_refused() {
             let id = add(&sandbox, "probe-race");
             let network_project = project(&sandbox, "network-project");
             let outside = project(&sandbox, "outside");
-            let (code, value) =
-                use_with_race(&sandbox, &id, &network_project, mode, (race, None), &outside);
+            let (code, value) = use_with_race(
+                &sandbox,
+                &id,
+                &network_project,
+                mode,
+                (race, None),
+                &outside,
+            );
             assert_ne!(code, 0, "{mode} {race}: {value}");
-            assert_eq!(value["error"]["code"], "ACTIVATION_CONFLICT", "{mode} {race}: {value}");
+            assert_eq!(
+                value["error"]["code"], "ACTIVATION_CONFLICT",
+                "{mode} {race}: {value}"
+            );
             let target = network_project.join(".claude/skills/probe-race");
             if race == "target" {
                 assert_eq!(
@@ -232,9 +294,14 @@ fn i3_a_file_put_at_the_lock_file_during_publication_is_kept() {
         let race = ("target", Some(".kinana.lock"));
         let (code, value) = use_with_race(&sandbox, &id, &network_project, mode, race, &outside);
         assert_ne!(code, 0, "{mode}: {value}");
-        assert_eq!(value["error"]["code"], "ACTIVATION_CONFLICT", "{mode}: {value}");
         assert_eq!(
-            fs::read_to_string(network_project.join(".kinana.lock")).ok().as_deref(),
+            value["error"]["code"], "ACTIVATION_CONFLICT",
+            "{mode}: {value}"
+        );
+        assert_eq!(
+            fs::read_to_string(network_project.join(".kinana.lock"))
+                .ok()
+                .as_deref(),
             Some("written by another program\n"),
             "{mode}: {value}"
         );
@@ -282,7 +349,13 @@ fn n5_a_rollback_removal_does_not_follow_a_folder_replaced_by_a_link() {
             .arg(&sandbox.vault)
             .arg("--json")
             .args(["use", &id, "--project", network_project.to_str().unwrap()])
-            .args(["--agent", "claude", "--mode", mode, "--accept-network-project"])
+            .args([
+                "--agent",
+                "claude",
+                "--mode",
+                mode,
+                "--accept-network-project",
+            ])
             .output()
             .unwrap();
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -307,7 +380,11 @@ fn n5_a_rollback_removal_does_not_follow_a_folder_replaced_by_a_link() {
                 "{mode}: removed outside the project: {value}"
             );
         }
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), before, "{mode}: {value}");
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            before,
+            "{mode}: {value}"
+        );
     }
 }
 
@@ -350,7 +427,13 @@ fn n5_b_cleanup_removal_does_not_follow_a_staging_folder_replaced_by_a_link() {
             .arg(&sandbox.vault)
             .arg("--json")
             .args(["use", &id, "--project", network_project.to_str().unwrap()])
-            .args(["--agent", "claude", "--mode", mode, "--accept-network-project"])
+            .args([
+                "--agent",
+                "claude",
+                "--mode",
+                mode,
+                "--accept-network-project",
+            ])
             .output()
             .unwrap();
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -367,9 +450,15 @@ fn n5_b_cleanup_removal_does_not_follow_a_staging_folder_replaced_by_a_link() {
             .iter()
             .find(|name| name.starts_with(".skillsbox-activation-") && !name.ends_with(".moved"))
             .unwrap_or_else(|| panic!("{mode}: no staging: {names:?} {value}"));
-        assert!(names.contains(&format!("{staging}.moved")), "{mode}: {names:?} {value}");
         assert!(
-            fs::symlink_metadata(skills.join(staging)).unwrap().file_type().is_symlink(),
+            names.contains(&format!("{staging}.moved")),
+            "{mode}: {names:?} {value}"
+        );
+        assert!(
+            fs::symlink_metadata(skills.join(staging))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
             "{mode}: the race ran: {value}"
         );
         if mode == "copy" {
@@ -385,7 +474,11 @@ fn n5_b_cleanup_removal_does_not_follow_a_staging_folder_replaced_by_a_link() {
                 "{mode}: removed outside the project: {value}"
             );
         }
-        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{mode}: {value}");
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            1,
+            "{mode}: {value}"
+        );
     }
 }
 
@@ -420,12 +513,21 @@ fn n4_without_hard_links_a_file_already_at_the_target_is_not_replaced() {
                 .arg(&sandbox.vault)
                 .arg("--json")
                 .args(["use", &id, "--project", network_project.to_str().unwrap()])
-                .args(["--agent", "claude", "--mode", mode, "--accept-network-project"])
+                .args([
+                    "--agent",
+                    "claude",
+                    "--mode",
+                    mode,
+                    "--accept-network-project",
+                ])
                 .output()
                 .unwrap();
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_ne!(output.status.code(), Some(0), "{name} {mode}: {value}");
-            assert_eq!(value["error"]["code"], "ACTIVATION_CONFLICT", "{name} {mode}: {value}");
+            assert_eq!(
+                value["error"]["code"], "ACTIVATION_CONFLICT",
+                "{name} {mode}: {value}"
+            );
             let target = if name == ".kinana.lock" {
                 network_project.join(".kinana.lock")
             } else {
@@ -452,12 +554,21 @@ fn n4_without_hard_links_a_file_already_at_the_target_is_not_replaced() {
                 .arg(&sandbox.vault)
                 .arg("--json")
                 .args(["use", &id, "--project", network_project.to_str().unwrap()])
-                .args(["--agent", "claude", "--mode", mode, "--accept-network-project"])
+                .args([
+                    "--agent",
+                    "claude",
+                    "--mode",
+                    mode,
+                    "--accept-network-project",
+                ])
                 .output()
                 .unwrap();
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{name} {mode}: {value}");
-            assert!(network_project.join(".kinana.lock").is_file(), "{name} {mode}");
+            assert!(
+                network_project.join(".kinana.lock").is_file(),
+                "{name} {mode}"
+            );
         }
     }
 }
@@ -514,7 +625,13 @@ fn n5_c_cleanup_of_a_partial_file_does_not_follow_a_folder_replaced_by_a_link() 
         .arg(&sandbox.vault)
         .arg("--json")
         .args(["use", &id, "--project", network_project.to_str().unwrap()])
-        .args(["--agent", "claude", "--mode", "copy", "--accept-network-project"])
+        .args([
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+            "--accept-network-project",
+        ])
         .output()
         .unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -526,7 +643,10 @@ fn n5_c_cleanup_of_a_partial_file_does_not_follow_a_folder_replaced_by_a_link() 
     let stage = network_project.join(".claude/skills").join(&staging);
     assert!(stage.join("new.moved").is_dir(), "{value}");
     assert!(
-        fs::symlink_metadata(stage.join("new")).unwrap().file_type().is_symlink(),
+        fs::symlink_metadata(stage.join("new"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
         "the race ran: {value}"
     );
     assert_eq!(
@@ -557,7 +677,17 @@ fn n5_d_cleanup_of_old_does_not_follow_a_staging_folder_replaced_by_a_link() {
     let (code, value) = run(
         &sandbox,
         &[&network_project],
-        &["use", &first, "--project", path, "--agent", "claude", "--mode", "copy", "--accept-network-project"],
+        &[
+            "use",
+            &first,
+            "--project",
+            path,
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+            "--accept-network-project",
+        ],
     );
     assert_eq!(code, 0, "{value}");
     let lock = fs::read(network_project.join(".kinana.lock")).unwrap();
@@ -578,7 +708,13 @@ fn n5_d_cleanup_of_old_does_not_follow_a_staging_folder_replaced_by_a_link() {
         .arg(&sandbox.vault)
         .arg("--json")
         .args(["use", &second, "--project", path])
-        .args(["--agent", "claude", "--mode", "copy", "--accept-network-project"])
+        .args([
+            "--agent",
+            "claude",
+            "--mode",
+            "copy",
+            "--accept-network-project",
+        ])
         .output()
         .unwrap();
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -588,7 +724,10 @@ fn n5_d_cleanup_of_old_does_not_follow_a_staging_folder_replaced_by_a_link() {
     let (_, staging) = raced_staging(&network_project, &value);
     let skills = network_project.join(".claude/skills");
     assert!(
-        fs::symlink_metadata(skills.join(&staging)).unwrap().file_type().is_symlink(),
+        fs::symlink_metadata(skills.join(&staging))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
         "the race ran: {value}"
     );
     assert_eq!(
@@ -602,5 +741,9 @@ fn n5_d_cleanup_of_old_does_not_follow_a_staging_folder_replaced_by_a_link() {
         None,
         "the old lock was removed from the real staging folder: {value}"
     );
-    assert_ne!(fs::read(network_project.join(".kinana.lock")).unwrap(), lock, "{value}");
+    assert_ne!(
+        fs::read(network_project.join(".kinana.lock")).unwrap(),
+        lock,
+        "{value}"
+    );
 }

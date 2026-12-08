@@ -624,7 +624,10 @@ fn check_equal_cost_prompt_edits(
 /// What binds the text a desktop confirmation sends: direct Pi's token, or
 /// the prompt digest of a Claude or `auto` run (03).
 fn prompt_binding(estimate: kinana_core::TokenEstimate) -> Option<String> {
-    estimate.direct_pi.map(|pi| pi.token).or(estimate.prompt_digest)
+    estimate
+        .direct_pi
+        .map(|pi| pi.token)
+        .or(estimate.prompt_digest)
 }
 
 /// 03 (owner, 2026-12-02): the desktop confirmation of a Claude or `auto`
@@ -729,7 +732,8 @@ fn a_claude_or_auto_desktop_confirmation_binds_the_text_sent_and_the_approval_se
             serde_json::from_value(shown["estimated_tokens"].clone()).unwrap();
         assert_eq!(estimate, preview.estimated_tokens, "{agent}");
         let before = started();
-        let start = || classify::classify_confirmed(&vault, &options, &estimate, &Default::default());
+        let start =
+            || classify::classify_confirmed(&vault, &options, &estimate, &Default::default());
         // Peer names and descriptions, allowed values and the guide.
         check_equal_cost_prompt_edits(&vault, &options, &estimate, &root);
         // The skill's own text, at the same cost.
@@ -1062,8 +1066,16 @@ fn known_pi_errors_stop_with_fixed_codes_and_no_raw_text() {
 #[test]
 fn a_known_pi_error_keeps_its_code_when_pi_exits_nonzero() {
     for (mode, stopped, provider) in [
-        ("login_error_exit1", "AGENT_NOT_LOGGED_IN", "AGENT_NOT_LOGGED_IN"),
-        ("usage_error_exit1", "AGENT_USAGE_LIMIT", "AGENT_USAGE_LIMIT"),
+        (
+            "login_error_exit1",
+            "AGENT_NOT_LOGGED_IN",
+            "AGENT_NOT_LOGGED_IN",
+        ),
+        (
+            "usage_error_exit1",
+            "AGENT_USAGE_LIMIT",
+            "AGENT_USAGE_LIMIT",
+        ),
         (
             "unknown_error_exit1",
             "AGENT_PI_UNAVAILABLE",
@@ -1432,7 +1444,10 @@ fn a_skill_past_pi_s_output_limit_is_skipped_and_the_batch_goes_on() {
     assert_eq!(
         items
             .iter()
-            .map(|i| (i["id"].as_str().unwrap(), i["classified_by"].as_str().unwrap()))
+            .map(|i| (
+                i["id"].as_str().unwrap(),
+                i["classified_by"].as_str().unwrap()
+            ))
             .collect::<Vec<_>>(),
         [("alpha", "pi"), ("ui", "pi")]
     );
@@ -1450,7 +1465,10 @@ fn a_skill_past_pi_s_output_limit_is_skipped_and_the_batch_goes_on() {
     }
     // The text report names it too.
     let text = f.stdout(&["classify", "flood", "--agent", "pi"]);
-    assert!(text.contains("Skipped flood (pi: AGENT_OUTPUT_LIMIT, 1 attempts)"), "{text}");
+    assert!(
+        text.contains("Skipped flood (pi: AGENT_OUTPUT_LIMIT, 1 attempts)"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1528,33 +1546,89 @@ fn auto_uses_claude_then_pi_then_stops_and_asks() {
     assert_eq!(snapshot(&f.s.vault), before);
 }
 
-/// Item 22 (owner, 2026-12-02): the time limit is per skill, not per
-/// provider. Under `auto`, Pi gets only what Claude left of the skill's
-/// budget (shortened to 5 s here; 120 s in a release build). With its own
-/// budget, Pi's 3-second answer would fit.
+/// Item 22 (owner, 2026-12-02), without a timed race (owner, 2026-12-06,
+/// item 4): the time limit is per skill, not per provider. Claude's
+/// capability probe never ends, so Kinana stops it at the skill's deadline
+/// (2 s here; 120 s in a release build) and `auto` moves on to Pi with
+/// nothing left: Pi is not started, not even for its version, whatever the
+/// machine's load. With a time limit of its own, Pi would answer (`ok`).
+/// The case where Pi starts with what is left is timed, in the perf suite
+/// below.
 #[test]
-fn auto_gives_pi_only_what_is_left_of_the_skill_s_time_limit() {
+fn auto_gives_pi_nothing_when_claude_used_the_whole_time_limit() {
     let f = Fixture::new(true);
-    // Claude takes 2 s to fail its capability probe, a provider failure,
-    // so `auto` moves on to Pi for the same skill.
     write_script(
         &f.bin.join("claude"),
-        "#!/bin/sh\n[ \"$1\" = --help ] && /bin/sleep 2\nexit 1\n",
+        "#!/bin/sh\n[ \"$1\" = --help ] && exec /bin/sleep 60\nexit 1\n",
     );
-    f.pi("slow");
-    let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("5000"))];
-    let token = f.run_with(&["classify", "ui", "--dry-run"], &limit).1["pi_confirmation"]
-        ["token"]
+    f.pi("ok");
+    let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("2000"))];
+    let token = f.run_with(&["classify", "ui", "--dry-run"], &limit).1["pi_confirmation"]["token"]
         .as_str()
         .unwrap()
         .to_owned();
+    let before = snapshot(&f.s.vault);
     let (code, report) = f.run_with(&["classify", "ui", "--confirm", &token], &limit);
     assert_eq!(code, Some(2), "{report}");
     let stopped = &report["stopped"];
     assert_eq!(stopped["reason_code"], "AGENT_AUTO_UNAVAILABLE", "{report}");
-    assert_eq!(stopped["providers"][0]["reason_code"], "AGENT_CAPABILITY_UNPROVEN");
-    assert_eq!(stopped["providers"][1]["reason_code"], "AGENT_TIMEOUT", "{report}");
-    assert_eq!(f.prompts(), 1, "Pi was started with what was left");
+    assert_eq!(
+        stopped["providers"][0]["reason_code"],
+        "AGENT_CAPABILITY_UNPROVEN"
+    );
+    assert_eq!(
+        stopped["providers"][1]["reason_code"], "AGENT_CAPABILITY_UNPROVEN",
+        "{report}"
+    );
+    let message = stopped["message"].as_str().unwrap();
+    assert!(
+        message.contains("pi: AGENT_CAPABILITY_UNPROVEN: Pi did not report its version"),
+        "{message}"
+    );
+    assert!(f.calls().is_empty(), "Pi was started: {:?}", f.calls());
+    assert_eq!(snapshot(&f.s.vault), before, "nothing is saved");
+}
+
+/// Timed, so outside the merge checks (owner, 2026-12-06, item 4). Run with
+/// `scripts/test-without-agents.sh cargo test -p kinana --features perf perf::`
+#[cfg(feature = "perf")]
+mod perf {
+    use super::*;
+
+    /// Item 22 (owner, 2026-12-02): the time limit is per skill, not per
+    /// provider. Under `auto`, Pi gets only what Claude left of the skill's
+    /// budget (shortened to 5 s here; 120 s in a release build). With its own
+    /// budget, Pi's 3-second answer would fit.
+    #[test]
+    fn auto_gives_pi_only_what_is_left_of_the_skill_s_time_limit() {
+        let f = Fixture::new(true);
+        // Claude takes 2 s to fail its capability probe, a provider failure,
+        // so `auto` moves on to Pi for the same skill.
+        write_script(
+            &f.bin.join("claude"),
+            "#!/bin/sh\n[ \"$1\" = --help ] && /bin/sleep 2\nexit 1\n",
+        );
+        f.pi("slow");
+        let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("5000"))];
+        let token =
+            f.run_with(&["classify", "ui", "--dry-run"], &limit).1["pi_confirmation"]["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let (code, report) = f.run_with(&["classify", "ui", "--confirm", &token], &limit);
+        assert_eq!(code, Some(2), "{report}");
+        let stopped = &report["stopped"];
+        assert_eq!(stopped["reason_code"], "AGENT_AUTO_UNAVAILABLE", "{report}");
+        assert_eq!(
+            stopped["providers"][0]["reason_code"],
+            "AGENT_CAPABILITY_UNPROVEN"
+        );
+        assert_eq!(
+            stopped["providers"][1]["reason_code"], "AGENT_TIMEOUT",
+            "{report}"
+        );
+        assert_eq!(f.prompts(), 1, "Pi was started with what was left");
+    }
 }
 
 /// Owner, 2026-11-18: before `auto` makes its first Pi call, the user
@@ -1856,7 +1930,10 @@ fn item02_cli_confirm_with_the_stop_token_resumes_through_pi_without_starting_cl
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| (item["id"].as_str().unwrap(), item["classified_by"].as_str().unwrap()))
+            .map(|item| (
+                item["id"].as_str().unwrap(),
+                item["classified_by"].as_str().unwrap()
+            ))
             .collect::<Vec<_>>(),
         [("ui", "pi"), ("zz", "pi")]
     );
@@ -1874,17 +1951,24 @@ fn item02_negative_the_preview_token_names_auto_and_still_starts_claude_first() 
     let started = two_skills_with_claude_recorded(&f);
     let (code, preview) = f.run(&["classify", "ui", "zz", "--dry-run"]);
     assert_eq!(code, Some(0), "{preview}");
-    let token = preview["pi_confirmation"]["token"].as_str().unwrap().to_owned();
+    let token = preview["pi_confirmation"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(token.starts_with("pc3.auto."), "{token}");
     let (code, stop) = f.run(&["classify", "ui", "zz", "--yes"]);
     assert_eq!(code, Some(2), "{stop}");
-    let renamed = stop["pi_confirmation"]["token"]
-        .as_str()
-        .unwrap()
-        .replacen("pc3.pi.", "pc3.auto.", 1);
+    let renamed =
+        stop["pi_confirmation"]["token"]
+            .as_str()
+            .unwrap()
+            .replacen("pc3.pi.", "pc3.auto.", 1);
     let (code, refused) = f.run(&["classify", "ui", "zz", "--yes", "--confirm", &renamed]);
     assert_eq!(code, Some(2), "{refused}");
-    assert_eq!(refused["error"]["code"], "PI_CONFIRMATION_CHANGED", "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "PI_CONFIRMATION_CHANGED",
+        "{refused}"
+    );
     assert!(f.calls().is_empty());
     record_claude_starts(&f, &started);
     let (code, report) = f.run(&["classify", "ui", "zz", "--yes", "--confirm", &token]);

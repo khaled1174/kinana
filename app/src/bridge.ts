@@ -8,11 +8,11 @@ export type Bootstrap = {version:string;agents:Agent[];home:string;vault:string;
 export type Source = {kind:string;url:string|null;subpath:string|null;commit:string|null;tracking_ref?:string;tracking_kind?:string;found_in:string[]};
 export type Skill = {id:string;pinned:boolean;name:string;description:string;category:string;stack:string[];stage:string[];when_to_use:string;audit_level:string;content_hash:string;added_at:string;role:string;source:Source;tags:string[]};
 export type Proposal = {category_reason?:string;category:string;stack?:string[];stage?:string[];role:string;when_to_use:string;when_not:string;improved_description:string;tags:string[];overlaps_with:string[];confidence:number};
-export type Metadata = {classification_context?:{prompt_version:number;category_reason:string};id:string;pinned:boolean;classification:{category:string;stack?:string[];stage?:string[];tags:string[];role:string;when_to_use:string;when_not:string;classified_by:string};description:{original:string;improved:string|null;active:string;approved_at:string|null};audit:Audit;proposal_source_changed?:boolean;proposal?:Proposal};
+export type Metadata = {classification_context?:{prompt_version:number;category_reason:string};id:string;pinned:boolean;classification:{category:string;stack?:string[];stage?:string[];tags:string[];role:string;when_to_use:string;when_not:string;classified_by:string};description:{original:string;improved:string|null;active:string;approved_at:string|null};audit:Audit;proposal_source_changed?:boolean;proposal?:Proposal;improvement?:{rounds:{approved_at:string;source_hash:string;before:string;after:string;evidence?:string[];edits:{old:string;new:string}[]}[]}};
 export type Filter = {query:string;category:string|null;stack?:string|null;stage?:string|null;audit:string|null;agent:string|null;state:string|null;pinned:boolean};
 export const emptyFilter:Filter={query:"",category:null,audit:null,agent:null,state:null,pinned:false};
 export type Catalog = {vault:string;categories:string[];stacks:string[];stages:string[];total:number;items:{skill:Skill;state:string;classified_by:string;auto_approved_unreviewed?:boolean}[];warnings:string[];diagnostic_codes?:string[]};
-export type Detail = {description_support?:SentenceSupport[];auto_approved_unreviewed?:boolean;skipped_classification?:{agent:string;reason_code:string;skipped_at:string};classification_history_unavailable?:boolean;frontmatter:string;markdown_body:string;detail:{skill:Skill;metadata:Metadata;raw_skill_md:string;locations:string[];variants:{path:string;content_hash:string|null;status:string}[]};projects:string[];warnings:string[];diagnostic_codes?:string[]};
+export type Detail = {description_support?:SentenceSupport[];description_accept_blocked?:{reason_code:string;linked_projects:string[]};auto_approved_unreviewed?:boolean;skipped_classification?:{agent:string;reason_code:string;skipped_at:string};classification_history_unavailable?:boolean;frontmatter:string;markdown_body:string;detail:{skill:Skill;metadata:Metadata;raw_skill_md:string;locations:string[];variants:{path:string;content_hash:string|null;status:string}[]};projects:string[];warnings:string[];diagnostic_codes?:string[]};
 export type Bundle = {name:string;title:string;agents:string[];skills:{id:string;role:string;group?:string;audit_level?:string}[];risky_members?:number};
 export type Groups = {candidates:{skill_ids:string[];category:string|null;reasons:string[];reason_code?:string}[];warnings:string[];diagnostic_codes?:string[]};
 export type ImportReport = {source:string;dry_run:boolean;requires_preparation:boolean;items:{id:string|null;name:string|null;path:string;status:string;content_hash:string|null;review_token:string|null;description?:string|null;audit:Audit;selected:boolean;error:string|null;reason_code?:string|null}[];imported:string[];duplicates:string[];variants:string[];committed:boolean;warnings:string[];diagnostic_codes?:string[]};
@@ -43,7 +43,7 @@ export type EvalsState = {status:"absent"}|{status:"valid";count:number;items:{i
 export type EvalGuideState = {status:"absent"}|{status:"present";bytes:number;lines:number;substantive:boolean;sections:{questions:number;behaviors:number;negatives:number;notes:number}}|{status:"invalid";reason_code:string};
 export type HealthLevel = {project:string;agent:HealthAgent;level:number};
 export type HealthItem = {id:string;agent:HealthAgent;project:string;received_at:string;outcome:"failed"|"partial"|"worked";same_skill_version:boolean;withheld:string[];tried?:string|null;expected?:string|null;happened?:string|null;fix?:string|null};
-export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState;eval_guide:EvalGuideState};
+export type SkillHealth = {skill_id:string;skill_digest:string;levels:HealthLevel[];reports:{total:number;by_outcome:{failed:number;partial:number;worked:number};retention_days:number;items:HealthItem[]};agent_load:AgentLoad[];evals:EvalsState;eval_guide:EvalGuideState;improvement?:HealthImprovement};
 export type HealthLevelReport = {project:string;agent:HealthAgent;level:number;changed:boolean;removed_reports:number};
 export type HealthOffPreview = {project:string;agent:HealthAgent;level:number;reports:number;confirmation:string};
 // 0.7 level 1, option B: Kinana's block in the project's CLAUDE.local.md.
@@ -146,10 +146,46 @@ export const settingsApi={
 export type SourceStatus={id:string;status:string;reason_code:string;repository:string|null;reference:string|null;tracking_kind:string|null;old_commit:string|null;new_commit:string|null;content_changed:boolean|null;error:CoreError|null};
 export type OutdatedReport={items:SourceStatus[];groups_fetched:number;complete:boolean};
 export type SourceFileInfo={kind:string;mode:number;bytes:number;content_hash:string|null};
-export type SourceUpdateReport={id:string;repository:string;reference:string;tracking_kind:string;old_commit:string;new_commit:string;status:string;old_content_hash:string;new_content_hash:string;files:{path:string;change:string;old:SourceFileInfo|null;new:SourceFileInfo|null;unified_diff:string|null;truncated:boolean}[];old_audit:Audit;new_audit:Audit;warnings:{reason_code:string;old_description:string|null;new_description:string|null}[];preview_token:string;dry_run:boolean;requires_confirmation:boolean;changed:boolean;committed:boolean;diff_byte_limit:number;omitted_files:number};
+export type SourceUpdateReport={id:string;repository:string;reference:string;tracking_kind:string;old_commit:string;new_commit:string;status:string;old_content_hash:string;new_content_hash:string;files:{path:string;change:string;old:SourceFileInfo|null;new:SourceFileInfo|null;unified_diff:string|null;truncated:boolean}[];old_audit:Audit;new_audit:Audit;warnings:{reason_code:string;old_description:string|null;new_description:string|null;improvement?:{round:number;index:number;reason:string}}[];preview_token:string;dry_run:boolean;requires_confirmation:boolean;changed:boolean;committed:boolean;diff_byte_limit:number;omitted_files:number};
 export type SourceUpdateOptions={id:string;reference?:string;confirm?:string;allow_risky?:boolean;dry_run?:boolean};
 export const sourceApi={
  start:(id:string,request:{action:"check"}|{action:"update";options:SourceUpdateOptions})=>invoke<void>("start_sources",{id,request}),
  status:(id:string)=>invoke<{done:boolean;committing:boolean;stage:string;report:OutdatedReport|SourceUpdateReport|null;error:CoreError|null}>("sources_status",{id}),
  cancel:(id:string)=>invoke<boolean>("cancel_sources",{id}),
+};
+// 0.9 «اقترح تحسينًا» (SPEC «0.9 — اقترح تحسينًا»; proposal §3.2–§3.8,
+// §4 and §7): the app's own commands, outside the CLI contract. Everything
+// from the agent (the reply, the quotes, the summary) is data, shown raw.
+export type ImprovementProvider = "claude"|"pi";
+export type ImprovementEvidence = {kind:"report";report_id:string;field:"tried"|"expected"|"happened"|"fix";quote:string}|{kind:"rule";rule:string};
+export type ImprovementTarget = {kind:"edit";index:number}|{kind:"description"}|{kind:"reply"};
+export type ImprovementEvidenceCheck = {target:ImprovementTarget;evidence:ImprovementEvidence|null;verified:boolean;reason_code?:string;quote?:string;report?:{agent:string;project:string;received_at:string;outcome:string};rule?:AgentLoadFinding};
+export type ImprovementProblem = {target:ImprovementTarget;code:string;reason:string};
+export type ImprovementReply = {edits:{old:string;new:string;evidence:ImprovementEvidence[]}[];description:{new:string;evidence:ImprovementEvidence[]}|null;summary:string};
+export type AuditComparison = {before:Audit;after:Audit;worse:boolean;level_raised:boolean;worse_findings:Audit["details"];worse_omitted?:number};
+export type ImprovementSentence = {sentence:string;supported:boolean;reason_code?:string;hints?:string[]};
+export type ImprovementChecked = {id:string;reply:ImprovementReply;approvable:boolean;problems:ImprovementProblem[];evidence:ImprovementEvidenceCheck[];ignored_evidence:number;diff:string|null;changed_lines:number|null;after:string|null;proposed:string|null;audit:AuditComparison|null;agent_load_before:AgentLoad[];agent_load_after:AgentLoad[]|null;description:{active:string;new:string;sentences:ImprovementSentence[];dropped:ImprovementSentence[]}|null;state:{meta:string;content_hash:string;skill_md:string;description:string};checked_at:string};
+export type ImprovementEstimate = {id:string;provider:ImprovementProvider;model:string;variable_tokens:number;fixed_tokens:number;total_input_tokens:number;retry_limit_input_tokens:number;preliminary:boolean;calibrated:boolean;rules:string[];reports:string[];replaces_pending:boolean;skill_md:string;prompt_digest:string;token:string};
+export type ImprovementPending = {provider:ImprovementProvider;model:string|null;created_at:string;checked:ImprovementChecked};
+export type ImprovementRan = {provider:ImprovementProvider;attempts:number;reason_code:string|null;warnings:string[];searched_locations:string[];pending:ImprovementPending|null;replaced:boolean};
+export type ProjectUse = {project:string;agent:string};
+export type ImprovementPreview = {id:string;provider:ImprovementProvider;model:string|null;created_at:string;checked:ImprovementChecked;projects:{linked:ProjectUse[];copied:ProjectUse[]};worse:boolean;preview_token:string|null;new_words:ImprovementPiece[][]};
+/** A piece of a replacement's `new`: `new` when SKILL.md lacks the word (owner, 2026-12-07; for the eye only). */
+export type ImprovementPiece = {text:string;new:boolean};
+export type ImprovementApplyReport = {id:string;changed:boolean;committed:boolean;commit:string|null;description_changed:boolean;warnings:string[]};
+export type GitLogEntry = {commit:string;subject:string;time:string};
+export type ImprovementRevertPreview = {id:string;apply_commit:GitLogEntry;reason_code:string|null;changed:{path:string;commits:GitLogEntry[]}[];preview_token:string|null;meta_now:string;meta_after:string;built_now:string;built_after:string;linked_projects?:string[];built_diff:string|null;meta_diff:string|null;diff_line_limit:number};
+export type ImprovementRevertReport = {id:string;reverted_commit:string;commit:string;committed:boolean;warnings:string[]};
+export type FollowWindow = {from:string;to:string;total:number;failed:number;partial:number;worked:number};
+export type FollowUp = {approved_at:string;window_seconds:number;before:FollowWindow;after:FollowWindow;worse:boolean;stale_copies:ProjectUse[]};
+export type HealthImprovement = {pending:"none"|"pending"|"stale"|"unreadable";rounds:number;last_round?:{approved_at:string;evidence:string[]};applies?:boolean;no_longer_applies?:{code:string;round:number;edit:number;reason:string};follow_up?:FollowUp};
+export const improvementApi = {
+ estimate:(id:string,provider:ImprovementProvider)=>invoke<ImprovementEstimate>("improvement_estimate",{id,provider}),
+ run:(id:string,provider:ImprovementProvider,token:string)=>invoke<ImprovementRan>("improvement_run",{id,provider,token}),
+ cancel:()=>invoke<boolean>("improvement_cancel"),
+ preview:(id:string)=>invoke<ImprovementPreview>("improvement_preview",{id}),
+ apply:(id:string,token:string,confirmWorse:boolean)=>invoke<ImprovementApplyReport>("improvement_apply",{id,token,confirmWorse}),
+ discard:(id:string)=>invoke<boolean>("improvement_discard",{id}),
+ revertPreview:(id:string)=>invoke<ImprovementRevertPreview>("improvement_revert_preview",{id}),
+ revert:(id:string,token:string)=>invoke<ImprovementRevertReport>("improvement_revert",{id,token}),
 };

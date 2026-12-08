@@ -58,7 +58,12 @@ fn use_mode(mode: &Option<String>, project: &std::path::Path) -> String {
 /// review of 0.8, P1-a: a refused command records nothing). The flag itself
 /// lets this one command write. A preview records nothing; a project on a
 /// local disk records nothing either.
-fn accept_network(vault: &Vault, project: &std::path::Path, accept: bool, preview: bool) -> Result<()> {
+fn accept_network(
+    vault: &Vault,
+    project: &std::path::Path,
+    accept: bool,
+    preview: bool,
+) -> Result<()> {
     if accept && !preview {
         kinana_core::network_projects::set(vault, project, true, false)?;
     }
@@ -552,7 +557,11 @@ fn run(args: &Args) -> Result<u8> {
                 "{}\nNetwork volume: {}\nConsent: {}{}",
                 report.project.display(),
                 report.volume.as_deref().unwrap_or("no"),
-                if report.consented { "given" } else { "not given" },
+                if report.consented {
+                    "given"
+                } else {
+                    "not given"
+                },
                 if report.changed && report.dry_run {
                     " (preview)"
                 } else {
@@ -637,7 +646,12 @@ fn run(args: &Args) -> Result<u8> {
                 },
                 kinana_core::index::IndexRead::AsBuilt,
             )?;
-            accept_network(&vault, project, *accept_network_project, args.dry_run || !*yes)?;
+            accept_network(
+                &vault,
+                project,
+                *accept_network_project,
+                args.dry_run || !*yes,
+            )?;
             let mut text = String::new();
             for candidate in &report.candidates {
                 text.push_str(&format!(
@@ -1002,7 +1016,10 @@ fn run(args: &Args) -> Result<u8> {
                 text.push_str("\nNew sentences:");
             }
             for sentence in new {
-                let file = sentence.file.as_deref().unwrap_or("a file outside the skill");
+                let file = sentence
+                    .file
+                    .as_deref()
+                    .unwrap_or("a file outside the skill");
                 if sentence.supported {
                     text.push_str(&format!("\n  supported: {}", sentence.sentence));
                     if let Some(quote) = &sentence.quote {
@@ -1191,7 +1208,8 @@ fn run(args: &Args) -> Result<u8> {
                 output::emit(&report, args.json, &bundle_text(&report))?;
             }
             BundleCommands::List => {
-                let report = kinana_core::bundles::views(&vault, kinana_core::bundles::list(&vault)?);
+                let report =
+                    kinana_core::bundles::views(&vault, kinana_core::bundles::list(&vault)?);
                 let text = report
                     .iter()
                     .map(|bundle| {
@@ -1199,7 +1217,8 @@ fn run(args: &Args) -> Result<u8> {
                             "{}\t{}\t{} skills ({} risky)",
                             bundle.name,
                             bundle.title,
-                            bundle.skills.len(), bundle.risky_members
+                            bundle.skills.len(),
+                            bundle.risky_members
                         )
                     })
                     .collect::<Vec<_>>()
@@ -1207,7 +1226,11 @@ fn run(args: &Args) -> Result<u8> {
                 output::emit(&report, args.json, &text)?;
             }
             BundleCommands::Show { name } => {
-                let report = kinana_core::bundles::views(&vault, vec![kinana_core::bundles::read(&vault, name)?]).remove(0);
+                let report = kinana_core::bundles::views(
+                    &vault,
+                    vec![kinana_core::bundles::read(&vault, name)?],
+                )
+                .remove(0);
                 let mut text = format!(
                     "{} — {}\nAgents: {}",
                     report.name,
@@ -1219,7 +1242,8 @@ fn run(args: &Args) -> Result<u8> {
                         "\n{}\t{}\t{}\t{}",
                         skill.member.id,
                         skill.member.role,
-                        skill.member.group.as_deref().unwrap_or(""), skill.audit_level
+                        skill.member.group.as_deref().unwrap_or(""),
+                        skill.audit_level
                     ));
                 }
                 output::emit(&report, args.json, &text)?;

@@ -6,6 +6,9 @@ import {sourceMessages} from "../source-i18n";
 import {reasonText} from "../reasons";
 import {PathView} from "./PathView";
 import {AuditDetails} from "./AuditDetails";
+import {DiffText} from "./DiffText";
+import {noLongerAppliesPlace} from "../lib/improvement";
+import {problemText} from "../improvement-i18n";
 import {Button} from "./ui/button";
 import {Input} from "./ui/input";
 import {Checkbox} from "./ui/checkbox";
@@ -43,10 +46,10 @@ export function SourceUpdateDialog({id,t,onClose,onSaved}:{id:string;t:Text;onCl
   <div className="source-reference"><label>{p.reference}<Input data-testid="source-reference" value={reference} onChange={e=>{setReference(e.target.value);setReport(null);setAllowRisky(false);}} placeholder={p.referenceHint} disabled={busy} dir="ltr"/></label><Button variant="outline" data-testid="preview-source-update" disabled={busy} onClick={preview}>{p.preview}</Button></div>
   {busy&&<div role="status"><p>{committing?p.committing:p.fetching}</p><Progress aria-label={t.progress}/></div>}
   {report&&<div className="source-update-preview" data-testid="source-update-preview"><PathView path={report.repository}/><p><bdi dir="ltr">{report.tracking_kind} / {report.reference}</bdi></p><dl><dt>{p.oldCommit}</dt><dd><bdi dir="ltr">{report.old_commit}</bdi></dd><dt>{p.newCommit}</dt><dd><bdi dir="ltr">{report.new_commit}</bdi></dd></dl>
-   {report.warnings.map((warning,i)=><section className="source-warning" key={i} data-testid="source-update-warning"><strong>{reasonText(warning.reason_code,t.locale)}</strong>{warning.old_description!==null&&<><h4>{p.old}</h4><p dir="auto">{warning.old_description}</p><h4>{p.new}</h4><p dir="auto">{warning.new_description}</p></>}</section>)}
+   {report.warnings.map((warning,i)=><section className="source-warning" key={i} data-testid="source-update-warning" data-reason={warning.reason_code}><strong>{reasonText(warning.reason_code,t.locale)}</strong>{warning.improvement&&<p data-testid="source-update-improvement">{noLongerAppliesPlace(warning.improvement,t.locale)}: {problemText(warning.improvement.reason,t.locale)}</p>}{warning.old_description!==null&&<><h4>{p.old}</h4><p dir="auto">{warning.old_description}</p><h4>{p.new}</h4><p dir="auto">{warning.new_description}</p></>}</section>)}
    {!report.changed&&<p>{p.noChange}</p>}
    <p>{p.limit}: {report.diff_byte_limit.toLocaleString(t.locale)}{" "}<UiMark/>{" "}{p.omitted}: {report.omitted_files.toLocaleString(t.locale)}</p>
-   <section className="source-diff-files">{report.files.map(file=><article key={file.path}><h3><PathView path={file.path}/></h3><div className="source-file-pair"><div><h4>{p.old}</h4>{details(file.old)}</div><div><h4>{p.new}</h4>{details(file.new)}</div></div>{file.unified_diff!==null?<pre dir="ltr" data-testid="source-diff">{file.unified_diff}</pre>:<p className="notice">{file.truncated?p.omitted:p.binary}</p>}</article>)}</section>
+   <section className="source-diff-files">{report.files.map(file=><article key={file.path}><h3><PathView path={file.path}/></h3><div className="source-file-pair"><div><h4>{p.old}</h4>{details(file.old)}</div><div><h4>{p.new}</h4>{details(file.new)}</div></div>{file.unified_diff!==null?<DiffText text={file.unified_diff} testId="source-diff"/>:<p className="notice">{file.truncated?p.omitted:p.binary}</p>}</article>)}</section>
    <section><h3>{p.oldAudit}{" "}<UiMark/>{" "}{report.old_audit.level in t?t[report.old_audit.level as keyof Text]:t.unscanned}</h3><AuditDetails audit={report.old_audit} t={t}/></section><section><h3>{p.newAudit}{" "}<UiMark/>{" "}{report.new_audit.level in t?t[report.new_audit.level as keyof Text]:t.unscanned}</h3><AuditDetails audit={report.new_audit} t={t}/></section>
    {report.new_audit.level==="risky"&&<label className="source-risk-consent"><Checkbox data-testid="allow-source-risky" disabled={busy} checked={allowRisky} onCheckedChange={checked=>setAllowRisky(checked===true)}/>{p.allowRisky}</label>}
   </div>}

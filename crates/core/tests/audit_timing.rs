@@ -3,9 +3,14 @@
 //! other strong and weak patterns, must be audited in under one second in a
 //! release build; the test fails if any line takes longer.
 //!
-//! Run it with:
-//! `scripts/test-without-agents.sh cargo test --release -p kinana-core --test audit_timing`
+//! Part of the perf suite (owner, 2026-12-06, item 4): built only with the
+//! `perf` feature, so `cargo test --workspace` (the merge checks) leaves it
+//! out. Run it with:
+//! `scripts/test-without-agents.sh cargo test --release -p kinana-core --features perf --test audit_timing`
 //! A debug build is several times slower, so the test is skipped there.
+//! The rest of the perf suite, in a debug build:
+//! `scripts/test-without-agents.sh cargo test -p kinana-core --features perf perf::`
+//! `scripts/test-without-agents.sh cargo test -p kinana --features perf perf::`
 //! Each line is timed as the best of three runs, so a busy machine does not
 //! fail a linear scan.
 use kinana_core::audit::audit_skill;
@@ -166,7 +171,7 @@ fn lines() -> Vec<(String, String)> {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "timed in a release build: cargo test --release --test audit_timing"
+    ignore = "timed in a release build: cargo test --release --features perf --test audit_timing"
 )]
 fn a_crafted_one_megabyte_line_is_audited_in_under_a_second() {
     let root = std::env::temp_dir()

@@ -138,16 +138,12 @@ struct Selection {
 
 /// The filtered skills in list order, each with the metadata file it was read from.
 fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
-    if filter
-        .state
-        .as_ref()
-        .is_some_and(|s| {
-            !matches!(
-                s.as_str(),
-                "pending" | "proposal" | "approved" | "original" | AUTO_UNREVIEWED
-            )
-        })
-    {
+    if filter.state.as_ref().is_some_and(|s| {
+        !matches!(
+            s.as_str(),
+            "pending" | "proposal" | "approved" | "original" | AUTO_UNREVIEWED
+        )
+    }) {
         return Err(Error::new("INVALID_FILTER", "Unknown catalog state"));
     }
     let wants_auto = filter.state.as_deref() == Some(AUTO_UNREVIEWED);

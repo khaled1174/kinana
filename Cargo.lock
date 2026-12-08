@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "kinana"
-version = "0.8.0-beta"
+version = "0.9.0-beta"
 dependencies = [
  "blake3",
  "clap",
@@ -2289,9 +2289,10 @@ dependencies = [
 
 [[package]]
 name = "kinana-core"
-version = "0.8.0-beta"
+version = "0.9.0-beta"
 dependencies = [
  "blake3",
+ "icu_normalizer",
  "icu_properties",
  "rusqlite",
  "serde",
@@ -2305,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "kinana-desktop"
-version = "0.8.0-beta"
+version = "0.9.0-beta"
 dependencies = [
  "kinana-core",
  "serde",

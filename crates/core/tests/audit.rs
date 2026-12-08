@@ -304,14 +304,21 @@ fn assert_strong_delete(body: &str) {
     );
 }
 
-#[test]
-fn a_long_line_of_delete_words_is_judged_in_linear_time() {
-    let line = "rm -rf ".repeat(40_000);
-    let start = std::time::Instant::now();
-    let temp = Scratch::new();
-    let audit = audit_skill(&temp.skill(&line)).unwrap();
-    assert_eq!(audit.level, "risky");
-    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+/// Timed, so outside the merge checks (owner, 2026-12-06, item 4). Run with
+/// `scripts/test-without-agents.sh cargo test -p kinana-core --features perf perf::`
+#[cfg(feature = "perf")]
+mod perf {
+    use super::*;
+
+    #[test]
+    fn a_long_line_of_delete_words_is_judged_in_linear_time() {
+        let line = "rm -rf ".repeat(40_000);
+        let start = std::time::Instant::now();
+        let temp = Scratch::new();
+        let audit = audit_skill(&temp.skill(&line)).unwrap();
+        assert_eq!(audit.level, "risky");
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
 }
 
 #[test]
@@ -1203,7 +1210,8 @@ fn item16_b_outside_curl_keeps_the_excerpt_shown() {
             audit
                 .details
                 .iter()
-                .any(|d| d.rule == "network" && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+                .any(|d| d.rule == "network"
+                    && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
             "{text}: {:?}",
             audit.details
         );
@@ -1217,7 +1225,10 @@ fn item16_b_outside_curl_keeps_the_excerpt_shown() {
         let stored = toml::to_string(&serde_json::to_value(&audit).unwrap()).unwrap();
         let loaded: Audit = toml::from_str(&stored).unwrap();
         assert!(
-            loaded.details.iter().any(|d| d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+            loaded
+                .details
+                .iter()
+                .any(|d| d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
             "read back: {text}"
         );
     }
@@ -1322,7 +1333,8 @@ fn n6_b_is_shown_only_after_a_listed_git_subcommand() {
             audit
                 .details
                 .iter()
-                .any(|d| d.rule == "network" && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
+                .any(|d| d.rule == "network"
+                    && d.excerpt.as_deref().is_some_and(|e| e.contains("-b"))),
             "{text}: {:?}",
             audit.details
         );
@@ -1577,7 +1589,10 @@ fn xr3_17b_stored_strength_and_level_are_read_unchecked() {
             stored["details"][0][field] = serde_json::json!("password=Fixture_value_1234");
         }
         let loaded: Audit = toml::from_str(&toml::to_string(&stored).unwrap()).unwrap();
-        if serde_json::to_string(&loaded).unwrap().contains("Fixture_value_1234") {
+        if serde_json::to_string(&loaded)
+            .unwrap()
+            .contains("Fixture_value_1234")
+        {
             leaked.push(field);
         }
     }
@@ -1602,11 +1617,26 @@ fn xr3_17b_secret_forms_in_a_stored_path() {
         ("Password: Fixture_value_1234", "Fixture_value_1234"),
         ("api_key=Fixture_value_1234", "Fixture_value_1234"),
         ("token=Fixture_value_1234", "Fixture_value_1234"),
-        ("https://user:Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
-        ("ssh://git:Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
-        ("https://Fixture_value_1234@example.invalid/x", "Fixture_value_1234"),
-        ("https://example.invalid/x?token=Fixture_value_1234", "Fixture_value_1234"),
-        ("Authorization: Bearer Fixture_value_1234", "Fixture_value_1234"),
+        (
+            "https://user:Fixture_value_1234@example.invalid/x",
+            "Fixture_value_1234",
+        ),
+        (
+            "ssh://git:Fixture_value_1234@example.invalid/x",
+            "Fixture_value_1234",
+        ),
+        (
+            "https://Fixture_value_1234@example.invalid/x",
+            "Fixture_value_1234",
+        ),
+        (
+            "https://example.invalid/x?token=Fixture_value_1234",
+            "Fixture_value_1234",
+        ),
+        (
+            "Authorization: Bearer Fixture_value_1234",
+            "Fixture_value_1234",
+        ),
     ];
     // Provider-token shapes are built at run time, so this file holds no
     // literal a secret scanner would take for a key (publish convention,
@@ -1616,10 +1646,19 @@ fn xr3_17b_secret_forms_in_a_stored_path() {
         .map(|(text, value)| ((*text).to_owned(), *value))
         .collect();
     cases.extend([
-        (["gh", "p_Fixture0value0123456789abcdefghijkl"].concat(), "Fixture0value0123456789"),
+        (
+            ["gh", "p_Fixture0value0123456789abcdefghijkl"].concat(),
+            "Fixture0value0123456789",
+        ),
         (["AK", "IAFIXTUREVALUE1234"].concat(), "FIXTUREVALUE1234"),
-        (["sk-", "ant-api03-Fixture_value_1234567890abcdef"].concat(), "Fixture_value_1234567890"),
-        (["xo", "xb-123456789012-Fixture_value_1234"].concat(), "Fixture_value_1234"),
+        (
+            ["sk-", "ant-api03-Fixture_value_1234567890abcdef"].concat(),
+            "Fixture_value_1234567890",
+        ),
+        (
+            ["xo", "xb-123456789012-Fixture_value_1234"].concat(),
+            "Fixture_value_1234",
+        ),
     ]);
     let mut report = Vec::new();
     for (text, value) in cases {
@@ -1641,7 +1680,11 @@ fn xr3_17b_secret_forms_in_a_stored_path() {
             ));
         }
     }
-    assert!(report.is_empty(), "stored path/findings shown:\n{}", report.join("\n"));
+    assert!(
+        report.is_empty(),
+        "stored path/findings shown:\n{}",
+        report.join("\n")
+    );
 }
 
 /// XR round 4 (17b-b) hole probe: URL credentials that A1 withholds from a
@@ -1676,14 +1719,20 @@ fn xr4_17b_url_credentials_not_at_line_start_or_other_scheme() {
             .excerpt
             .as_deref()
             .is_some_and(|e| e.contains(value));
-        println!("{text:?}: path shown={path_shown} findings line shown={line_shown} | excerpt shown={excerpt_shown}");
+        println!(
+            "{text:?}: path shown={path_shown} findings line shown={line_shown} | excerpt shown={excerpt_shown}"
+        );
         if (path_shown || line_shown) && !excerpt_shown {
             report.push(format!(
                 "{text:?}: path shown={path_shown} findings line shown={line_shown} | same text as secrets excerpt shown={excerpt_shown}"
             ));
         }
     }
-    assert!(report.is_empty(), "stored path/findings shown:\n{}", report.join("\n"));
+    assert!(
+        report.is_empty(),
+        "stored path/findings shown:\n{}",
+        report.join("\n")
+    );
 }
 
 /// 0.7 item N2 (owner, 2026-12-02, option a, with 16 under rules version 6):

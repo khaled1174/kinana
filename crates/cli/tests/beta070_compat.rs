@@ -152,7 +152,13 @@ fn the_published_070_reads_a_vault_with_quotes_and_writes_nothing() {
     let original = "Build a startup brand from discovery to launch.";
     for (id, reference) in [("brand", true), ("approved", true), ("kept", true)] {
         let source = skill(&s, id, original, reference);
-        run(new, &s, system, &["add", source.to_str().unwrap(), "--allow-risky"], 0);
+        run(
+            new,
+            &s,
+            system,
+            &["add", source.to_str().unwrap(), "--allow-risky"],
+            0,
+        );
     }
     // The whole sentence of the reference, word for word (owner, 2026-12-05).
     let supported = format!("During interviews, {REAL_LINE}.");

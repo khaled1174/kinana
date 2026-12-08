@@ -78,7 +78,6 @@ pub const HINT_CONDITION: &str = "CONDITION";
 /// words above.
 pub const HINT_UNUSUAL_CHARACTERS: &str = "UNUSUAL_CHARACTERS";
 
-
 /// A sentence of the active description that the proposed description
 /// leaves out (security review of 0.8, I2; every sentence since the
 /// re-review, round 2, N1 and N3; recommendation of the coordinator,
@@ -212,8 +211,8 @@ pub fn new_sentences(original: &str, proposed: &str) -> Vec<String> {
 pub const NEGATION_WORDS: &[&str] = &[
     "not", "no", "never", "none", "nor", "neither", "without", "cannot", "nothing", "nobody",
     "nowhere", "dont", "cant", "wont", "doesnt", "isnt", "arent", "shouldnt", "mustnt", "nots",
-    "donts", "لا", "لن", "لم", "ليس", "ليست", "دون", "بدون", "غير", "عدم", "مو", "مب", "مش",
-    "موب", "لى", "بلا", "donot",
+    "donts", "لا", "لن", "لم", "ليس", "ليست", "دون", "بدون", "غير", "عدم", "مو", "مب", "مش", "موب",
+    "لى", "بلا", "donot",
 ];
 
 /// The prohibition words (cross-review R8; the coordinator's decision,
@@ -235,9 +234,34 @@ pub const NEGATION_WORDS: &[&str] = &[
 /// "Delete files outside the build folder." quoting a line under "Avoid:"
 /// drops it.
 pub const PROHIBITION_WORDS: &[&str] = &[
-    "avoid", "forbid", "forbad", "prohibit", "ban", "refrain", "beware", "disallow", "stop", "limit",
-    "warn", "caution", "pitfall", "antipattern", "anti", "منع", "ممنوع", "حظر", "محظور", "تجنب",
-    "جتنب", "اياك", "حذر", "حذار", "متنع", "حرم", "حرام", "بتعد",
+    "avoid",
+    "forbid",
+    "forbad",
+    "prohibit",
+    "ban",
+    "refrain",
+    "beware",
+    "disallow",
+    "stop",
+    "limit",
+    "warn",
+    "caution",
+    "pitfall",
+    "antipattern",
+    "anti",
+    "منع",
+    "ممنوع",
+    "حظر",
+    "محظور",
+    "تجنب",
+    "جتنب",
+    "اياك",
+    "حذر",
+    "حذار",
+    "متنع",
+    "حرم",
+    "حرام",
+    "بتعد",
 ];
 
 /// The cross marks read as a negation wherever they are in a line of the
@@ -250,7 +274,9 @@ pub const NEGATION_MARKS: &[char] = &['\u{274C}', '\u{2717}', '\u{2718}', '\u{1F
 /// The characters read as an apostrophe before the "n't" rule of [`words`]
 /// (round 4 follow-up, item 2): U+2019, U+2018, U+02BC, U+0060, U+00B4 and
 /// U+FF07.
-const APOSTROPHES: &[char] = &['\u{2019}', '\u{2018}', '\u{02BC}', '\u{0060}', '\u{00B4}', '\u{FF07}'];
+const APOSTROPHES: &[char] = &[
+    '\u{2019}', '\u{2018}', '\u{02BC}', '\u{0060}', '\u{00B4}', '\u{FF07}',
+];
 
 /// The negation word `word` (one of [`words`]) stands for, if any: itself
 /// when it is one of [`NEGATION_WORDS`], or an Arabic one of them after a
@@ -278,7 +304,9 @@ fn negation(word: &str) -> Option<&'static str> {
     let joined = |word: &str| {
         let mut rest = word.chars();
         word.starts_with("لا")
-            && rest.nth(2).is_some_and(|next| matches!(next, 'ت' | 'ي' | 'ن' | 'ا'))
+            && rest
+                .nth(2)
+                .is_some_and(|next| matches!(next, 'ت' | 'ي' | 'ن' | 'ا'))
             && rest.next().is_some()
     };
     if joined(word) || joined(word.strip_prefix(['و', 'ف']).unwrap_or(word)) {
@@ -385,7 +413,11 @@ fn words(text: &str) -> Vec<String> {
     {
         // Round 5 (fail closed): a contraction split by whitespace, a lone
         // "t" right after a word ending in "n" ("don t"), is a negation.
-        if word == "t" && result.last().is_some_and(|last: &String| last.ends_with('n')) {
+        if word == "t"
+            && result
+                .last()
+                .is_some_and(|last: &String| last.ends_with('n'))
+        {
             result.push("not".to_owned());
             continue;
         }
@@ -479,7 +511,11 @@ fn negated(words: &[String]) -> bool {
     }
     // The longest negation word, counted once (it ran on every line).
     static LONGEST: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        NEGATION_WORDS.iter().map(|word| word.chars().count()).max().unwrap_or(0)
+        NEGATION_WORDS
+            .iter()
+            .map(|word| word.chars().count())
+            .max()
+            .unwrap_or(0)
     });
     let longest = *LONGEST;
     // What a start finds depends only on the one-letter words it reads
@@ -639,7 +675,11 @@ fn marked(text: &str) -> bool {
     // two letters or digits ("n<b></b>ot") renders as one word.
     let mut next_close = vec![None; characters.len() + 1];
     for index in (0..characters.len()).rev() {
-        next_close[index] = if characters[index] == '>' { Some(index) } else { next_close[index + 1] };
+        next_close[index] = if characters[index] == '>' {
+            Some(index)
+        } else {
+            next_close[index + 1]
+        };
     }
     let tag_inside_word = (1..characters.len()).any(|start| {
         if characters[start] != '<' || !wordy(characters[start - 1]) {
@@ -663,7 +703,9 @@ fn marked(text: &str) -> bool {
         || tag_inside_word
         || text.contains(NEGATION_MARKS)
         || text.chars().any(|character| !plain(character))
-        || text.match_indices('&').any(|(at, _)| reference(&text[at + 1..]))
+        || text
+            .match_indices('&')
+            .any(|(at, _)| reference(&text[at + 1..]))
         || text
             .split(|character: char| !character.is_alphanumeric())
             .any(|run| run.chars().any(latin) && run.chars().any(arabic))
@@ -696,9 +738,37 @@ fn folded(character: char) -> char {
 /// [`words`], an Arabic one also after one proclitic و, ف, ب or ل.
 /// «إن» is left out: read «ان», it is also «أن».
 pub const CONDITION_WORDS: &[&str] = &[
-    "only", "if", "unless", "except", "excepting", "when", "whenever", "while", "until", "till",
-    "provided", "providing", "once", "before", "after", "فقط", "الا", "اذا", "لو", "عند", "عندما",
-    "حين", "حينما", "شرط", "بشرط", "قبل", "بعد", "حتي", "حتى", "لما", "طالما",
+    "only",
+    "if",
+    "unless",
+    "except",
+    "excepting",
+    "when",
+    "whenever",
+    "while",
+    "until",
+    "till",
+    "provided",
+    "providing",
+    "once",
+    "before",
+    "after",
+    "فقط",
+    "الا",
+    "اذا",
+    "لو",
+    "عند",
+    "عندما",
+    "حين",
+    "حينما",
+    "شرط",
+    "بشرط",
+    "قبل",
+    "بعد",
+    "حتي",
+    "حتى",
+    "لما",
+    "طالما",
 ];
 
 /// The [`CONDITION_WORDS`] words of `words`, in order.
@@ -715,7 +785,6 @@ fn conditions(words: &[String]) -> Vec<&'static str> {
         })
         .collect()
 }
-
 
 /// What a reviewer should read with care in `sentence` (owner, 2026-12-05):
 /// [`HINT_NEGATION`], [`HINT_RESTRICTION`], [`HINT_CONDITION`] and
@@ -872,6 +941,8 @@ struct FileSentences {
 
 impl FileSentences {
     fn new(text: &str) -> Self {
+        #[cfg(test)]
+        tests::INDEXES.with(|built| built.set(built.get() + 1));
         Self {
             normalized: normalized(text),
             whole: whole_sentences(text),
@@ -921,11 +992,9 @@ pub(crate) fn check_files(
 /// One claim for `sentence` (owner, 2026-12-05): supported only when the
 /// quote is long enough, is in an allowed file word for word, is the
 /// sentence itself and is one of that file's [`whole_sentences`].
-fn check_claim(
-    files: &mut SkillFiles,
-    sentence: &str,
-    claim: &SupportClaim,
-) -> SentenceSupport {
+fn check_claim(files: &mut SkillFiles, sentence: &str, claim: &SupportClaim) -> SentenceSupport {
+    #[cfg(test)]
+    tests::CLAIMS.with(|checked| checked.set(checked.get() + 1));
     let quote = normalized(&claim.quote);
     let file = allowed_name(&claim.file).then(|| claim.file.clone());
     let result = |code: Option<&str>| SentenceSupport {
@@ -965,9 +1034,9 @@ fn allowed_name(name: &str) -> bool {
         return true;
     }
     if name.contains('\\')
-        || name
-            .chars()
-            .any(|character| character.is_control() || crate::names::hidden_or_reordering(character))
+        || name.chars().any(|character| {
+            character.is_control() || crate::names::hidden_or_reordering(character)
+        })
         || name.ends_with('/')
     {
         return false;
@@ -1004,7 +1073,9 @@ fn read_allowed(directory: &Dir, name: &str) -> Option<String> {
     #[cfg(test)]
     tests::READS.with(|reads| reads.set(reads.get() + 1));
     let path = Path::new(name);
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
     let holder = match parent {
         Some(parent) => Some(directory.descend(parent).ok()??),
         None => None,
@@ -1018,7 +1089,9 @@ fn read_allowed(directory: &Dir, name: &str) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(QUOTE_FILE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    file.take(QUOTE_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > QUOTE_FILE_LIMIT {
         return None;
     }
@@ -1033,6 +1106,169 @@ mod tests {
     thread_local! {
         /// How many files [`read_allowed`] opened on this thread.
         pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many [`FileSentences`] (a file's normalized text and whole
+        /// sentences) were built on this thread.
+        pub(super) static INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many claims [`check_claim`] compared on this thread.
+        pub(super) static CLAIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A scratch folder under the temporary directory, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(prefix: &str) -> Self {
+            let temp = std::env::temp_dir().canonicalize().unwrap();
+            loop {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos());
+                let root = temp.join(format!("{prefix}-{nanos:x}"));
+                if fs::create_dir(&root).is_ok() {
+                    return Self(root);
+                }
+            }
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn support_claim(sentence: &str, file: &str, quote: &str) -> SupportClaim {
+        SupportClaim {
+            sentence: sentence.into(),
+            file: file.into(),
+            quote: quote.into(),
+        }
+    }
+
+    fn deploy_proposal(description: &str, support: Vec<SupportClaim>) -> ClassificationProposal {
+        ClassificationProposal {
+            category: "other".into(),
+            stack: vec![],
+            stage: vec![],
+            tags: vec![],
+            role: "Deploy".into(),
+            when_to_use: "Deploying".into(),
+            when_not: "Never".into(),
+            improved_description: description.into(),
+            overlaps_with: vec![],
+            confidence: 0.8,
+            category_reason: "Deploys.".into(),
+            description_support: support,
+        }
+    }
+
+    /// The reads, table builds and claim comparisons of one [`check`].
+    fn counted(
+        skill: &Path,
+        original: &str,
+        proposal: &ClassificationProposal,
+    ) -> (Vec<SentenceSupport>, [usize; 3]) {
+        for counter in [&READS, &INDEXES, &CLAIMS] {
+            counter.with(|count| count.set(0));
+        }
+        let results = check(skill, original, proposal);
+        let counts = [&READS, &INDEXES, &CLAIMS].map(|counter| counter.with(std::cell::Cell::get));
+        (results, counts)
+    }
+
+    /// Round 5, R4-5, as work instead of time (owner, 2026-12-06, item 4):
+    /// each claim built the tables of its file again. However many claims
+    /// name a file, one check reads it once and builds its tables once;
+    /// a sentence's claims after the fifth are not compared. The same
+    /// cases as the timed `r5_5_many_claims_on_a_large_file_reuse_its_tables`
+    /// (now in the perf suite), on a smaller file: the counts do not depend
+    /// on its size.
+    #[test]
+    fn r5_5_a_file_is_read_and_its_tables_built_once_per_check() {
+        let scratch = Scratch::new("kinana-support-tables");
+        let skill = scratch.0.join("deployer");
+        fs::create_dir_all(skill.join("references")).unwrap();
+        let original = "Never deploy to production without a signed release.";
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: deployer\ndescription: {original}\n---\n# Deployer\n"),
+        )
+        .unwrap();
+        let rules = skill.join("references/rules.md");
+
+        // 100 claims on one sentence: only the first five are compared.
+        fs::write(
+            &rules,
+            "Clean the cache inside the build folder every night. Never stop.\n".repeat(150),
+        )
+        .unwrap();
+        let sentence = "Clean the cache inside the build folder every night.";
+        let support = vec![
+            support_claim(
+                sentence,
+                "references/rules.md",
+                "Clean the cache inside the build folder"
+            );
+            100
+        ];
+        let (results, counts) = counted(
+            &skill,
+            original,
+            &deploy_proposal(&format!("{original} {sentence}"), support),
+        );
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(
+            results[0].reason_code.as_deref(),
+            Some(QUOTE_UNRELATED),
+            "{results:?}"
+        );
+        // [reads, tables built, claims compared]
+        assert_eq!(counts, [1, 1, CLAIMS_PER_SENTENCE]);
+
+        // 5 claims on each of 20 sentences: all 100 compared, against one
+        // read and one build of the file's tables.
+        fs::write(
+            &rules,
+            (1..=130)
+                .map(|n| {
+                    format!("Step {n}: clean the cache inside the build folder every night.\n")
+                })
+                .collect::<String>(),
+        )
+        .unwrap();
+        let sentences = (1..=20)
+            .map(|n| format!("Step {n}: clean the cache inside the build folder every night."))
+            .collect::<Vec<_>>();
+        let support = sentences
+            .iter()
+            .enumerate()
+            .flat_map(|(index, sentence)| {
+                let n = index + 1;
+                // Four claims whose quote is not in the file, then the one
+                // that holds, so all five are compared.
+                (0..4)
+                    .map(move |_| {
+                        support_claim(
+                            sentence,
+                            "references/rules.md",
+                            &format!("Step {n}: clean the cache outside the build folder"),
+                        )
+                    })
+                    .chain([support_claim(
+                        sentence,
+                        "references/rules.md",
+                        &format!("Step {n}: clean the cache inside the build folder every night."),
+                    )])
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(support.len(), 100);
+        let (results, counts) = counted(
+            &skill,
+            original,
+            &deploy_proposal(&format!("{original} {}", sentences.join(" ")), support),
+        );
+        assert_eq!(results.len(), 20, "{results:?}");
+        assert!(results.iter().all(|result| result.supported), "{results:?}");
+        assert_eq!(counts, [1, 1, 100]);
     }
 
     /// Minor (reading, security review of 0.8): one check reads each named
@@ -1070,17 +1306,42 @@ mod tests {
             role: "Deploy".into(),
             when_to_use: "Deploying".into(),
             when_not: "Never".into(),
-            improved_description: "Deploys. Score three directions. Weighs three choices. Weigh every option.".into(),
+            improved_description:
+                "Deploys. Score three directions. Weighs three choices. Weigh every option.".into(),
             overlaps_with: vec![],
             confidence: 0.8,
             category_reason: "Deploys.".into(),
             description_support: vec![
-                claim("Score three directions.", "SKILL.md", "not in the file at all"),
-                claim("Score three directions.", "SKILL.md", "Score three directions."),
-                claim("Weighs three choices.", "SKILL.md", "Score three directions."),
-                claim("Weigh every option.", "references/notes.md", "Weigh every option."),
-                claim("Weigh every option.", "references/missing.md", "Weigh every option twice."),
-                claim("Weigh every option.", "references/missing.md", "Weigh every option twice."),
+                claim(
+                    "Score three directions.",
+                    "SKILL.md",
+                    "not in the file at all",
+                ),
+                claim(
+                    "Score three directions.",
+                    "SKILL.md",
+                    "Score three directions.",
+                ),
+                claim(
+                    "Weighs three choices.",
+                    "SKILL.md",
+                    "Score three directions.",
+                ),
+                claim(
+                    "Weigh every option.",
+                    "references/notes.md",
+                    "Weigh every option.",
+                ),
+                claim(
+                    "Weigh every option.",
+                    "references/missing.md",
+                    "Weigh every option twice.",
+                ),
+                claim(
+                    "Weigh every option.",
+                    "references/missing.md",
+                    "Weigh every option twice.",
+                ),
             ],
         };
         READS.with(|reads| reads.set(0));

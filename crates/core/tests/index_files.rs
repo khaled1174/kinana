@@ -86,6 +86,7 @@ fn seed(vault: &Vault, id: &str, tags: &[&str], when_to_use: &str) {
     let metadata = SkillMetadata {
         proposal_source_changed: None,
         classification_context: None,
+        improvement: None,
         pinned: false,
         id: id.into(),
         content_hash: hash::hash_directory(&path).unwrap(),

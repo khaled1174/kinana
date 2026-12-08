@@ -1,7 +1,8 @@
 //! Owner, 2026-11-28 (independent review §7): a static check, with no change
 //! to test isolation. The code behind `kinana report`, `kinana health`, C18
 //! (`agent_load`), the `evals.json` reader and, since 0.8, the
-//! `evals/EVAL.md` reader name nothing from
+//! `evals/EVAL.md` reader, and since 0.9 health's `improvement` field and
+//! its follow-up, name nothing from
 //! `std::process` or `std::net`, no network library, and declares no
 //! process or socket call of the C library. The remaining limit (calls into
 //! other Kinana modules) is written in `docs/0.6-run-log.md`.
@@ -17,9 +18,16 @@ fn root() -> PathBuf {
 }
 
 /// Read whole, unit tests included.
-const FILES: [&str; 8] = [
+const FILES: [&str; 13] = [
     // report and health
     "crates/core/src/skill_health.rs",
+    // 0.9: health's `improvement` field, its follow-up and the state of the
+    // waiting proposal (read with the check's view of the skill)
+    "crates/core/src/improvement/health.rs",
+    "crates/core/src/improvement/follow.rs",
+    "crates/core/src/improvement/pending.rs",
+    "crates/core/src/improvement/check.rs",
+    "crates/core/src/improvement/diff.rs",
     // the state file report writes
     "crates/core/src/local_state.rs",
     // C18

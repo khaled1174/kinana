@@ -1257,3 +1257,56 @@ fn content_update_keeps_the_skill_root_and_metadata_modes() {
         "skill root and metadata modes after update"
     );
 }
+
+/// S6 (cross review of 0.9): the risk gate of a source update reads dist as
+/// it is built (the active description and the approved rounds of «اقترح
+/// تحسينًا», when they apply), not the new source alone (SPEC 0.9: A2
+/// checks the built copy). A round that added a recursive forced delete
+/// keeps dist risky after a clean source update, so the update needs
+/// `--allow-risky`. (A download-and-run line is no longer approvable: S3.)
+#[test]
+fn s6_an_update_whose_built_copy_is_risky_needs_allow_risky() {
+    use kinana_core::improvement::{Edit, apply};
+    let f = Fixture::new();
+    f.run(&["build"], 0);
+    let vault = f.vault();
+    let line = "First clear the old results with rm -rf cache, then read spacing guidance.\n";
+    let round = apply::RoundInput {
+        edits: vec![Edit {
+            old: "Read spacing guidance.\n".into(),
+            new: format!("Read spacing guidance.\n{line}"),
+        }],
+        description: None,
+        evidence: vec!["rule:ST-1".into()],
+    };
+    let expected = apply::expected(&vault, "alpha").unwrap();
+    assert!(
+        apply::commit_round(&vault, "alpha", &round, &expected)
+            .unwrap()
+            .committed
+    );
+    assert_eq!(read_meta(&f)["audit"]["level"].as_str(), Some("clean"));
+    // A clean source update; the round still applies to it.
+    f.advance("Read spacing guidance.\nAlso read the layout notes.");
+    let preview = f.run(&["update", "alpha"], 2);
+    assert_ne!(preview["new_audit"]["level"], "risky");
+    assert!(
+        preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["reason_code"] != apply::NO_LONGER_APPLIES)
+    );
+    let token = preview["preview_token"].as_str().unwrap();
+    let before = snapshot(&f.s.vault);
+    assert_eq!(
+        f.run(&["update", "alpha", "--confirm", token], 2)["error"]["code"],
+        "SOURCE_RISK_APPROVAL_REQUIRED"
+    );
+    assert_eq!(snapshot(&f.s.vault), before);
+    f.run(&["update", "alpha", "--confirm", token, "--allow-risky"], 0);
+    let dist = fs::read_to_string(f.s.vault.join("dist/alpha/SKILL.md")).unwrap();
+    assert!(dist.contains("Also read the layout notes.") && dist.contains(line));
+    // The audit in meta stays the source's (SPEC 0.9).
+    assert_ne!(read_meta(&f)["audit"]["level"].as_str(), Some("risky"));
+}

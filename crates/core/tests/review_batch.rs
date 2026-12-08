@@ -36,7 +36,9 @@ impl Temp {
             fs::create_dir_all(&source)?;
             fs::write(
                 source.join("SKILL.md"),
-                format!("---\nname: {id}\ndescription: Original text of {id}.\n---\n\n# {id}\nReview the API contract.\nUse {id} before changing the API contract.\n"),
+                format!(
+                    "---\nname: {id}\ndescription: Original text of {id}.\n---\n\n# {id}\nReview the API contract.\nUse {id} before changing the API contract.\n"
+                ),
             )?;
             import::add(
                 &vault,

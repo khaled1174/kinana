@@ -18,6 +18,11 @@ test-fixed-scratch-names = []
 # faults and races stay in debug builds. Never in a signed build:
 # scripts/static-isolation.py checks the release app and CLI for the variable.
 e2e-network-simulation = []
+# The perf suite (owner, 2026-12-06, item 4): tests that time real work run
+# only with this feature, never in `cargo test --workspace` (the merge
+# checks). Adds no code to the library. Commands: docs/SPEC.md, test
+# environment, and crates/core/tests/audit_timing.rs.
+perf = []
 
 [dependencies]
 blake3.workspace = true
@@ -30,7 +35,16 @@ zip.workspace = true
 serde_json.workspace = true
 url = "2.5"
 icu_properties = "2.4"
+# NFKC for «اقترح تحسينًا» (S3, owner 2026-12-07). Already built with url
+# (url → idna → idna_adapter); no default features, so nothing new is added.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [[example]]
 name = "classification_eval"
 test = true
+
+# Timed in a release build; part of the perf suite only.
+[[test]]
+name = "audit_timing"
+path = "tests/audit_timing.rs"
+required-features = ["perf"]

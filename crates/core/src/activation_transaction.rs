@@ -492,13 +492,16 @@ impl ActivationTransaction {
                         std::process::id(),
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     ));
+                    before_step("stage", &candidate);
                     match private_directory(&candidate) {
-                        Ok(()) => break candidate,
+                        Ok(identity) => break (candidate, identity),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(error) => return Err(error.into()),
+                        Err(error) => {
+                            return Err(Error::io_failure("create folder", &candidate, error));
+                        }
                     }
                 };
-                let identity = fs::symlink_metadata(&stage)?;
+                let (stage, identity) = stage;
                 let network = transaction
                     .network
                     .iter()
@@ -520,9 +523,9 @@ impl ActivationTransaction {
                 let new = last.stage.join("new");
                 match &last.plan.data {
                     Data::Tree(payload) | Data::TreeWithMode(payload, _) => {
-                        private_directory(&new)?;
-                        last.partial_directories
-                            .push((new.clone(), fs::symlink_metadata(&new)?));
+                        let metadata = private_directory(&new)
+                            .map_err(|error| Error::io_failure("create folder", &new, error))?;
+                        last.partial_directories.push((new.clone(), metadata));
                         // Only generated in-memory files and directories are copied.
                         for entry in &payload.entries {
                             let path = index::validate_path(&new.join(&entry.relative))?;
@@ -537,9 +540,11 @@ impl ActivationTransaction {
                                     &mut last.partial_files,
                                 )?;
                             } else {
-                                private_directory(&path)?;
-                                last.partial_directories
-                                    .push((path.clone(), fs::symlink_metadata(&path)?));
+                                before_step("folder", &path);
+                                let metadata = private_directory(&path).map_err(|error| {
+                                    Error::io_failure("create folder", &path, error)
+                                })?;
+                                last.partial_directories.push((path, metadata));
                             }
                         }
                         for entry in payload
@@ -548,35 +553,45 @@ impl ActivationTransaction {
                             .rev()
                             .filter(|entry| entry.bytes.is_none())
                         {
-                            fs::set_permissions(
-                                new.join(&entry.relative),
-                                entry.permissions.clone(),
-                            )?;
-                            if let Some((path, metadata)) = last
+                            let path = new.join(&entry.relative);
+                            before_step("mode", &path);
+                            let changed =
+                                directory_permissions(&path, entry.permissions.clone())
+                                    .map_err(|error| Error::io_failure("set mode", &path, error))?;
+                            if let Some((_, metadata)) = last
                                 .partial_directories
                                 .iter_mut()
-                                .find(|(path, _)| *path == new.join(&entry.relative))
+                                .find(|(partial, _)| *partial == path)
                             {
-                                *metadata = fs::symlink_metadata(path)?;
+                                *metadata = changed;
                             }
                         }
                         #[cfg(unix)]
                         if let Data::TreeWithMode(_, mode) = &last.plan.data {
                             use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(&new, fs::Permissions::from_mode(*mode))?;
+                            before_step("root mode", &new);
+                            let changed =
+                                directory_permissions(&new, fs::Permissions::from_mode(*mode))
+                                    .map_err(|error| Error::io_failure("set mode", &new, error))?;
                             if let Some((_, metadata)) = last
                                 .partial_directories
                                 .iter_mut()
                                 .find(|(path, _)| *path == new)
                             {
-                                *metadata = fs::symlink_metadata(&new)?;
+                                *metadata = changed;
                             }
                         }
                         if hash::hash_directory(&new)? != payload.content_hash {
                             return Err(changed("Staged activation payload changed"));
                         }
                     }
-                    Data::Link(target) => create_link(target, &new)?,
+                    Data::Link(target) => create_link(target, &new).map_err(|error| {
+                        Error::io_failure(
+                            &format!("symbolic link to {}", target.display()),
+                            &new,
+                            error,
+                        )
+                    })?,
                     Data::File(bytes) | Data::FileWithMode(bytes, _) => {
                         #[cfg(unix)]
                         let permissions = if let Data::FileWithMode(_, mode) = &last.plan.data {
@@ -641,17 +656,16 @@ impl ActivationTransaction {
             path.parent()
                 .ok_or_else(|| changed("Directory has no parent"))?,
         )?;
+        before_step("parent", &path);
         match private_directory(&path) {
-            Ok(()) => self
-                .created
-                .push((path.clone(), fs::symlink_metadata(&path)?)),
+            Ok(metadata) => self.created.push((path, metadata)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 index::validate_path(&path)?;
                 if !fs::symlink_metadata(&path)?.is_dir() {
                     return Err(changed("Activation parent appeared with a different type"));
                 }
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(Error::io_failure("create folder", &path, error)),
         }
         Ok(())
     }
@@ -896,20 +910,28 @@ impl ActivationTransaction {
                     // matched by identity alone, since only an empty one is
                     // removed; a file by identity and the bytes written.
                     for (path, expected) in &write.partial_directories {
-                        if fs::symlink_metadata(path)
+                        // 0.9 item 4: the folder opened as `write_tracked`
+                        // opens its file's, judged and made writable through
+                        // its descriptor, so a link put in place of it or of
+                        // a folder above it is not followed.
+                        let Ok(Some(folder)) =
+                            pinned_parent(path).and_then(|(dir, name)| dir.dir(name))
+                        else {
+                            continue;
+                        };
+                        if folder
+                            .metadata()
                             .is_ok_and(|actual| same_entry(expected, &actual))
                         {
+                            before_step("cleanup mode", path);
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::PermissionsExt;
-                                let _ = fs::set_permissions(
-                                    path,
-                                    fs::Permissions::from_mode(
-                                        expected.permissions().mode() | 0o700,
-                                    ),
-                                );
+                                let _ = folder.set_permissions(fs::Permissions::from_mode(
+                                    expected.permissions().mode() | 0o700,
+                                ));
                             }
-                            if let Ok(metadata) = fs::symlink_metadata(path) {
+                            if let Ok(metadata) = folder.metadata() {
                                 directories.push((path, metadata));
                             }
                         }
@@ -991,14 +1013,47 @@ fn written_by_us(path: &Path, expected: &Snapshot) -> bool {
         && fs::read(path).is_ok_and(|actual| actual == *bytes)
 }
 
-fn private_directory(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
+/// The folder `path` made with mode 0700 relative to the folder holding it,
+/// opened from `/` without following a link, as `write_tracked` makes a file
+/// (0.9 item 4), and its metadata read from the new folder opened the same
+/// way. A link put in place of the staging folder, or of a folder above it,
+/// after the checks is not followed, so no folder is made outside the
+/// project. `AlreadyExists` when anything, a link too, is at `path`.
+fn private_directory(path: &Path) -> std::io::Result<fs::Metadata> {
+    let (dir, name) = pinned_parent(path)?;
+    dir.create_dir(name, 0o700)?;
+    opened_directory(&dir, name, path)?.metadata()
+}
+
+/// The folder `path` gets `permissions` through its descriptor, opened
+/// relative to the folder holding it without following a link (0.9 item 4),
+/// so a link put in place of it or of a folder above it after the checks
+/// changes no mode outside the project. Its metadata afterwards.
+fn directory_permissions(
+    path: &Path,
+    permissions: fs::Permissions,
+) -> std::io::Result<fs::Metadata> {
+    let (dir, name) = pinned_parent(path)?;
+    let folder = opened_directory(&dir, name, path)?;
+    folder.set_permissions(permissions)?;
+    folder.metadata()
+}
+
+/// The folder `name` in `dir`, opened without following a link.
+fn opened_directory(
+    dir: &crate::pinned::Dir,
+    name: &std::ffi::OsStr,
+    path: &Path,
+) -> std::io::Result<crate::pinned::Dir> {
+    dir.dir(name)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a symbolic link or not a folder when opened",
+                path.display()
+            ),
+        )
+    })
 }
 
 fn write_tracked(
@@ -1103,7 +1158,11 @@ fn sync_directory(path: &Path, network: bool) -> Result<()> {
 /// and each node's inode, type and size (0.8 phase 1).
 fn verify_published(target: &Path, expected: Option<&Snapshot>) -> Result<()> {
     if crate::volumes::fault("reread", target) {
-        return Err(Error::io_failure("verify (re-read)", target, disconnected()));
+        return Err(Error::io_failure(
+            "verify (re-read)",
+            target,
+            disconnected(),
+        ));
     }
     let actual = Snapshot::read(target).map_err(|mut error| {
         if error.code == "IO_ERROR" {
@@ -1178,6 +1237,33 @@ thread_local! {
     /// (ENOTSUP for F_FULLFSYNC) and the file's reported mode changes, as
     /// smbfs reports it differently between two reads (0.7 item 32).
     static SMB_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(&str, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only (0.9 item 4): run on this thread before each staging step
+    /// the caller's stage check (`prepare_guarded`) cannot reach: a folder
+    /// made above the stage (`parent`), the stage itself (`stage`), a folder
+    /// of a tree (`folder`), a folder's mode (`mode`), the root mode of a
+    /// tree (`root mode`), and a folder made writable in cleanup (`cleanup
+    /// mode`). The stage check runs once, after the stage is made and
+    /// before `new`, so it stays the hook for `new`, a link and a file.
+    static BEFORE_STEP: std::cell::RefCell<Option<StepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn before_step(step: &str, path: &Path) {
+    #[cfg(test)]
+    BEFORE_STEP.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(step, path);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = (step, path);
 }
 
 fn sync_file(file: &fs::File, path: &Path) -> std::io::Result<()> {
@@ -1320,17 +1406,14 @@ fn same_node(
     }
 }
 
-#[cfg(unix)]
+/// The staged link `path` to `target`, made relative to the folder holding
+/// it, opened from `/` without following a link, as `write_tracked` makes a
+/// file (0.9 item 4): a link put in place of the staging folder, or of a
+/// folder above it, after the checks is not followed, so no link is made
+/// outside the project. A directory link on Windows, as before.
 fn create_link(target: &Path, path: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, path)
-}
-#[cfg(windows)]
-fn create_link(target: &Path, path: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, path)
-}
-#[cfg(not(any(unix, windows)))]
-fn create_link(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    let (dir, name) = pinned_parent(path)?;
+    dir.symlink(target, name)
 }
 
 /// An exclusive rename. On a network volume that refuses it (ENOTSUP, as
@@ -1347,15 +1430,15 @@ fn rename_exclusive(source: &Path, target: &Path, network: bool) -> Result<()> {
         })
         .inspect(|()| simulated_mode_drift(target))
         .map_err(|error| {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::InvalidInput
-        ) {
-            changed(format!("Exclusive activation publication refused: {error}"))
-        } else {
-            rename_failure(source, target, error)
-        }
-    })
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::InvalidInput
+            ) {
+                changed(format!("Exclusive activation publication refused: {error}"))
+            } else {
+                rename_failure(source, target, error)
+            }
+        })
 }
 
 /// The folder holding `path`, opened from `/` one component at a time
@@ -1423,7 +1506,13 @@ fn rename_pinned(source: &Path, target: &Path) -> std::io::Result<()> {
             .map_err(occupied)?;
     }
     if !still_in_place(&target_dir, target) {
-        return Err(undo_moved(&source_dir, source_name, &target_dir, target_name, target));
+        return Err(undo_moved(
+            &source_dir,
+            source_name,
+            &target_dir,
+            target_name,
+            target,
+        ));
     }
     Ok(())
 }
@@ -1481,9 +1570,8 @@ fn occupied(error: std::io::Error) -> std::io::Error {
 /// place, in the folder opened without following a link, so it fails when
 /// anything is at `target` instead of replacing it.
 fn link_pinned(destination: &Path, target: &Path) -> Result<()> {
-    let (dir, name) = pinned_parent(target).map_err(|error| {
-        changed(format!("Exclusive activation publication refused: {error}"))
-    })?;
+    let (dir, name) = pinned_parent(target)
+        .map_err(|error| changed(format!("Exclusive activation publication refused: {error}")))?;
     crate::volumes::early_race(target);
     crate::volumes::race(target);
     dir.symlink(destination, name).map_err(|error| {
@@ -2283,5 +2371,453 @@ mod tests {
         assert!(left.is_empty(), "created outside the project: {left:?}");
         let error = result.err().expect("the redirected creation was refused");
         assert!(error.message.contains("symbolic link"), "{}", error.message);
+    }
+
+    /// 0.9 item 4: every node under `root` by its path, links not followed,
+    /// with its kind and mode, a file's bytes and a link's destination.
+    #[cfg(unix)]
+    fn listing(root: &Path) -> Vec<(PathBuf, String)> {
+        use std::os::unix::fs::PermissionsExt;
+        fn visit(root: &Path, relative: &Path, out: &mut Vec<(PathBuf, String)>) {
+            let Ok(children) = fs::read_dir(root.join(relative)) else {
+                return;
+            };
+            for child in children {
+                let relative = relative.join(child.unwrap().file_name());
+                let path = root.join(&relative);
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                let mode = metadata.permissions().mode() & 0o7777;
+                let node = if metadata.file_type().is_symlink() {
+                    format!("link to {}", fs::read_link(&path).unwrap().display())
+                } else if metadata.is_dir() {
+                    format!("folder {mode:o}")
+                } else {
+                    format!(
+                        "file {mode:o} {:?}",
+                        String::from_utf8_lossy(&fs::read(&path).unwrap())
+                    )
+                };
+                out.push((relative.clone(), node));
+                if metadata.is_dir() {
+                    visit(root, &relative, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        visit(root, Path::new(""), &mut out);
+        out.sort();
+        out
+    }
+
+    /// A tree with a folder (mode 0750) holding a file.
+    #[cfg(unix)]
+    fn tree_with_folder(root: &Path) -> ActivationPayload {
+        use std::os::unix::fs::PermissionsExt;
+        let source = root.join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/asset"), "source bytes").unwrap();
+        fs::set_permissions(source.join("sub"), fs::Permissions::from_mode(0o750)).unwrap();
+        ActivationPayload {
+            content_hash: hash::hash_directory(&source).unwrap(),
+            entries: vec![
+                crate::build::PayloadEntry {
+                    relative: "sub".into(),
+                    bytes: None,
+                    permissions: fs::metadata(source.join("sub")).unwrap().permissions(),
+                },
+                crate::build::PayloadEntry {
+                    relative: "sub/asset".into(),
+                    bytes: Some(b"source bytes".to_vec()),
+                    permissions: fs::metadata(source.join("sub/asset"))
+                        .unwrap()
+                        .permissions(),
+                },
+            ],
+        }
+    }
+
+    /// The folder a test puts a link in place of.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Swap {
+        /// The project's `.claude`, just before `.claude/skills` is made in it.
+        Claude,
+        /// The folder holding the stage, just before the stage is made in it.
+        StageParent,
+        /// The stage.
+        Stage,
+    }
+
+    /// Clears this thread's `BEFORE_STEP` when dropped.
+    #[cfg(unix)]
+    struct StepHookGuard;
+    #[cfg(unix)]
+    impl Drop for StepHookGuard {
+        fn drop(&mut self) {
+            BEFORE_STEP.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    /// 0.9 item 4: the activation of `data` (at `.claude/skills/item` of a
+    /// project, or its lock when `lock`) where, at the step `at` (`check`:
+    /// the caller's stage check; otherwise a `before_step` name), the folder
+    /// `swap` is moved out of the project and a link put in its place to a
+    /// folder outside it, holding the folders `outside_folders` with those
+    /// modes. Nothing appears outside, at any step or after, no mode there
+    /// changes, the activation is refused naming the link, and the project
+    /// is as it was but for the folder the test moved away. Returns what did
+    /// not hold, each named by the step.
+    #[cfg(unix)]
+    fn staging_through_a_link(
+        data: impl Fn(&Path) -> Data,
+        lock: bool,
+        at: &'static str,
+        swap: Swap,
+        outside_folders: &[(&str, u32)],
+    ) -> Vec<String> {
+        use std::cell::{Cell, RefCell};
+        use std::os::unix::fs::PermissionsExt;
+        use std::rc::Rc;
+        let scenario = format!("step {at}");
+        let temp = Temp::new();
+        let project = temp.0.join("project");
+        let parent = project.join(".claude/skills");
+        if matches!(swap, Swap::Claude) {
+            fs::create_dir(&project).unwrap();
+        } else {
+            fs::create_dir_all(&parent).unwrap();
+        }
+        let outside = temp.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "foreign bytes").unwrap();
+        for (folder, mode) in outside_folders {
+            fs::create_dir_all(outside.join(folder)).unwrap();
+            fs::set_permissions(outside.join(folder), fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let moved = temp.0.join("moved");
+        let project_before = listing(&project);
+        let outside_before = listing(&outside);
+        let plan = PlannedWrite {
+            target: if lock {
+                project.join(crate::lockfile::NAME)
+            } else {
+                parent.join("item")
+            },
+            stage_parent: parent,
+            before: None,
+            data: data(&temp.0),
+        };
+        let swapped: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let appeared = Rc::new(Cell::new(false));
+        let race = {
+            let (project, outside, moved) = (project.clone(), outside.clone(), moved.clone());
+            let (swapped, appeared, outside_before) =
+                (swapped.clone(), appeared.clone(), outside_before.clone());
+            Rc::new(move |step: &str, path: &Path| {
+                if listing(&outside) != outside_before {
+                    appeared.set(true);
+                }
+                if step != at || swapped.borrow().is_some() {
+                    return;
+                }
+                let folder = match swap {
+                    Swap::Claude if path.ends_with(".claude/skills") => project.join(".claude"),
+                    Swap::Claude => return,
+                    Swap::StageParent => path.parent().unwrap().to_path_buf(),
+                    Swap::Stage => path
+                        .ancestors()
+                        .find(|folder| {
+                            folder.file_name().is_some_and(|name| {
+                                name.to_string_lossy().starts_with(".skillsbox-activation-")
+                            })
+                        })
+                        .unwrap()
+                        .to_path_buf(),
+                };
+                fs::rename(&folder, &moved).unwrap();
+                std::os::unix::fs::symlink(&outside, &folder).unwrap();
+                *swapped.borrow_mut() = Some(folder);
+            })
+        };
+        let guard = StepHookGuard;
+        BEFORE_STEP.with(|hook| {
+            let race = race.clone();
+            *hook.borrow_mut() = Some(Box::new(move |step, path| race(step, path)));
+        });
+        let result =
+            ActivationTransaction::prepare_guarded(vec![plan], vec![], vec![], &|_, stage| {
+                race("check", stage);
+                Ok(())
+            });
+        drop(guard);
+        let mut failures = Vec::new();
+        let Some(folder) = swapped.borrow().clone() else {
+            return vec![format!("{scenario}: the folder was not swapped")];
+        };
+        if appeared.get() {
+            failures.push(format!(
+                "{scenario}: something appeared outside the project during staging"
+            ));
+        }
+        let outside_after = listing(&outside);
+        if outside_after != outside_before {
+            failures.push(format!(
+                "{scenario}: outside the project {outside_before:?} became {outside_after:?}"
+            ));
+        }
+        match result {
+            Ok(_) => failures.push(format!(
+                "{scenario}: staging through a link was not refused"
+            )),
+            Err(error) if !error.message.contains("symbolic link") => {
+                failures.push(format!("{scenario}: unclear refusal: {}", error.message));
+            }
+            Err(_) => {}
+        }
+        // The test's own link goes; what it moved away stays away.
+        fs::remove_file(&folder).unwrap();
+        let swapped = folder.strip_prefix(&project).unwrap();
+        let (inside, kept): (Vec<_>, Vec<_>) = project_before
+            .into_iter()
+            .partition(|(path, _)| path.starts_with(swapped) && path != swapped);
+        let kept = kept
+            .into_iter()
+            .filter(|(path, _)| path != swapped)
+            .collect::<Vec<_>>();
+        let project_after = listing(&project);
+        if project_after != kept {
+            failures.push(format!(
+                "{scenario}: the project {kept:?} became {project_after:?}"
+            ));
+        }
+        if !matches!(swap, Swap::Stage) {
+            // A project folder moved away holds what it held, nothing more.
+            let inside = inside
+                .into_iter()
+                .map(|(path, node)| (path.strip_prefix(swapped).unwrap().to_path_buf(), node))
+                .collect::<Vec<_>>();
+            let moved_after = listing(&moved);
+            if moved_after != inside {
+                failures.push(format!(
+                    "{scenario}: the moved folder {inside:?} became {moved_after:?}"
+                ));
+            }
+        }
+        failures
+    }
+
+    /// 0.9 item 4: the steps every payload takes: a missing folder above
+    /// the stage, and the stage itself.
+    #[cfg(unix)]
+    const FOLDER_STEPS: [(&str, Swap); 2] =
+        [("parent", Swap::Claude), ("stage", Swap::StageParent)];
+
+    /// 0.9 item 4, `Data::Tree`: the folders above the stage, the stage,
+    /// `new`, a folder of the tree, and its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |root: &Path| Data::Tree(tree_with_folder(root));
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, false, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "folder",
+            Swap::Stage,
+            &[("new", 0o755)],
+        ));
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "mode",
+            Swap::Stage,
+            &[("new/sub", 0o755)],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4, `Data::TreeWithMode`: as a tree, and the root's mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_with_a_mode_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |root: &Path| Data::TreeWithMode(tree_with_folder(root), 0o750);
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, false, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "folder",
+            Swap::Stage,
+            &[("new", 0o755)],
+        ));
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "mode",
+            Swap::Stage,
+            &[("new/sub", 0o755)],
+        ));
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "root mode",
+            Swap::Stage,
+            &[("new", 0o755)],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4, `Data::Link`: the folders above the stage, the stage,
+    /// and the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |root: &Path| Data::Link(root.join("vault/generated/item"));
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, false, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4, `Data::File`: the folders above the stage, the stage,
+    /// and the file (`write_tracked`, R3-4).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |_: &Path| Data::File(b"staged bytes".to_vec());
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, false, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4, `Data::FileWithMode`: as a file, its mode set through
+    /// the file opened (R3-4).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_mode_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |_: &Path| Data::FileWithMode(b"staged bytes".to_vec(), 0o640);
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, false, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            false,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4, `Data::ProjectLock`: rendered as a file, so as a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_project_lock_is_not_staged_through_a_link_put_in_place_of_a_folder() {
+        let data = |root: &Path| {
+            Data::ProjectLock(crate::ProjectLock {
+                vault: root.join("vault"),
+                restoration: None,
+                bundle: None,
+                active: Vec::new(),
+            })
+        };
+        let mut failures = Vec::new();
+        for (at, swap) in FOLDER_STEPS {
+            failures.extend(staging_through_a_link(data, true, at, swap, &[]));
+        }
+        failures.extend(staging_through_a_link(
+            data,
+            true,
+            "check",
+            Swap::Stage,
+            &[],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.9 item 4: a preparation that failed makes the folders it made
+    /// writable before removing them. `new` is replaced by a link to a
+    /// folder outside after the folder in it was found to be the one made:
+    /// no mode outside changes, and the staging is reported as preserved.
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_change_a_mode_through_a_link_put_in_place_of_a_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new();
+        let mut payload = tree_with_folder(&temp.0);
+        let mut invalid = payload.entries[1].clone();
+        invalid.relative = "missing/asset".into();
+        payload.entries.push(invalid);
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        let outside = temp.0.join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/keep"), "foreign bytes").unwrap();
+        fs::set_permissions(outside.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        let outside_before = listing(&outside);
+        let moved = temp.0.join("moved");
+        let guard = StepHookGuard;
+        BEFORE_STEP.with(|hook| {
+            let (outside, moved) = (outside.clone(), moved.clone());
+            *hook.borrow_mut() = Some(Box::new(move |step, path| {
+                if step == "cleanup mode" && path.ends_with("new/sub") {
+                    let new = path.parent().unwrap();
+                    fs::rename(new, &moved).unwrap();
+                    std::os::unix::fs::symlink(&outside, new).unwrap();
+                }
+            }));
+        });
+        let result = ActivationTransaction::prepare(
+            vec![PlannedWrite {
+                target: parent.join("item"),
+                stage_parent: parent,
+                before: None,
+                data: Data::Tree(payload),
+            }],
+            vec![],
+            vec![],
+        );
+        drop(guard);
+        assert!(moved.is_dir(), "the folder was not swapped");
+        assert_eq!(listing(&outside), outside_before, "outside");
+        let error = result.err().expect("the invalid payload was refused");
+        assert!(error.message.contains("preserved"), "{}", error.message);
     }
 }

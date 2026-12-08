@@ -15,6 +15,8 @@ pub struct Desktop {
     classification: Mutex<Option<Arc<ClassificationJob>>>,
     project: Mutex<Option<Arc<ProjectJob>>>,
     sources: Mutex<Option<Arc<SourceJob>>>,
+    /// The control of the running «اقترح تحسينًا» call, while it runs.
+    improvement: Mutex<Option<Arc<core::classify::ClassifyControl>>>,
 }
 impl Desktop {
     pub fn new(home: &Path) -> Self {
@@ -38,6 +40,7 @@ impl Desktop {
             classification: Mutex::new(None),
             project: Mutex::new(None),
             sources: Mutex::new(None),
+            improvement: Mutex::new(None),
         }
     }
     fn vault(&self) -> Result<Vault, Error> {
@@ -198,6 +201,11 @@ fn vault_switch_allowed(state: &Desktop) -> Result<(), Error> {
     if !source_slot_available(state.sources.lock().map_err(|_| busy())?.as_deref())? {
         return Err(busy());
     }
+    // A running «اقترح تحسينًا» call saves its proposal for the vault it
+    // started with.
+    if state.improvement.lock().map_err(|_| busy())?.is_some() {
+        return Err(busy());
+    }
     // A running settings save sets the active vault when it finishes, and a
     // running scan import writes into the vault it started with (review 43).
     // A finished scan stays in its slot by design and does not block.
@@ -247,6 +255,15 @@ pub async fn skill_detail(
         if !support.is_empty() {
             detail["description_support"] = serde_json::to_value(support)
                 .map_err(|error| Error::new("JSON_ERROR", error.to_string()))?;
+        }
+        // Decision أ (owner, 2026-12-08): the build would refuse accepting
+        // the pending description (risky while projects link the skill), so
+        // the window names the projects and keeps «اعتماد» off.
+        if let Ok(Some(paths)) = core::review::accept_exposed(&v, &id) {
+            detail["description_accept_blocked"] = serde_json::json!({
+                "reason_code": core::improvement::approve::STAGE_EXPOSED,
+                "linked_projects": paths,
+            });
         }
         // KIN-27 item 5: approved automatically and not reviewed since.
         if core::review::auto_approved_unreviewed(&v, &id).unwrap_or(false) {
@@ -2157,5 +2174,382 @@ mod classify_follow_up_tests {
         );
         assert!(!plain.pi_resume);
         assert_eq!(plain.pi_unreviewed.as_deref(), Some("1.8.0"));
+    }
+}
+
+// 0.9 «اقترح تحسينًا» (SPEC «0.9 — اقترح تحسينًا»; proposal §3.4–§3.8 and
+// §7). App only: these commands are outside the CLI contract, and no CLI
+// command writes or calls a model for this feature (a1). The estimate, the
+// call, the check, the preview token, the approval and the revert are all
+// kinana-core's; the bridge only runs them off the window's thread and holds
+// the cancel control of the one running call.
+
+/// The estimate of a request for `id` to `provider` (`claude` or `pi`, the
+/// window's explicit choice: core refuses Codex and anything else, with no
+/// silent switch), with the token that confirms it. Sends nothing.
+#[tauri::command]
+pub async fn improvement_estimate(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+    provider: String,
+) -> Result<core::improvement::propose::Estimate, Error> {
+    let v = state.vault()?;
+    work(move || core::improvement::propose::estimate(&v, &id, &provider)).await
+}
+
+/// Holds the improvement slot while one call runs, and frees it when the
+/// call ends, also on a panic of the worker.
+struct ImprovementSlot<'a> {
+    slot: &'a Mutex<Option<Arc<core::classify::ClassifyControl>>>,
+    control: Arc<core::classify::ClassifyControl>,
+}
+impl<'a> ImprovementSlot<'a> {
+    /// `BUSY` while another call runs: one call at a time.
+    fn claim(slot: &'a Mutex<Option<Arc<core::classify::ClassifyControl>>>) -> Result<Self, Error> {
+        let mut current = slot.lock().map_err(|_| busy())?;
+        if current.is_some() {
+            return Err(busy());
+        }
+        let control = Arc::new(core::classify::ClassifyControl::default());
+        *current = Some(control.clone());
+        Ok(Self { slot, control })
+    }
+}
+impl Drop for ImprovementSlot<'_> {
+    fn drop(&mut self) {
+        let mut current = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|control| Arc::ptr_eq(control, &self.control))
+        {
+            *current = None;
+        }
+    }
+}
+
+/// The one call the estimate `token` confirmed (core refuses a token that
+/// no longer matches with `IMPROVEMENT_PREVIEW_CHANGED`, before any call).
+/// The checked reply is saved as the skill's waiting proposal; nothing is
+/// written to the vault. `improvement_cancel` stops it.
+#[tauri::command]
+pub async fn improvement_run(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+    provider: String,
+    token: String,
+) -> Result<core::improvement::propose::Ran, Error> {
+    let v = state.vault()?;
+    let claimed = ImprovementSlot::claim(&state.improvement)?;
+    let control = claimed.control.clone();
+    let result = work(move || {
+        core::improvement::propose::run_with_control(&v, &id, &provider, &token, Some(&control))
+    })
+    .await;
+    drop(claimed);
+    result
+}
+
+/// Stops the running call, if any. `false` when it could not be stopped.
+#[tauri::command]
+pub fn improvement_cancel(state: tauri::State<'_, Desktop>) -> Result<bool, Error> {
+    let current = state.improvement.lock().map_err(|_| busy())?;
+    Ok(current.as_ref().is_none_or(|control| control.cancel()))
+}
+
+/// The waiting proposal of `id`, checked again now, with its preview token
+/// (none when it cannot be approved). Writes nothing.
+#[tauri::command]
+pub async fn improvement_preview(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+) -> Result<core::improvement::approve::Preview, Error> {
+    let v = state.vault()?;
+    work(move || core::improvement::approve::preview(&v, &id)).await
+}
+
+/// Approves the waiting proposal of `id` with the token of its preview and
+/// the box «أفهم أن الفحص صار أسوأ» (`confirm_worse`): one commit
+/// `Apply improvement for <id>`, which `undo` reverts.
+#[tauri::command]
+pub async fn improvement_apply(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+    token: String,
+    confirm_worse: bool,
+) -> Result<core::improvement::apply::ApplyReport, Error> {
+    let v = state.vault()?;
+    work(improvement_apply_job(v, id, token, confirm_worse)).await
+}
+
+/// The work of `improvement_apply`: the window's arguments, the box
+/// included, passed to core as they are (X4, cross review of 0.9).
+fn improvement_apply_job(
+    v: Vault,
+    id: String,
+    token: String,
+    confirm_worse: bool,
+) -> impl FnOnce() -> Result<core::improvement::apply::ApplyReport, Error> + Send + 'static {
+    move || core::improvement::approve::approve(&v, &id, &token, confirm_worse)
+}
+
+/// Removes the waiting proposal of `id` from the local state only.
+#[tauri::command]
+pub async fn improvement_discard(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+) -> Result<bool, Error> {
+    let v = state.vault()?;
+    work(move || core::improvement::approve::discard(&v, &id)).await
+}
+
+/// What «تراجع عن التحسين» would do, with the line differences of SKILL.md
+/// as built and of `meta/<id>.toml` for the window, or why it is refused
+/// (`IMPROVEMENT_CHANGED_SINCE`, every changed file and its commits).
+#[derive(Serialize)]
+pub struct ImprovementRevertPreview {
+    #[serde(flatten)]
+    preview: core::improvement::revert::RevertPreview,
+    /// The unified diff of SKILL.md as built, now to after the revert;
+    /// `None` when nothing differs or past the diff's limit.
+    built_diff: Option<String>,
+    /// The unified diff of `meta/<id>.toml`, as `built_diff`.
+    meta_diff: Option<String>,
+    /// The diff's limit in added plus removed lines, shown by the window.
+    diff_line_limit: usize,
+}
+fn revert_view(preview: core::improvement::revert::RevertPreview) -> ImprovementRevertPreview {
+    use core::improvement::diff;
+    let differs = |before: &str, after: &str, path: &str| {
+        (before != after)
+            .then(|| diff::unified(before, after, path))
+            .flatten()
+    };
+    let built_diff = differs(&preview.built_now, &preview.built_after, "SKILL.md");
+    let meta_diff = differs(
+        &preview.meta_now,
+        &preview.meta_after,
+        &format!("meta/{}.toml", preview.id),
+    );
+    ImprovementRevertPreview {
+        preview,
+        built_diff,
+        meta_diff,
+        diff_line_limit: diff::MAX_DIFFERENCES,
+    }
+}
+#[tauri::command]
+pub async fn improvement_revert_preview(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+) -> Result<ImprovementRevertPreview, Error> {
+    let v = state.vault()?;
+    work(move || core::improvement::revert::revert_preview(&v, &id).map(revert_view)).await
+}
+
+/// Reverts the latest approval of `id` with the token of its preview: one
+/// commit `Revert improvement for <id>`, which `undo` reverts.
+#[tauri::command]
+pub async fn improvement_revert(
+    state: tauri::State<'_, Desktop>,
+    id: String,
+    token: String,
+) -> Result<core::improvement::revert::RevertReport, Error> {
+    let v = state.vault()?;
+    work(move || core::improvement::revert::revert(&v, &id, &token)).await
+}
+
+#[cfg(test)]
+mod improvement_tests {
+    use super::*;
+
+    /// One call at a time: a second start is BUSY while the first runs, and
+    /// the slot is free again once it ends.
+    #[test]
+    fn one_improvement_call_at_a_time() {
+        let slot = Mutex::new(None);
+        let first = ImprovementSlot::claim(&slot).expect("free slot");
+        let refused = ImprovementSlot::claim(&slot)
+            .err()
+            .expect("a second call ran");
+        assert_eq!(refused.code, "BUSY");
+        drop(first);
+        assert!(slot.lock().unwrap().is_none(), "the slot stayed taken");
+        assert!(ImprovementSlot::claim(&slot).is_ok());
+    }
+
+    /// A slot freed and taken by a newer call is not freed by the older
+    /// guard.
+    #[test]
+    fn an_older_guard_leaves_a_newer_call_alone() {
+        let slot = Mutex::new(None);
+        let first = ImprovementSlot::claim(&slot).unwrap();
+        let newer = Arc::new(core::classify::ClassifyControl::default());
+        *slot.lock().unwrap() = Some(newer.clone());
+        drop(first);
+        assert!(
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|control| Arc::ptr_eq(control, &newer))
+        );
+    }
+
+    /// The cancel command reaches the running call's control.
+    #[test]
+    fn cancel_reaches_the_running_call() {
+        let slot = Mutex::new(None);
+        let running = ImprovementSlot::claim(&slot).unwrap();
+        let control = slot.lock().unwrap().clone().unwrap();
+        assert!(control.cancel());
+        assert!(running.control.is_cancelled());
+    }
+
+    /// A running call refuses a vault switch: its proposal is saved for the
+    /// vault it started with. A finished one does not.
+    #[test]
+    fn a_running_improvement_call_refuses_a_vault_switch() {
+        let home = std::env::temp_dir().join(format!(
+            "kinana-desktop-switch-improvement-{}",
+            std::process::id()
+        ));
+        let desktop = Desktop::new(&home);
+        assert!(vault_switch_allowed(&desktop).is_ok());
+        let running = ImprovementSlot::claim(&desktop.improvement).unwrap();
+        let refused = vault_switch_allowed(&desktop).expect_err("switch during a call");
+        assert_eq!(refused.code, "BUSY");
+        drop(running);
+        assert!(vault_switch_allowed(&desktop).is_ok());
+        assert!(!home.exists());
+    }
+
+    /// X4 (cross review of 0.9): the box «أفهم أن الفحص صار أسوأ» reaches
+    /// core as the window sent it. Unticked, a worse proposal is refused
+    /// with nothing written; ticked, it is approved. A bridge that always
+    /// passed `true` would approve the first call.
+    #[test]
+    fn improvement_apply_passes_confirm_worse_to_core() {
+        use kinana_core::improvement::check::{self, Evidence, ProposedEdit, Reply};
+        use kinana_core::improvement::{approve, pending};
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-desktop-improvement-apply-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // Removed when the test ends, also when an assertion fails.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let vault = Vault::new(root.join("vault"), root.join(".kinana/index-v2.db"));
+        vault.init(false).unwrap();
+        let source = root.join("source").join("api-review");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: api-review\ndescription: Review contracts\n---\n# API review\n\nWrite the mismatches as a list.\n",
+        )
+        .unwrap();
+        core::import::add(
+            &vault,
+            &source.to_string_lossy(),
+            &root.join("scratch"),
+            &core::ImportOptions::default(),
+        )
+        .unwrap();
+        core::build::build(&vault, &[], false).unwrap();
+        let reply = Reply {
+            edits: vec![ProposedEdit {
+                old: "as a list.\n".into(),
+                // Risky and within the allow list (S3 refuses the rest outright).
+                new: "as a list.\nFirst clear the old results with rm -rf cache before the list.\n"
+                    .into(),
+                evidence: vec![Evidence::Rule {
+                    rule: "ST-1".into(),
+                }],
+            }],
+            description: None,
+            summary: "Clear the old results first.".into(),
+        };
+        pending::save(
+            &vault,
+            pending::Pending {
+                provider: "claude".into(),
+                model: None,
+                created_at: "2026-12-06T10:00:00Z".into(),
+                checked: check::check(&vault, "api-review", &reply).unwrap(),
+            },
+        )
+        .unwrap();
+        let preview = approve::preview(&vault, "api-review").unwrap();
+        assert!(preview.worse, "{:?}", preview.checked.audit);
+        let token = preview.preview_token.unwrap();
+        let head = core::gitlog::head(&vault.root).unwrap();
+        let refused =
+            improvement_apply_job(vault.clone(), "api-review".into(), token.clone(), false)()
+                .expect_err("approved without the box");
+        assert_eq!(refused.code, approve::AUDIT_WORSE_UNCONFIRMED);
+        assert_eq!(core::gitlog::head(&vault.root).unwrap(), head);
+        let report = improvement_apply_job(vault.clone(), "api-review".into(), token, true)()
+            .expect("approved with the box");
+        assert!(report.committed);
+        assert_ne!(core::gitlog::head(&vault.root).unwrap(), head);
+    }
+
+    fn preview(meta_after: &str, built_after: &str) -> core::improvement::revert::RevertPreview {
+        core::improvement::revert::RevertPreview {
+            id: "api-review".into(),
+            apply_commit: core::gitlog::LogEntry {
+                commit: "a".repeat(40),
+                subject: "Apply improvement for api-review".into(),
+                time: "2026-12-06T10:00:00+00:00".into(),
+            },
+            reason_code: None,
+            changed: Vec::new(),
+            preview_token: Some("ir1.x".into()),
+            linked_projects: Vec::new(),
+            meta_now: "id = \"api-review\"\n[improvement]\n".into(),
+            meta_after: meta_after.into(),
+            built_now: "---\nname: api-review\n---\nCompare every file.\nWrite a list.\n".into(),
+            built_after: built_after.into(),
+        }
+    }
+
+    /// The revert preview carries the line differences core computes, and
+    /// every field of core's preview as it is.
+    #[test]
+    fn the_revert_preview_shows_core_line_differences() {
+        let view = revert_view(preview(
+            "id = \"api-review\"\n",
+            "---\nname: api-review\n---\nWrite a list.\n",
+        ));
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["preview_token"], "ir1.x");
+        assert_eq!(
+            value["apply_commit"]["subject"],
+            "Apply improvement for api-review"
+        );
+        assert!(value["changed"].as_array().unwrap().is_empty());
+        // Decision أ: the projects linking the skill reach the window.
+        assert!(value["linked_projects"].as_array().unwrap().is_empty());
+        let built = view.built_diff.as_deref().unwrap();
+        assert!(built.contains("-Compare every file.\n"), "{built}");
+        assert!(!built.contains("+Compare"), "{built}");
+        let meta = view.meta_diff.as_deref().unwrap();
+        assert!(meta.contains("meta/api-review.toml"), "{meta}");
+        assert!(meta.contains("-[improvement]\n"), "{meta}");
+        assert_eq!(
+            view.diff_line_limit,
+            core::improvement::diff::MAX_DIFFERENCES
+        );
+        // Nothing differs: no diff, not an empty one.
+        let same = preview(
+            "id = \"api-review\"\n[improvement]\n",
+            "---\nname: api-review\n---\nCompare every file.\nWrite a list.\n",
+        );
+        let view = revert_view(same);
+        assert!(view.built_diff.is_none() && view.meta_diff.is_none());
     }
 }

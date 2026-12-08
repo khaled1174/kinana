@@ -354,10 +354,22 @@ fn migrate_needs_no_cli_path_without_a_legacy_router() {
         .root
         .join("x/AppTranslocation/ABC/d/Kinana.app/Contents/MacOS/kinana");
     let out = run_copy(&s, &cli, &["migrate", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let compat = s.root.join("bin/skillsbox");
-    let out = run_copy(&s, &compat, &["init", "--install-router", "--dry-run", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = run_copy(
+        &s,
+        &compat,
+        &["init", "--install-router", "--dry-run", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["router"]["cli_path"], compat.to_str().unwrap());
 }

@@ -510,13 +510,15 @@ fn config_bytes(vault: &Vault, config: &BoxConfig) -> Result<Vec<u8>> {
             table.insert(key.into(), updated.get(key).unwrap().clone());
         }
     }
+    // Always written with its value, `false` included (0.9, owner
+    // 2026-12-05): 0.7 reads its absence as on.
+    table.insert(
+        AUTO_APPROVE_KEY.into(),
+        toml::Value::Boolean(config.auto_approve_descriptions),
+    );
     // Only what differs from the defaults is written; nothing for a vault
     // that keeps them (0.3).
-    for key in [
-        "classification_pi",
-        "classification_claude",
-        "auto_approve_descriptions",
-    ] {
+    for key in ["classification_pi", "classification_claude"] {
         if let Some(value) = updated.get(key) {
             table.insert(key.into(), value.clone());
         } else {
@@ -532,6 +534,62 @@ fn config_bytes(vault: &Vault, config: &BoxConfig) -> Result<Vec<u8>> {
         }
     }
     Ok(toml::to_string_pretty(&document)?.into_bytes())
+}
+
+const AUTO_APPROVE_KEY: &str = "auto_approve_descriptions";
+/// The subject of the commit [`record_auto_approval_off`] makes.
+pub const AUTO_APPROVAL_OFF_SUBJECT: &str = "Record auto_approve_descriptions = false in box.toml";
+
+/// 0.9 (owner, 2026-12-05 after RC2; 0.9-plan, items added by the owner,
+/// 5): a vault written before 0.9 has no `auto_approve_descriptions` line
+/// while the approval is off, and 0.7 reads that absence as on. Before the
+/// first commit a writer of this version makes in such a vault, the line is
+/// recorded as `false` in a commit of its own that holds box.toml alone,
+/// published and committed the way a settings save is, so `undo` can
+/// revert it. The line is added at the top of the file and nothing else in
+/// it changes. A vault that names the setting, on or off, is left as it is
+/// and nothing is read but box.toml. The caller holds the state lease, is
+/// past its dry run and preview, and has checked that the vault is clean.
+/// `undo`, and the confirmations whose token binds box.toml or the head
+/// commit (`update --confirm`, `doctor --repair --confirm`), do not call it.
+pub(crate) fn record_auto_approval_off(vault: &Vault) -> Result<bool> {
+    let path = index::validate_path(&vault.root.join("box.toml"))?;
+    let before = fs::read(&path)?;
+    let text = std::str::from_utf8(&before)
+        .map_err(|e| Error::new("INVALID_CONFIG", format!("box.toml is not UTF-8: {e}")))?;
+    let document: toml::Value = toml::from_str(text)?;
+    let table = document
+        .as_table()
+        .ok_or_else(|| Error::new("INVALID_CONFIG", "Expected a settings table"))?;
+    if table.contains_key(AUTO_APPROVE_KEY) {
+        return Ok(false);
+    }
+    let after = format!("{AUTO_APPROVE_KEY} = false\n{text}");
+    // The new file is the old one with this one key, and nothing else.
+    let mut written: toml::Value = toml::from_str(&after)?;
+    let added = written
+        .as_table_mut()
+        .and_then(|table| table.remove(AUTO_APPROVE_KEY));
+    if added != Some(toml::Value::Boolean(false)) || written != document {
+        return Err(Error::new(
+            "INVALID_CONFIG",
+            "box.toml could not be given auto_approve_descriptions = false without changing anything else",
+        ));
+    }
+    let mut write = SettingsWrite::publish(path, after.into_bytes())?;
+    let result = gitlog::commit_paths(&vault.root, AUTO_APPROVAL_OFF_SUBJECT, &["box.toml".into()]);
+    if result.is_err() {
+        let _ = gitlog::unstage_paths(&vault.root, &["box.toml".into()]);
+    }
+    result?;
+    if !write.owned() {
+        return Err(Error::new(
+            "SETTINGS_CHANGED",
+            "Settings changed during commit",
+        ));
+    }
+    write.finished = true;
+    Ok(true)
 }
 pub(crate) fn remote_contains_credentials(raw: &str) -> bool {
     raw.trim().contains('?') || url_contains_credentials(raw)
@@ -894,7 +952,9 @@ impl SettingsWrite {
         ));
         write_temporary(
             &temporary,
-            fs::symlink_metadata(&path).ok().map(|meta| meta.permissions()),
+            fs::symlink_metadata(&path)
+                .ok()
+                .map(|meta| meta.permissions()),
             |file| file.write_all(&after),
         )?;
         let result = (|| -> Result<()> {
@@ -944,11 +1004,9 @@ impl Drop for SettingsWrite {
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     ));
                     let restore = (|| -> Result<()> {
-                        write_temporary(
-                            &temporary,
-                            Some(self.identity.permissions()),
-                            |file| file.write_all(bytes),
-                        )?;
+                        write_temporary(&temporary, Some(self.identity.permissions()), |file| {
+                            file.write_all(bytes)
+                        })?;
                         if self.owned() {
                             fs::rename(&temporary, &self.path)?;
                         }
@@ -1178,10 +1236,14 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let temporary = directory.join("written");
         let mut mode = None;
-        write_temporary(&temporary, Some(fs::Permissions::from_mode(0o644)), |file| {
-            mode = Some(file.metadata()?.permissions().mode() & 0o777);
-            file.write_all(b"vault = 1")
-        })
+        write_temporary(
+            &temporary,
+            Some(fs::Permissions::from_mode(0o644)),
+            |file| {
+                mode = Some(file.metadata()?.permissions().mode() & 0o777);
+                file.write_all(b"vault = 1")
+            },
+        )
         .unwrap();
         assert_eq!(mode, Some(0o600), "mode when the first byte was written");
         assert_eq!(
@@ -1190,9 +1252,7 @@ mod tests {
             "the target's permissions apply after the write"
         );
         let failed = directory.join("failed");
-        let error = write_temporary(&failed, None, |_| {
-            Err(std::io::Error::other("disk full"))
-        });
+        let error = write_temporary(&failed, None, |_| Err(std::io::Error::other("disk full")));
         assert!(error.is_err());
         assert!(!failed.exists(), "a failed write left its temporary file");
         fs::remove_dir_all(&directory).unwrap();

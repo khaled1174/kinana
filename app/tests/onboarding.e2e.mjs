@@ -22,10 +22,10 @@ describe('First launch on an empty HOME — 6.4',()=>{
  });
  it('classifies through the UI with the isolated provider fixture',async function(){
   this.timeout(180000);
-  await $('[data-testid="confirm-classify"]').click();await $('[data-testid="classification-result"]').waitForDisplayed({timeout:150000});const after=await invoke('skill_detail',{id:'emil-performance'});assert.equal(after.detail.metadata.classification.classified_by,'claude',await $('[data-testid="classification-result"]').getText());// KIN-27 (owner, 2026-12-05): automatic approval is off by default, so a new vault's
-  // box.toml does not name it and the proposal waits for review.
+  await $('[data-testid="confirm-classify"]').click();await $('[data-testid="classification-result"]').waitForDisplayed({timeout:150000});const after=await invoke('skill_detail',{id:'emil-performance'});assert.equal(after.detail.metadata.classification.classified_by,'claude',await $('[data-testid="classification-result"]').getText());// KIN-27 (owner, 2026-12-05): automatic approval is off by default and the proposal
+  // waits for review. Since 0.9 (owner, 2026-12-05 after RC2) a new vault's box.toml names it as false.
   assert.ok(after.detail.metadata.proposal,JSON.stringify(after.detail.metadata));assert.equal(after.detail.metadata.description.active,'original');
-  assert.doesNotMatch(readFileSync(path.join(vault,'box.toml'),'utf8'),/auto_approve_descriptions/);assert.equal(await $('[data-testid="auto-approval"]').isExisting(),false);classified='claude';
+  assert.deepEqual(readFileSync(path.join(vault,'box.toml'),'utf8').split('\n').filter(l=>l.includes('auto_approve_descriptions')),['auto_approve_descriptions = false']);assert.equal(await $('[data-testid="auto-approval"]').isExisting(),false);classified='claude';
   const trace=readFileSync(path.join(base,'classification-trace.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line));
   assert.equal(trace.length,1);
   assert.equal(trace[0].fixture,true);

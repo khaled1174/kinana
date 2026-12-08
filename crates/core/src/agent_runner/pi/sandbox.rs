@@ -230,7 +230,11 @@ pub const PROVIDER_KEYS: &[(&str, &[&str])] = &[
     ("ant-ling", &["ANT_LING_API_KEY"]),
     (
         "anthropic",
-        &["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+        &[
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ],
     ),
     ("baseten", &["BASETEN_API_KEY"]),
     ("cerebras", &["CEREBRAS_API_KEY"]),
@@ -261,15 +265,24 @@ pub const PROVIDER_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "qwen-token-plan-cn",
-        &["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+        &[
+            "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ],
     ),
     (
         "qwen-token-plan-individual",
-        &["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+        &[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            "QWEN_TOKEN_PLAN_API_KEY",
+        ],
     ),
     (
         "qwen-token-plan-individual-cn",
-        &["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+        &[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ],
     ),
     ("radius", &["RADIUS_API_KEY"]),
     ("together", &["TOGETHER_API_KEY"]),
@@ -1041,10 +1054,7 @@ mod tests {
         };
         // The run that reaches the provider keeps only its own key.
         let env = environment(inherited(), Path::new("/t"), Some(4567), Some("openai"));
-        assert!(env.contains(&(
-            "HTTPS_PROXY".into(),
-            Some("http://127.0.0.1:4567".into())
-        )));
+        assert!(env.contains(&("HTTPS_PROXY".into(), Some("http://127.0.0.1:4567".into()))));
         assert!(env.contains(&("TMPDIR".into(), Some("/t".into()))));
         for name in [
             "ANTHROPIC_API_KEY",
@@ -1247,7 +1257,9 @@ mod tests {
             for h in handles {
                 h.join().unwrap();
             }
-            lost += (0..4).filter(|i| !cached(&cache, &format!("k{round}-{i}"))).count();
+            lost += (0..4)
+                .filter(|i| !cached(&cache, &format!("k{round}-{i}")))
+                .count();
         }
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(lost, 0, "keys lost across 50 rounds of 4 concurrent saves");

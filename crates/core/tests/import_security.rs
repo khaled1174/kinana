@@ -476,8 +476,14 @@ fn scan_import_takes_the_chosen_primary_and_records_every_other_version_as_a_loc
     assert_eq!(report.variants, ["same"]);
     // The report keeps the scan's order; only the chosen version is new.
     assert_eq!(
-        paths(&report).iter().map(|(path, _)| path).collect::<Vec<_>>(),
-        paths(&preview).iter().map(|(path, _)| path).collect::<Vec<_>>()
+        paths(&report)
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        paths(&preview)
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         report
@@ -554,7 +560,11 @@ fn a_scan_import_counts_each_staged_skill_and_a_cancel_publishes_nothing() -> Re
     let vault = temp.vault()?;
     let root = temp.0.join("project/.agents/skills");
     for index in 0..6 {
-        skill(&root.join(format!("s{index}")), &format!("s{index}"), "One of six.")?;
+        skill(
+            &root.join(format!("s{index}")),
+            &format!("s{index}"),
+            "One of six.",
+        )?;
     }
     let project = [temp.0.join("project")];
     let head = gitlog::head(&vault.root)?;
@@ -582,7 +592,10 @@ fn a_scan_import_counts_each_staged_skill_and_a_cancel_publishes_nothing() -> Re
     assert_eq!(total, 6);
     assert!(done < total);
     assert!(control.cancel());
-    let error = running.join().expect("import thread").expect_err("cancelled");
+    let error = running
+        .join()
+        .expect("import thread")
+        .expect_err("cancelled");
     assert_eq!(error.code, "CANCELLED");
     assert_eq!(gitlog::head(&vault.root)?, head);
     assert_eq!(snapshot(&vault.root)?, before);

@@ -9,7 +9,7 @@
 //!
 //! Every rule comes from the official documentation of Kinana's three agents
 //! or from the Agent Skills specification, quoted word for word below with
-//! the date it was read. CL-3 and CX-1 (project budget) are deferred by the
+//! the date each was read (one date per rule since 0.9). CL-3 and CX-1 (project budget) are deferred by the
 //! owner's decision 14أ and are not implemented.
 
 use crate::{Error, Result, hash};
@@ -111,6 +111,13 @@ impl Rule {
         self.spec().id
     }
 
+    /// The rule's text, word for word: the official text a `docs` or `spec`
+    /// rule rests on, or Kinana's own wording of a `style` suggestion. Sent
+    /// with the rule's id to «اقترح تحسينًا» (proposal §3.3).
+    pub fn quote(self) -> &'static str {
+        self.spec().quote
+    }
+
     fn spec(self) -> &'static RuleSpec {
         RULES
             .iter()
@@ -148,11 +155,14 @@ const CODEX_SOURCE: &str = "learn.chatgpt.com/docs/build-skills";
 // cursor.com/docs/context/skills (the address in the proposal) redirects here.
 const CURSOR_SOURCE: &str = "cursor.com/docs/skills";
 const SPEC_SOURCE: &str = "agentskills.io/specification";
-/// Every quote below was read again on this date from the public page,
-/// without signing in and without a model. The proposal's first reading was
-/// on 2026-11-20; CL-2 and CL-4 were quoted word for word for the first time
-/// on this date (question 3, answer أ).
-const READ_ON: &str = "2026-11-28";
+/// The date most quotes below were read again from the public page, without
+/// signing in and without a model. The proposal's first reading was on
+/// 2026-11-20; CL-2 and CL-4 were quoted word for word for the first time on
+/// this date (0.6, question 3, answer أ).
+const READ_2026_11_28: &str = "2026-11-28";
+/// CL-2 and CL-4 were read again word for word on this date (0.9, SPEC
+/// «C18»; evidence `docs/evidence/0.9/c18/claude-skills-2026-12-06.txt`).
+const READ_2026_12_06: &str = "2026-12-06";
 
 struct RuleSpec {
     rule: Rule,
@@ -161,9 +171,11 @@ struct RuleSpec {
     category: Category,
     effect: Effect,
     source: Option<&'static str>,
+    /// The date `quote` was read from `source` (each rule its own, SPEC 0.9
+    /// «C18»). `None` for a style rule, which has no source.
+    read_on: Option<&'static str>,
     /// The official text a `docs` or `spec` rule rests on, word for word;
     /// for a `style` rule, Kinana's own wording of the suggestion.
-    #[cfg_attr(not(test), allow(dead_code))]
     quote: &'static str,
 }
 
@@ -175,6 +187,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::LoadsWithCaveat,
         source: Some(CLAUDE_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "the combined `description` and `when_to_use` text is truncated at 1,536 characters in the skill listing to reduce context usage.",
     },
     RuleSpec {
@@ -184,6 +197,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::Hint,
         source: Some(CLAUDE_SOURCE),
+        read_on: Some(READ_2026_12_06),
         quote: "Keep `SKILL.md` under 500 lines. Move detailed reference material to separate files.",
     },
     RuleSpec {
@@ -193,6 +207,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::Loads,
         source: Some(CLAUDE_SOURCE),
+        read_on: Some(READ_2026_12_06),
         quote: "Set to `true` to prevent Claude from automatically loading this skill. Use for workflows you want to trigger manually with `/name`.",
     },
     RuleSpec {
@@ -202,6 +217,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::LoadsWithCaveat,
         source: Some(CODEX_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "allow_implicit_invocation (default: true): When false, Codex won’t implicitly invoke the skill based on user prompt; explicit $skill invocation still works.",
     },
     RuleSpec {
@@ -211,6 +227,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::Loads,
         source: Some(CODEX_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "Codex scans .agents/skills in every directory from your current working directory up to the repository root",
     },
     RuleSpec {
@@ -220,6 +237,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::ContradictsDocs,
         source: Some(CURSOR_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "Lowercase letters, numbers, and hyphens only. Must match the parent folder name.",
     },
     RuleSpec {
@@ -229,6 +247,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::Loads,
         source: Some(CURSOR_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "When `true`, the skill is only included when explicitly invoked via `/skill-name`",
     },
     RuleSpec {
@@ -238,6 +257,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Docs,
         effect: Effect::Loads,
         source: Some(CURSOR_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "For compatibility, Cursor also loads skills from Claude and Codex directories: `.claude/skills/`, `.codex/skills/`, `~/.claude/skills/`, and `~/.codex/skills/`",
     },
     RuleSpec {
@@ -247,6 +267,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Spec,
         effect: Effect::Hint,
         source: Some(SPEC_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "Must be 1-64 characters. May only contain unicode lowercase alphanumeric characters (`a-z`, `0-9`) and hyphens (`-`). Must not start or end with a hyphen (-). Must not contain consecutive hyphens (--). Must match the parent directory name.",
     },
     RuleSpec {
@@ -256,6 +277,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Spec,
         effect: Effect::Hint,
         source: Some(SPEC_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "Must be 1-1024 characters",
     },
     RuleSpec {
@@ -265,6 +287,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Spec,
         effect: Effect::Hint,
         source: Some(SPEC_SOURCE),
+        read_on: Some(READ_2026_11_28),
         quote: "Keep your main SKILL.md under 500 lines",
     },
     // Style suggestions (§2): Kinana's own, with no official source and no
@@ -277,6 +300,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Style,
         effect: Effect::Hint,
         source: None,
+        read_on: None,
         quote: "The description is shorter than 40 characters.",
     },
     RuleSpec {
@@ -286,6 +310,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Style,
         effect: Effect::Hint,
         source: None,
+        read_on: None,
         quote: "A relative link in SKILL.md names a file that is not inside the skill directory.",
     },
     RuleSpec {
@@ -295,6 +320,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Style,
         effect: Effect::Hint,
         source: None,
+        read_on: None,
         quote: "SKILL.md is longer than 500 lines and the skill has no supporting reference files.",
     },
     RuleSpec {
@@ -304,6 +330,7 @@ const RULES: &[RuleSpec] = &[
         category: Category::Style,
         effect: Effect::Hint,
         source: None,
+        read_on: None,
         quote: "evals.json is present and invalid.",
     },
 ];
@@ -503,7 +530,7 @@ fn finding(spec: &RuleSpec) -> Finding {
         category: spec.category,
         effect: spec.effect,
         source: sourced.then(|| spec.source.unwrap_or_default().to_string()),
-        read_on: sourced.then(|| READ_ON.to_string()),
+        read_on: sourced.then(|| spec.read_on.unwrap_or_default().to_string()),
     }
 }
 
@@ -865,7 +892,10 @@ mod tests {
         assert_eq!(rows[0].agent, LoadAgent::Claude);
         assert_eq!(rows[0].status, Effect::LoadsWithCaveat);
         assert_eq!(rows[0].findings[0].source.as_deref(), Some(CLAUDE_SOURCE));
-        assert_eq!(rows[0].findings[0].read_on.as_deref(), Some(READ_ON));
+        assert_eq!(
+            rows[0].findings[0].read_on.as_deref(),
+            Some(READ_2026_11_28)
+        );
     }
 
     #[test]
@@ -1028,6 +1058,57 @@ mod tests {
             );
         }
         assert_eq!(RULES.len(), Rule::ALL.len());
+    }
+
+    /// 0.9 acceptance 22 (SPEC «C18»): every implemented docs or spec rule
+    /// has its quote, its source and its own read date; CL-2 and CL-4 were
+    /// read again on 2026-12-06, and their quotes are in that day's evidence
+    /// word for word. Style rules are Kinana's own wording: no source, no date.
+    #[test]
+    fn c1_each_rule_has_quote_date_source() {
+        let is_date = |date: &str| {
+            date.len() == 10
+                && date.char_indices().all(|(at, c)| match at {
+                    4 | 7 => c == '-',
+                    _ => c.is_ascii_digit(),
+                })
+        };
+        for spec in RULES {
+            assert!(!spec.quote.trim().is_empty(), "{}", spec.id);
+            match spec.category {
+                Category::Docs | Category::Spec => {
+                    assert!(spec.source.is_some_and(|s| !s.is_empty()), "{}", spec.id);
+                    let date = spec.read_on.expect(spec.id);
+                    assert!(is_date(date), "{}: {date}", spec.id);
+                    let expected = match spec.rule {
+                        Rule::Cl2 | Rule::Cl4 => "2026-12-06",
+                        _ => "2026-11-28",
+                    };
+                    assert_eq!(date, expected, "{}", spec.id);
+                    // The contract carries the same date.
+                    assert_eq!(finding(spec).read_on.as_deref(), Some(expected));
+                    assert_eq!(finding(spec).source.as_deref(), spec.source);
+                }
+                Category::Style => {
+                    assert_eq!(spec.read_on, None, "{}", spec.id);
+                    assert_eq!(finding(spec).read_on, None);
+                }
+            }
+        }
+        let evidence = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/evidence/0.9/c18/claude-skills-2026-12-06.txt"),
+        )
+        .unwrap();
+        assert!(evidence.contains("source: https://code.claude.com/docs/en/skills\n"));
+        assert!(evidence.contains("fetched: 2026-12-06T"));
+        // The HTML marks code with <code>; the quotes with backticks.
+        let text = evidence.replace("<code>", "`").replace("</code>", "`");
+        for rule in [Rule::Cl2, Rule::Cl4] {
+            let spec = rule.spec();
+            assert_eq!(spec.source, Some(CLAUDE_SOURCE));
+            assert!(text.contains(spec.quote), "{}", spec.id);
+        }
     }
 
     #[test]

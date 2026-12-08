@@ -127,7 +127,12 @@ fn item20_the_published_070_and_this_version_share_the_stored_fingerprints() {
     assert!(list.to_string().contains("\"review\""), "{list}");
     let again = run(&beta, &s, &["show", "review"], 0);
     assert_eq!(again["metadata"]["content_hash"], recorded.as_str());
-    run(&beta, &s, &["status", "--project", project.to_str().unwrap()], 0);
+    run(
+        &beta,
+        &s,
+        &["status", "--project", project.to_str().unwrap()],
+        0,
+    );
     assert_eq!(fs::read(&meta).unwrap(), stored);
 
     // A vault this version creates: 0.7 reads the same stored hash.

@@ -73,8 +73,13 @@ pub fn review_shown(
     };
     if decision == ReviewDecision::Preview {
         if let Some(proposal) = &metadata.proposal {
-            report.support =
-                support(vault, id, &manifest.description, &metadata.description, proposal);
+            report.support = support(
+                vault,
+                id,
+                &manifest.description,
+                &metadata.description,
+                proposal,
+            );
         }
         return Ok(report);
     }
@@ -106,8 +111,9 @@ pub fn review_shown(
             crate::agent_runner::validate_proposal(&proposal, &(&vault.config()?).into())?;
             metadata.description.improved = Some(proposal.improved_description);
             metadata.description.active = "improved".into();
-            metadata.description.approved_at =
-                Some(fresh_timestamp(metadata.description.approved_at.as_deref())?);
+            metadata.description.approved_at = Some(fresh_timestamp(
+                metadata.description.approved_at.as_deref(),
+            )?);
             metadata.proposal = None;
             metadata.proposal_source_changed = None;
         }
@@ -141,8 +147,9 @@ pub fn review_shown(
                     "There is no approved improved description to keep",
                 ));
             }
-            metadata.description.approved_at =
-                Some(fresh_timestamp(metadata.description.approved_at.as_deref())?);
+            metadata.description.approved_at = Some(fresh_timestamp(
+                metadata.description.approved_at.as_deref(),
+            )?);
         }
         ReviewDecision::Preview => {}
     }
@@ -154,18 +161,58 @@ pub fn review_shown(
         &BTreeMap::from([(id.to_string(), bytes)]),
         &format!("Review description for {id}: {}", report.decision),
         dry_run,
-    )?;
+    )
+    .map_err(|error| {
+        // The build refuses a risky description while projects link the
+        // skill: say which projects and what to do (decision أ).
+        if error.code != crate::improvement::approve::STAGE_EXPOSED {
+            return error;
+        }
+        use crate::improvement::approve;
+        match approve::projects(vault, id) {
+            Ok(projects) => approve::stage_exposed_at(&approve::linked_paths(&projects)),
+            Err(_) => error,
+        }
+    })?;
     report.active = active;
     report.committed = result.committed;
     report.build = result.built;
     Ok(report)
 }
 
+/// Whether accepting the waiting description would be refused by the
+/// build because the description makes the skill risky while projects link
+/// it (owner, 2026-12-08, decision أ): the linked projects' paths, so the
+/// window can name them before the user accepts; `None` when there is no
+/// waiting description or the build would take it. A preview only: nothing
+/// is written.
+pub fn accept_exposed(vault: &Vault, id: &str) -> Result<Option<Vec<std::path::PathBuf>>> {
+    use crate::improvement::approve;
+    let mut metadata = edit::read_metadata(vault, id)?;
+    let Some(proposal) = metadata.proposal.take() else {
+        return Ok(None);
+    };
+    metadata.description.improved = Some(proposal.improved_description);
+    metadata.description.active = "improved".into();
+    metadata.description.approved_at = Some(crate::import::timestamp()?);
+    metadata.proposal_source_changed = None;
+    match crate::build::preview(
+        vault,
+        &[id.to_owned()],
+        &BTreeMap::from([(id.to_owned(), metadata)]),
+    ) {
+        Err(error) if error.code == approve::STAGE_EXPOSED => {
+            Ok(Some(approve::linked_paths(&approve::projects(vault, id)?)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The current time as an approval time, never equal to `previous`: the
 /// time has one-second steps, and an approval in the same second as the
 /// automatic one would otherwise look like it (KIN-27 item 5). Waits for
 /// the next second at most once.
-fn fresh_timestamp(previous: Option<&str>) -> Result<String> {
+pub(crate) fn fresh_timestamp(previous: Option<&str>) -> Result<String> {
     let mut now = crate::import::timestamp()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
     while previous == Some(now.as_str()) && std::time::Instant::now() < deadline {
@@ -393,12 +440,13 @@ pub fn support(
     description: &crate::Description,
     proposal: &crate::ClassificationProposal,
 ) -> Vec<crate::description_support::SentenceSupport> {
-    let mut sentences = crate::description_support::check(
-        &vault.root.join("skills").join(id),
+    let mut sentences =
+        crate::description_support::check(&vault.root.join("skills").join(id), original, proposal);
+    sentences.extend(dropped(
         original,
-        proposal,
-    );
-    sentences.extend(dropped(original, description, &proposal.improved_description));
+        description,
+        &proposal.improved_description,
+    ));
     sentences
 }
 

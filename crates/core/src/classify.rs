@@ -289,11 +289,7 @@ fn classify_inner(
     let estimated_agent_calls = if uses_claude { targets.len() } else { 0 };
     // A resume approved for Pi runs Pi alone, so Pi is its only provider.
     let providers = providers(
-        if pi_resume {
-            "pi"
-        } else {
-            &options.agent
-        },
+        if pi_resume { "pi" } else { &options.agent },
         estimated_agent_calls,
         config.classification_pi.enabled,
     );
@@ -1714,7 +1710,9 @@ mod tests {
                 std::fs::create_dir_all(&source).unwrap();
                 std::fs::write(
                     source.join("SKILL.md"),
-                    format!("---\nname: {name}\ndescription: Review React components\n---\n# {name}\n"),
+                    format!(
+                        "---\nname: {name}\ndescription: Review React components\n---\n# {name}\n"
+                    ),
                 )
                 .unwrap();
                 crate::import::add(

@@ -566,7 +566,8 @@ fn lowering_to_zero_reports_the_number_of_reports_the_preview_showed() {
     t.enable(&app, "claude");
     t.submit(&app, &input("api-review", "claude"), T0).unwrap();
     let later = T0 + 30 * DAY;
-    t.submit(&app, &input("ui-review", "claude"), later).unwrap();
+    t.submit(&app, &input("ui-review", "claude"), later)
+        .unwrap();
     // The first report is past the retention now and no longer shown.
     let now = T0 + 91 * DAY;
     let preview = skill_health::preview_health_off_at(&t.vault, &app, "claude", now).unwrap();
@@ -680,7 +681,10 @@ fn a_saved_field_that_a1_withholds_is_withheld_again_when_read() {
         Some("Ran the review on the endpoints")
     );
     let json = serde_json::to_string(&health).unwrap();
-    assert!(!json.to_lowercase().contains(&SECRET.to_lowercase()), "{json}");
+    assert!(
+        !json.to_lowercase().contains(&SECRET.to_lowercase()),
+        "{json}"
+    );
     let quiet = skill_health::health_at(&t.vault, "api-review", false, T0 + 1).unwrap();
     assert_eq!(quiet.reports.items[0].withheld, ["happened", "fix"]);
     assert_eq!(t.state_bytes(), before, "a read writes nothing");
@@ -781,7 +785,10 @@ fn a_saved_withheld_name_that_is_not_a_field_is_not_shown() {
     fs::write(t.state_file(), serde_json::to_vec(&saved).unwrap()).unwrap();
     let health = skill_health::health_at(&t.vault, "api-review", true, T0 + 1).unwrap();
     let json = serde_json::to_string(&health).unwrap();
-    assert!(!json.to_lowercase().contains(&SECRET.to_lowercase()), "{json}");
+    assert!(
+        !json.to_lowercase().contains(&SECRET.to_lowercase()),
+        "{json}"
+    );
 }
 
 /// XR round 2 (17c): the other saved text of a report that health_at returns

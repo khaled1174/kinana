@@ -200,6 +200,196 @@ pub fn reports_at(vault: &Vault, now: u64) -> Result<Vec<HealthReport>> {
         .collect())
 }
 
+/// `report` with its saved text tested by A1 again, as [`health`] shows it:
+/// the local file may have been edited, or written under older rules. A
+/// field that may reveal a secret becomes withheld (`None`, `fix` as
+/// `Some(None)`) and its name is added to `withheld`. Nothing is rewritten.
+/// «اقترح تحسينًا» sends and verifies a quote against [`for_model`], which
+/// starts with this (S4, security review of 0.9).
+pub(crate) fn tested_again(mut report: HealthReport) -> HealthReport {
+    let mut withhold = |name: &str, value: &mut Option<String>| {
+        if value.as_deref().is_some_and(audit::may_reveal_secret) {
+            *value = None;
+            if !report.withheld.iter().any(|field| field == name) {
+                report.withheld.push(name.to_owned());
+            }
+        }
+    };
+    withhold("tried", &mut report.tried);
+    withhold("expected", &mut report.expected);
+    withhold("happened", &mut report.happened);
+    if let Some(fix) = report.fix.as_mut() {
+        withhold("fix", fix);
+    }
+    report
+}
+
+/// A report as «اقترح تحسينًا» sends it to the model and verifies a quote
+/// against it: [`tested_again`], then every absolute path in its text
+/// written as `~/…` under the home folder, or `<path>` elsewhere (L5, owner
+/// decision 2026-12-06). Nothing is rewritten in the saved reports.
+pub(crate) fn for_model(report: HealthReport) -> HealthReport {
+    let home = std::env::var_os("HOME").and_then(|home| home.into_string().ok());
+    for_model_with(report, home.as_deref())
+}
+
+/// [`for_model`] with the home folder given.
+pub(crate) fn for_model_with(report: HealthReport, home: Option<&str>) -> HealthReport {
+    let mut report = tested_again(report);
+    let redact = |value: &mut Option<String>| {
+        if let Some(text) = value.as_mut() {
+            *text = paths_redacted(text, home);
+        }
+    };
+    redact(&mut report.tried);
+    redact(&mut report.expected);
+    redact(&mut report.happened);
+    if let Some(fix) = report.fix.as_mut() {
+        redact(fix);
+    }
+    report
+}
+
+/// First folders of an absolute path read as a path even alone (`/tmp`).
+const PATH_ROOTS: &[&str] = &[
+    "Applications",
+    "Library",
+    "System",
+    "Users",
+    "Volumes",
+    "bin",
+    "cores",
+    "dev",
+    "etc",
+    "home",
+    "mnt",
+    "nix",
+    "opt",
+    "private",
+    "proc",
+    "root",
+    "sbin",
+    "srv",
+    "tmp",
+    "usr",
+    "var",
+];
+
+/// `text` with the home folder written `~` and every other absolute path
+/// `<path>`. An absolute path starts with `/` where a word cannot go on:
+/// at the start, after anything but a letter, a digit or one of
+/// `./~\_-$%+@`, or right after a one-letter option (`-I/usr/include`).
+/// It has two folders or more, or one of [`PATH_ROOTS`]. A Windows path
+/// starts with a drive letter and `:\` (or `:/`), a network path with
+/// `\\` (`\\?\` and `\\.\` too). A slash, a root folder of
+/// [`PATH_ROOTS`] and another slash start a path after anything
+/// (`file://localhost/Users/a`, `--out/Users/a`, `مسار/Users/a`). In
+/// `file:///x` the path starts at the third slash. A path ends at
+/// whitespace, a quote, a closing bracket, `,`, `;`, `|` or `*`, and it
+/// takes in the next words after single spaces that go on with its
+/// separator (`/Users/a/My Projects/b`), so no folder name is left
+/// behind. A URL (`https://…`), a slash inside a word (`and/or`) and
+/// `~/x` are left as they are.
+pub(crate) fn paths_redacted(text: &str, home: Option<&str>) -> String {
+    let stops = |c: char| c.is_whitespace() || "\"'`)]}>,;|*«»“”‘’".contains(c);
+    let in_word = |c: char| c.is_alphanumeric() || "./~\\_-$%+@".contains(c);
+    let home = home
+        .map(|home| home.trim_end_matches('/'))
+        .filter(|home| home.len() > 1 && home.starts_with('/'));
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut previous: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let boundary = previous.is_none_or(|p| !in_word(p)) || after_short_option(&out);
+        if boundary && rest.starts_with("///") {
+            out.push_str("//");
+            rest = &rest[2..];
+            continue;
+        }
+        let drive = boundary
+            && c.is_ascii_alphabetic()
+            && (rest[1..].starts_with(":\\") || rest[1..].starts_with(":/"));
+        let network = boundary
+            && rest.starts_with("\\\\")
+            && (rest[2..].starts_with(|c: char| c.is_alphanumeric())
+                || rest[2..].starts_with("?\\")
+                || rest[2..].starts_with(".\\"));
+        let windows = drive || network;
+        // `/Users/…` after anything (`file://localhost/Users/a`,
+        // `--out/Users/a`): a root folder followed by another.
+        let rooted = c == '/'
+            && previous != Some('~')
+            && PATH_ROOTS.iter().any(|root| {
+                // Folder names on macOS do not depend on case.
+                rest.get(1..=root.len())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(root))
+                    && rest[1 + root.len()..].starts_with('/')
+            });
+        if ((boundary && (c == '/' || windows)) || rooted) && !rest.starts_with("//") {
+            let separator = if windows { '\\' } else { '/' };
+            let mut end = rest.find(stops).unwrap_or(rest.len());
+            // Folder names with spaces: the next words that go on with the
+            // separator belong to the path.
+            while let Some(next) = rest[end..].strip_prefix(' ') {
+                let length = next.find(stops).unwrap_or(next.len());
+                let word = &next[..length];
+                if word.is_empty()
+                    || !word.contains(separator)
+                    || word.starts_with(['/', '\\', '~'])
+                    || word.contains("://")
+                {
+                    break;
+                }
+                end += 1 + length;
+            }
+            let run = rest[..end].trim_end_matches(['.', ':', '!', '?']);
+            if !run.is_empty() {
+                let replaced = if windows {
+                    Some("<path>".to_owned())
+                } else if let Some(home) = home
+                    && let Some(after) = run.strip_prefix(home)
+                    && (after.is_empty() || after.starts_with('/'))
+                {
+                    Some(format!("~{after}"))
+                } else {
+                    let folders: Vec<&str> = run[1..]
+                        .split('/')
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    (folders.len() >= 2
+                        || folders.first().is_some_and(|first| {
+                            PATH_ROOTS
+                                .iter()
+                                .any(|root| root.eq_ignore_ascii_case(first))
+                        }))
+                    .then(|| "<path>".to_owned())
+                };
+                if let Some(replaced) = replaced {
+                    out.push_str(&replaced);
+                    rest = &rest[run.len()..];
+                    previous = run.chars().next_back();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        previous = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// `out` ends with a one-letter option (`-I`) that starts a word.
+fn after_short_option(out: &str) -> bool {
+    let mut back = out.chars().rev();
+    match (back.next(), back.next(), back.next()) {
+        (Some(letter), Some('-'), before) => {
+            letter.is_ascii_alphabetic() && before.is_none_or(char::is_whitespace)
+        }
+        _ => false,
+    }
+}
+
 /// Validate and save one report from the project that contains `cwd`.
 /// With `dry_run`, everything is checked and nothing is written.
 pub fn submit(
@@ -808,8 +998,8 @@ pub fn parse_utc(text: &str) -> Option<u64> {
 pub const HEALTH_ITEMS: usize = 10;
 
 /// What `kinana health <skill-id> --json` prints (`docs/0.6-json-proposal.md`
-/// §2): the levels, the skill's reports, C18, `evals.json` and, since 0.8,
-/// `evals/EVAL.md`. Read only.
+/// §2): the levels, the skill's reports, C18, `evals.json`, since 0.8
+/// `evals/EVAL.md`, and since 0.9 the approved improvement. Read only.
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
     pub skill_id: String,
@@ -821,6 +1011,9 @@ pub struct Health {
     pub evals: crate::evals::Evals,
     /// `evals/EVAL.md` (0.8), read from the same copy as `evals`.
     pub eval_guide: crate::eval_guide::EvalGuide,
+    /// 0.9 «اقترح تحسينًا»: absent until an improvement is approved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub improvement: Option<crate::improvement::health::HealthImprovement>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -981,6 +1174,7 @@ pub fn health_at(vault: &Vault, id: &str, text: bool, now: u64) -> Result<Health
         agent_load: crate::agent_load::check(&skill_dir)?,
         evals: crate::evals::read(&skill_dir)?,
         eval_guide: crate::eval_guide::read(&skill_dir)?,
+        improvement: crate::improvement::health::for_health(vault, id, now)?,
     })
 }
 
@@ -998,6 +1192,94 @@ pub fn health_skill_dir(vault: &Vault, id: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l5_absolute_paths_are_written_home_or_path() {
+        let home = Some("/Users/someone");
+        let cases = [
+            (
+                "Opened /Users/someone/work/api/src/lib.rs and failed.",
+                "Opened ~/work/api/src/lib.rs and failed.",
+            ),
+            (
+                "The vault at /Users/someone is fine.",
+                "The vault at ~ is fine.",
+            ),
+            (
+                "Wrote /private/var/folders/x/T/out.json, then /tmp.",
+                "Wrote <path>, then <path>.",
+            ),
+            (
+                "cd \"/Volumes/Work Disk\" failed",
+                "cd \"<path> Disk\" failed",
+            ),
+            // Review of L5, 2026-12-06: where a path may start and end.
+            ("file:///Users/other/acme/x.rs", "file://<path>"),
+            (
+                "error:/Users/other/acme/x.rs:3 failed",
+                "error:<path> failed",
+            ),
+            ("**/Users/other/acme/x.rs**", "**<path>**"),
+            ("cc -I/Users/other/acme/include", "cc -I<path>"),
+            ("«/Users/other/acme/a»", "«<path>»"),
+            ("مسار:/Users/other/acme/a", "مسار:<path>"),
+            (r"Open \\fileserver\acme\plan.docx now", "Open <path> now"),
+            (r"Run C:\Program Files\Acme\x.exe now", "Run <path> now"),
+            (
+                "Opened /Users/someone/My Projects/acme/a.rs today",
+                "Opened ~/My Projects/acme/a.rs today",
+            ),
+            (
+                "Read /Users/other/My Projects/acme/a.rs today",
+                "Read <path> today",
+            ),
+            ("path=/opt/homebrew/bin/jq", "path=<path>"),
+            // Round 2 of the review: a root folder starts a path after
+            // anything.
+            (
+                "file://localhost/Users/other/acme/x.rs",
+                "file://localhost<path>",
+            ),
+            (
+                "vscode://file/Users/other/acme/x.rs:3",
+                "vscode://file<path>",
+            ),
+            ("مسار/Users/other/acme/a", "مسار<path>"),
+            ("--out/Users/other/acme/a", "--out<path>"),
+            // Round 3: a root folder in any case.
+            ("--out/users/other/acme/a", "--out<path>"),
+            ("Saw /TMP alone", "Saw <path> alone"),
+            (r"Open \\?\C:\Users\other\x.txt now", "Open <path> now"),
+            (r"Open \\.\pipe\acme now", "Open <path> now"),
+            (
+                "Kept ~/Library/Caches/x as is.",
+                "Kept ~/Library/Caches/x as is.",
+            ),
+            (
+                r"Saved to C:\Users\someone\x.txt today",
+                "Saved to <path> today",
+            ),
+            // Another user's folder is not the home folder.
+            ("Read /Users/someoneelse/notes.md", "Read <path>"),
+            // Left as they are: a URL, a slash in a word, a command name.
+            (
+                "See https://example.invalid/a/b and/or run /help.",
+                "See https://example.invalid/a/b and/or run /help.",
+            ),
+            (
+                "Already ~/work/x and 1/2 of it.",
+                "Already ~/work/x and 1/2 of it.",
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(paths_redacted(text, home), expected, "{text:?}");
+        }
+        // Without a home folder, a path under it is `<path>` too.
+        assert_eq!(
+            paths_redacted("Opened /Users/someone/work/a.rs.", None),
+            "Opened <path>."
+        );
+    }
 
     #[test]
     fn utc_times_round_trip_and_reject_other_text() {
@@ -1019,16 +1301,13 @@ mod tests {
 
     #[test]
     fn health_reads_the_recorded_hash_without_hashing_a_source_folder() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!(
-                "kinana-health-digest-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-health-digest-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);

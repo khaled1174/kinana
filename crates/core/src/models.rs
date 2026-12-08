@@ -69,13 +69,13 @@ pub struct BoxConfig {
     /// 0.3 (owner 2026-11-24; r5, widened in r6): after a classification,
     /// the proposed descriptions of skills that are not risky in the audit
     /// are approved in one commit of their own. Off unless the user turns
-    /// it on (owner, 2026-12-05; on by default from 0.3 to 0.8.0-beta-rc1);
-    /// written to box.toml only when on.
-    #[serde(default, skip_serializing_if = "is_off")]
+    /// it on (owner, 2026-12-05; on by default from 0.3 to 0.8.0-beta-rc1).
+    /// Always written to box.toml with its value, `false` included (0.9,
+    /// owner 2026-12-05): 0.7 reads its absence as on. A vault written
+    /// before 0.9 gets the line on its first commit from 0.9
+    /// ([`crate::settings::record_auto_approval_off`]).
+    #[serde(default)]
     pub auto_approve_descriptions: bool,
-}
-fn is_off(value: &bool) -> bool {
-    !*value
 }
 
 /// Empty values delegate model and effort selection to Claude Code.
@@ -403,6 +403,11 @@ pub struct SkillMetadata {
     /// classification it was written for has changed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classification_context: Option<ClassificationContext>,
+    /// 0.9 «اقترح تحسينًا»: the approved replacements in SKILL.md's body,
+    /// applied when dist is built ([`crate::improvement`]). Absent until one
+    /// is approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improvement: Option<crate::improvement::Improvement>,
 }
 
 /// Stored in `[classification_context]`, a table the 0.2 beta ignores and
@@ -479,6 +484,11 @@ struct StoredSkillMetadata {
     /// of making the whole skill unreadable.
     #[serde(default)]
     classification_context: Option<toml::Value>,
+    /// 0.9. Read strictly: a malformed table makes the skill unreadable
+    /// rather than silently dropping an approved improvement on the next
+    /// write.
+    #[serde(default)]
+    improvement: Option<crate::improvement::Improvement>,
 }
 #[derive(Deserialize)]
 struct ProposalDimensions {
@@ -535,6 +545,7 @@ impl From<StoredSkillMetadata> for SkillMetadata {
             empty_directories: stored.empty_directories,
             proposal,
             proposal_source_changed: stored.proposal_source_changed,
+            improvement: stored.improvement,
         }
     }
 }

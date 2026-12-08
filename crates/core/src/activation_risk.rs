@@ -132,7 +132,9 @@ pub(crate) fn level(vault: &Vault, id: &str) -> &'static str {
     if current.level == "risky" {
         return "risky";
     }
-    if meta.description.active == "improved" {
+    // The built copy is what a project gets: the approved description and,
+    // since 0.9, the approved improvement rounds.
+    if meta.description.active == "improved" || meta.improvement.is_some() {
         let Ok(payload) =
             crate::build::described_source_payload(&vault.root.join("skills").join(id), &meta)
         else {

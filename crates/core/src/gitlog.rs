@@ -1356,6 +1356,93 @@ pub(crate) fn head_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     Ok(output.status.success().then_some(output.stdout))
 }
 
+/// One commit as a history list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogEntry {
+    pub commit: String,
+    pub subject: String,
+    /// The committer time, ISO 8601 with its offset.
+    pub time: String,
+}
+
+/// The commits reachable from HEAD, newest first, that changed `path` (a
+/// file, or a directory and everything under it), after `since` when given
+/// (`since..HEAD`). Reads history only.
+pub(crate) fn commits_touching(
+    root: &Path,
+    since: Option<&str>,
+    path: &str,
+) -> Result<Vec<LogEntry>> {
+    let repository = Repository::open(root)?;
+    let range = since.map_or_else(|| "HEAD".to_owned(), |since| format!("{since}..HEAD"));
+    let output = checked(
+        repository
+            .command()
+            .args([
+                "log",
+                "--no-renames",
+                "--format=%H%x00%s%x00%cI",
+                &range,
+                "--",
+                &format!(":(top,literal){path}"),
+            ])
+            .output()?,
+    )?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, '\0');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(commit), Some(subject), Some(time)) => Ok(LogEntry {
+                    commit: commit.to_owned(),
+                    subject: subject.to_owned(),
+                    time: time.to_owned(),
+                }),
+                _ => Err(unsafe_repository("Git returned an invalid history line")),
+            }
+        })
+        .collect()
+}
+
+/// The bytes of `path` in `revision` (a commit, `<commit>^` for its
+/// parent), or `None` when it has no such file. Reads the object only.
+pub(crate) fn file_at(root: &Path, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let repository = Repository::open(root)?;
+    let output = repository
+        .command()
+        .args(["cat-file", "blob", &format!("{revision}:{path}")])
+        .output()?;
+    Ok(output.status.success().then_some(output.stdout))
+}
+
+/// The files under `paths` whose bytes, mode or presence differ between
+/// commit `from` and HEAD, vault-relative and sorted. Compares trees only.
+pub(crate) fn changed_since(root: &Path, from: &str, paths: &[String]) -> Result<Vec<String>> {
+    let repository = Repository::open(root)?;
+    let output = checked(
+        repository
+            .command()
+            .args([
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                from,
+                "HEAD",
+                "--",
+            ])
+            .args(paths.iter().map(|path| format!(":(top,literal){path}")))
+            .output()?,
+    )?;
+    let mut changed = nul_paths(&output.stdout)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    changed.sort();
+    Ok(changed)
+}
+
 /// Paths Git tracks under `prefix`, relative to the vault root. Read from the
 /// index; callers have already required it to match `HEAD` and the files.
 pub(crate) fn tracked_under(root: &Path, prefix: &str) -> Result<BTreeSet<String>> {
@@ -1557,7 +1644,13 @@ pub(crate) fn remote_for_settings(root: &Path) -> Result<(Option<String>, bool)>
     let repository = Repository::open(root)?;
     let output = repository
         .command()
-        .args(["config", "--local", "--null", "--get-all", "remote.origin.url"])
+        .args([
+            "config",
+            "--local",
+            "--null",
+            "--get-all",
+            "remote.origin.url",
+        ])
         .output()?;
     if output.status.code() == Some(1) {
         return Ok((None, false));

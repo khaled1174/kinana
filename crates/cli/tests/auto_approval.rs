@@ -27,8 +27,7 @@ const DESCRIPTION: &str = "Review React components. Review React components for 
 /// Another proposal: it keeps the sentences of [`DESCRIPTION`], the
 /// approved improvement, and adds one more with only words of the quote.
 const NEW_ADDED: &str = "Review components for accessibility.";
-const NEW_DESCRIPTION: &str =
-    "Review React components. Review React components for accessibility. Review components for accessibility.";
+const NEW_DESCRIPTION: &str = "Review React components. Review React components for accessibility. Review components for accessibility.";
 
 /// Imports skill `id` with `body`, and `extra` files next to SKILL.md.
 fn import(s: &Sandbox, id: &str, body: &str, extra: &[(&str, &str)]) {
@@ -177,6 +176,36 @@ fn set_auto(s: &Sandbox, on: bool) {
     git(s, &["commit", "-qam", "Change automatic approval"]);
 }
 
+/// The lines of box.toml that name the automatic approval.
+fn setting_lines(config: &str) -> Vec<String> {
+    config
+        .lines()
+        .filter(|line| line.contains("auto_approve_descriptions"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Saves the automatic approval through the settings preview and apply.
+fn save_automatic_approval(s: &Sandbox, vault: &kinana_core::vault::Vault, on: bool) {
+    use kinana_core::settings::{self, Action};
+    let config = vault.config().unwrap();
+    let action = Action::Save {
+        classification_agent: config.classification_agent.clone(),
+        categories: config.categories.clone(),
+        stacks: None,
+        stages: None,
+        scan_paths: config.scan_paths.clone(),
+        record_found_in: config.record_found_in,
+        definitions: None,
+        pi: None,
+        claude: None,
+        auto_approve_descriptions: Some(on),
+    };
+    let plan = settings::preview(vault, &s.home, &action).unwrap();
+    assert!(plan.changed, "{on}");
+    settings::apply(vault, &s.home, &action, &plan.token).unwrap();
+}
+
 /// The automatic approval as `classify --json` reports it (contract 11,
 /// owner 2026-11-24): the `auto_approved` field, `(ids, commit)`. Every
 /// report must match the documented contract, and the r5 warning is gone.
@@ -219,17 +248,20 @@ fn item<'a>(report: &'a Value, id: &str) -> &'a Value {
 }
 
 /// Owner, 2026-12-05 (KIN-27): the automatic approval of descriptions is
-/// off by default. A new vault's box.toml does not name it, a run approves
-/// nothing, and the setting is written only when it is on.
+/// off by default, and a run approves nothing. 0.9 (owner, 2026-12-05 after
+/// RC2): box.toml always names it with its value. A new vault holds
+/// `auto_approve_descriptions = false`, and a settings save that turns it
+/// off after it was on writes `false` instead of removing the line (0.7
+/// reads a missing line as on).
 #[test]
-fn the_automatic_approval_is_off_by_default_and_written_only_when_on() {
+fn the_automatic_approval_is_off_by_default_and_always_written() {
     let defaults = kinana_core::models::BoxConfig::default();
     assert!(!defaults.auto_approve_descriptions);
     assert!(
-        !toml::to_string(&defaults)
+        toml::to_string(&defaults)
             .unwrap()
-            .contains("auto_approve_descriptions"),
-        "the default is not written"
+            .contains("auto_approve_descriptions = false"),
+        "the default is written"
     );
     let on = kinana_core::models::BoxConfig {
         auto_approve_descriptions: true,
@@ -243,7 +275,29 @@ fn the_automatic_approval_is_off_by_default_and_written_only_when_on() {
     let s = Sandbox::new();
     s.initialize();
     let config = fs::read_to_string(s.vault.join("box.toml")).unwrap();
-    assert!(!config.contains("auto_approve_descriptions"), "{config}");
+    assert_eq!(
+        setting_lines(&config),
+        ["auto_approve_descriptions = false"]
+    );
+    // Saved on, then off, through the settings path the desktop uses.
+    let vault = kinana_core::vault::Vault::new(
+        s.vault.clone(),
+        kinana_core::state::index_path(&s.home).unwrap(),
+    );
+    for on in [true, false] {
+        save_automatic_approval(&s, &vault, on);
+        let config = fs::read_to_string(s.vault.join("box.toml")).unwrap();
+        assert_eq!(
+            setting_lines(&config),
+            [format!("auto_approve_descriptions = {on}")],
+            "{config}"
+        );
+        assert_eq!(
+            git(&s, &["log", "-1", "--format=%s"]),
+            "Update vault settings"
+        );
+        assert_eq!(git(&s, &["status", "--porcelain"]), "");
+    }
     import(&s, "clean", "# Body", &[]);
     let path = fake_claude(&s, "ok");
     let (code, report) = run(&s, &path, &["classify", "--all", "--yes"]);
@@ -563,7 +617,11 @@ fn import_brand(s: &Sandbox) {
     )
     .unwrap();
     let out = s.run(&["add", source.to_str().unwrap(), "--allow-risky", "--json"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 /// The brand proposal: the original description and `sentence` after it,
@@ -622,7 +680,10 @@ fn an_unsupported_sentence_stops_the_automatic_approval() {
         assert_eq!(approved.0, ["clean"], "{case}");
         assert!(pending(&s, "build-startup-brand"), "{case}");
         let refused = &item(&report, "build-startup-brand")["auto_approval_refused"];
-        assert_eq!(refused["reason_code"], "DESCRIPTION_UNSUPPORTED", "{case}: {report}");
+        assert_eq!(
+            refused["reason_code"], "DESCRIPTION_UNSUPPORTED",
+            "{case}: {report}"
+        );
         let sentences = refused["sentences"].as_array().unwrap();
         assert_eq!(sentences.len(), 1, "{case}: {refused}");
         assert_eq!(sentences[0]["sentence"], INVENTED, "{case}");
@@ -633,8 +694,16 @@ fn an_unsupported_sentence_stops_the_automatic_approval() {
         if code == "QUOTE_FILE_NOT_ALLOWED" {
             assert!(sentences[0]["file"].is_null(), "{case}: {refused}");
         }
-        assert!(!report.to_string().contains("outside.md"), "{case}: {report}");
-        assert!(item(&report, "clean").get("auto_approval_refused").is_none(), "{case}");
+        assert!(
+            !report.to_string().contains("outside.md"),
+            "{case}: {report}"
+        );
+        assert!(
+            item(&report, "clean")
+                .get("auto_approval_refused")
+                .is_none(),
+            "{case}"
+        );
         // The next case starts from a pending brand and an approved `clean`.
         let (code_, report) = run(&s, &path, &["undo"]);
         assert_eq!(code_, Some(0), "{case}: {report}");
@@ -669,7 +738,11 @@ fn every_new_sentence_quoted_from_the_skill_is_approved_automatically() {
         meta["description"]["improved"].as_str(),
         Some(format!("{BRAND_ORIGINAL} {sentence}").as_str())
     );
-    assert!(item(&report, "build-startup-brand").get("auto_approval_refused").is_none());
+    assert!(
+        item(&report, "build-startup-brand")
+            .get("auto_approval_refused")
+            .is_none()
+    );
     let (code, report) = run(&s, &path, &["undo"]);
     assert_eq!(code, Some(0), "{report}");
     let part = "Avoid collecting sensitive personal information.";
@@ -685,7 +758,10 @@ fn every_new_sentence_quoted_from_the_skill_is_approved_automatically() {
     assert_eq!(code, Some(0), "{report}");
     assert!(approval(&report).is_none(), "{report}");
     let refused = &item(&report, "build-startup-brand")["auto_approval_refused"];
-    assert_eq!(refused["sentences"][0]["reason_code"], "QUOTE_UNRELATED", "{refused}");
+    assert_eq!(
+        refused["sentences"][0]["reason_code"], "QUOTE_UNRELATED",
+        "{refused}"
+    );
 }
 
 #[test]
@@ -704,7 +780,11 @@ fn the_text_output_names_a_description_without_a_quote() {
         .args(["classify", "build-startup-brand"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains(
@@ -788,7 +868,9 @@ fn the_filter_lists_descriptions_approved_automatically_and_not_reviewed() {
     let s = Sandbox::new();
     s.initialize();
     support::automatic_approval(&s.vault);
-    for id in ["kept", "by-hand", "original", "rejected", "legacy", "manual"] {
+    for id in [
+        "kept", "by-hand", "original", "rejected", "legacy", "manual",
+    ] {
         import(&s, id, "# Body", &[]);
     }
     let path = fake_claude(&s, "ok");
@@ -843,9 +925,17 @@ fn the_filter_lists_descriptions_approved_automatically_and_not_reviewed() {
     assert_eq!(code, Some(0), "{report}");
     // Another description approved by hand; a return to the original.
     set_auto(&s, false);
-    let (code, report) = run(&s, &fake_claude(&s, "new"), &["classify", "by-hand", "rejected", "--yes"]);
+    let (code, report) = run(
+        &s,
+        &fake_claude(&s, "new"),
+        &["classify", "by-hand", "rejected", "--yes"],
+    );
     assert_eq!(code, Some(0), "{report}");
-    for (id, flag) in [("by-hand", "--accept"), ("rejected", "--reject"), ("original", "--original")] {
+    for (id, flag) in [
+        ("by-hand", "--accept"),
+        ("rejected", "--reject"),
+        ("original", "--original"),
+    ] {
         let (code, report) = run(&s, &path, &["review", id, flag]);
         assert_eq!(code, Some(0), "{id}: {report}");
     }
@@ -855,5 +945,8 @@ fn the_filter_lists_descriptions_approved_automatically_and_not_reviewed() {
     assert_eq!(code, Some(0), "{report}");
     let (code, report) = run(&s, &path, &["review", "manual", "--keep"]);
     assert_eq!(code, Some(2), "{report}");
-    assert_eq!(report["error"]["code"], "NO_APPROVED_DESCRIPTION", "{report}");
+    assert_eq!(
+        report["error"]["code"], "NO_APPROVED_DESCRIPTION",
+        "{report}"
+    );
 }

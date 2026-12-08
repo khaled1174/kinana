@@ -180,7 +180,16 @@ fn use_update_and_unuse_in_both_modes_on_the_real_smb_share() {
         // Without consent: refused, nothing written.
         let (code, refused) = run(
             &sandbox,
-            &["use", &id, "--project", path, "--agent", "claude", "--mode", mode],
+            &[
+                "use",
+                &id,
+                "--project",
+                path,
+                "--agent",
+                "claude",
+                "--mode",
+                mode,
+            ],
         );
         assert_eq!(code, 2, "{refused}");
         assert_eq!(refused["error"]["code"], "NETWORK_PROJECT_CONSENT_REQUIRED");
@@ -196,7 +205,11 @@ fn use_update_and_unuse_in_both_modes_on_the_real_smb_share() {
         println!("{mode} use: {report}");
         assert_eq!(report["items"][0]["mode"], mode, "{report}");
         assert_eq!(report["network"]["volume"], "smbfs", "{report}");
-        assert_eq!(report["network"]["links_local_only"], mode == "link", "{report}");
+        assert_eq!(
+            report["network"]["links_local_only"],
+            mode == "link",
+            "{report}"
+        );
         let target = project.join(".claude/skills/smb-probe");
         if mode == "link" {
             assert_eq!(fs::read_link(&target).unwrap(), dist);
@@ -212,7 +225,11 @@ fn use_update_and_unuse_in_both_modes_on_the_real_smb_share() {
         approve_description(&sandbox, &id, &text);
         let updated = ok(&sandbox, &args);
         println!("{mode} update: {updated}");
-        assert!(fs::read_to_string(target.join("SKILL.md")).unwrap().contains(&text));
+        assert!(
+            fs::read_to_string(target.join("SKILL.md"))
+                .unwrap()
+                .contains(&text)
+        );
         if mode == "copy" {
             assert_eq!(updated["changed"], true, "{updated}");
             assert_eq!(
@@ -227,7 +244,10 @@ fn use_update_and_unuse_in_both_modes_on_the_real_smb_share() {
         assert_eq!(tree(&project), first, "{mode}: the project is as it was");
         assert_no_staging(&project);
         // The consent is withdrawn (it is kept on this Mac, not on the share).
-        let revoked = ok(&sandbox, &["network-project", "--project", path, "--revoke"]);
+        let revoked = ok(
+            &sandbox,
+            &["network-project", "--project", path, "--revoke"],
+        );
         assert_eq!(revoked["consented"], false, "{revoked}");
     }
 }

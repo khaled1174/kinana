@@ -9,12 +9,17 @@ import { Badge } from "./ui/badge";
 import { ErrorNotice } from "./common";
 import { PathView } from "./PathView";
 import { UiMark } from "./UiMark";
+import { ImprovementPart } from "./Improvement";
 
 /** 0.6 «صحة المهارة» (SPEC §1.6): under the audit, above the tabs, always shown. */
-export function SkillHealth({id,revision,t}:{id:string;revision:string;t:Text}){
+export function SkillHealth({id,revision,t,onVaultChange}:{id:string;revision:string;t:Text;onVaultChange?:()=>void}){
  const h=healthText(t.locale);
  const [health,setHealth]=useState<Health>();const [error,setError]=useState<CoreError>();
- useEffect(()=>{let active=true;setHealth(undefined);setError(undefined);void api.skillHealth(id).then(data=>{if(active)setHealth(data);}).catch(e=>{if(active)setError(asError(e));});return()=>{active=false;};},[id,revision]);
+ // 0.9: «اقترح تحسينًا» reads health again after its own actions (the
+ // waiting proposal is local state, outside the revision).
+ const [reload,setReload]=useState(0);
+ useEffect(()=>{setHealth(undefined);},[id,revision]);
+ useEffect(()=>{let active=true;setError(undefined);void api.skillHealth(id).then(data=>{if(active)setHealth(data);}).catch(e=>{if(active)setError(asError(e));});return()=>{active=false;};},[id,revision,reload]);
  const number=(n:number)=>new Intl.NumberFormat(t.locale).format(n);
  const agentName=(agent:string)=>agent==="claude"?t.claude:agent==="cursor"?t.cursor:agent==="codex"?t.codex:agent;
  const finding=(f:Finding)=><li key={f.rule} data-testid="load-finding" data-rule={f.rule} data-effect={f.effect}><bdi className="rule-id">{f.rule}</bdi>{" "}<span>{ruleText(f.rule,t.locale)}</span>{f.source&&<span className="finding-source">{" "}<UiMark/>{" "}{h.source}: <bdi dir="ltr">{f.source}</bdi>{f.read_on&&<>{" "}<UiMark/>{" "}{h.readOn} <bdi>{f.read_on}</bdi></>}</span>}</li>;
@@ -33,6 +38,7 @@ export function SkillHealth({id,revision,t}:{id:string;revision:string;t:Text}){
     </>}
    </>}
   </section>
+  <ImprovementPart id={id} health={health} t={t} onReload={()=>setReload(n=>n+1)} onVaultChange={()=>onVaultChange?.()}/>
   <section className="health-part" data-testid="health-compatibility">
    <h4>{h.compatibility}</h4>
    <p className="notice">{h.hintNote}</p>

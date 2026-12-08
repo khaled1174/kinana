@@ -53,6 +53,7 @@ impl Sandbox {
         let meta = SkillMetadata {
             proposal_source_changed: None,
             classification_context: None,
+            improvement: None,
             pinned: false,
             id: id.into(),
             content_hash: hash_directory(&skill).unwrap(),
@@ -166,13 +167,27 @@ pub fn as_left_by_the_beta(state: &Path) {
     fs::remove_file(current).unwrap();
 }
 
+/// box.toml at `path` with its `auto_approve_descriptions` line set to
+/// `on`. Since 0.9 every vault names the setting (owner, 2026-12-05), so the
+/// line is replaced, not added a second time.
+#[allow(dead_code)]
+pub fn with_automatic_approval(path: &Path, on: bool) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines = vec![format!("auto_approve_descriptions = {on}")];
+    lines.extend(
+        text.lines()
+            .filter(|line| !line.starts_with("auto_approve_descriptions"))
+            .map(str::to_owned),
+    );
+    lines.join("\n") + "\n"
+}
+
 /// Owner, 2026-12-05: the automatic approval of descriptions is off
 /// unless the user turns it on; turns it on, for tests of that approval.
 #[allow(dead_code)]
 pub fn automatic_approval(vault: &Path) {
     let path = vault.join("box.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("auto_approve_descriptions = true\n{text}")).unwrap();
+    fs::write(&path, with_automatic_approval(&path, true)).unwrap();
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(vault)
@@ -182,6 +197,9 @@ pub fn automatic_approval(vault: &Path) {
             "-c",
             "user.email=test@example.invalid",
             "commit",
+            // The line moves to the top, so there is always a change; a
+            // vault that already had it there still gets its commit.
+            "--allow-empty",
             "-qam",
             "Approve descriptions automatically",
         ])
@@ -196,8 +214,7 @@ pub fn automatic_approval(vault: &Path) {
 #[allow(dead_code)]
 pub fn manual_review(vault: &Path) {
     let path = vault.join("box.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    fs::write(&path, format!("auto_approve_descriptions = false\n{text}")).unwrap();
+    fs::write(&path, with_automatic_approval(&path, false)).unwrap();
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(vault)
@@ -207,6 +224,9 @@ pub fn manual_review(vault: &Path) {
             "-c",
             "user.email=test@example.invalid",
             "commit",
+            // The line moves to the top, so there is always a change; a
+            // vault that already had it there still gets its commit.
+            "--allow-empty",
             "-qam",
             "Review descriptions by hand",
         ])

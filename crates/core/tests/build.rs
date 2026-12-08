@@ -75,6 +75,7 @@ fn seed(vault: &Vault, id: &str, skill: &str) -> SkillMetadata {
     let metadata = SkillMetadata {
         proposal_source_changed: None,
         classification_context: None,
+        improvement: None,
         pinned: false,
         id: id.into(),
         content_hash: hash::hash_directory(&root).unwrap(),

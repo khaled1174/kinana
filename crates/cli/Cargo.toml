@@ -8,6 +8,9 @@ license.workspace = true
 [features]
 # The parity test CLI only; see kinana-core.
 test-fixed-scratch-names = ["kinana-core/test-fixed-scratch-names"]
+# The perf suite (owner, 2026-12-06, item 4): timed tests run only with this
+# feature, never in `cargo test --workspace`. Adds no code to the CLI.
+perf = []
 
 [dependencies]
 clap.workspace = true

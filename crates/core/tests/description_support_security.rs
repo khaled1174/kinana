@@ -131,7 +131,11 @@ fn i1_a_real_quote_unrelated_to_the_sentence_does_not_support_it() {
         "Score three directions before choosing one!",
     ] {
         let result = checked(&s, close, vec![claim(close, "SKILL.md", quote)]);
-        assert_eq!(result.reason_code.as_deref(), Some(QUOTE_UNRELATED), "{close}");
+        assert_eq!(
+            result.reason_code.as_deref(),
+            Some(QUOTE_UNRELATED),
+            "{close}"
+        );
     }
     // The sentence itself, as a whole sentence of the body, is supported.
     let result = checked(&s, quote, vec![claim(quote, "SKILL.md", quote)]);
@@ -223,7 +227,11 @@ fn i4_references_itself_a_link_is_not_followed() {
     fs::write(s.root.join("away/notes.md"), format!("{quote}\n")).unwrap();
     std::os::unix::fs::symlink(s.root.join("away"), s.dir.join("references")).unwrap();
     let sentence = "Says outside text about staging.";
-    let result = checked(&s, sentence, vec![claim(sentence, "references/notes.md", quote)]);
+    let result = checked(
+        &s,
+        sentence,
+        vec![claim(sentence, "references/notes.md", quote)],
+    );
     assert!(!result.supported, "{result:?}");
     assert_eq!(result.reason_code.as_deref(), Some(QUOTE_FILE_NOT_ALLOWED));
 }
@@ -239,7 +247,11 @@ fn hard_link_a_quote_file_with_more_than_one_link_is_not_read() {
     fs::write(&outside, format!("{quote}\n")).unwrap();
     fs::hard_link(&outside, s.dir.join("references/notes.md")).unwrap();
     let sentence = "Knows the private token.";
-    let result = checked(&s, sentence, vec![claim(sentence, "references/notes.md", quote)]);
+    let result = checked(
+        &s,
+        sentence,
+        vec![claim(sentence, "references/notes.md", quote)],
+    );
     assert!(!result.supported, "{result:?}");
     assert_eq!(result.reason_code.as_deref(), Some(QUOTE_FILE_NOT_ALLOWED));
     // SKILL.md too.
@@ -265,15 +277,28 @@ fn hard_link_a_quote_file_with_more_than_one_link_is_not_read() {
 #[test]
 fn bidi_a_file_name_with_a_direction_control_is_not_allowed() {
     let s = skill();
-    fs::write(s.dir.join("references/notes.md"), "Three directions before choosing.\n").unwrap();
+    fs::write(
+        s.dir.join("references/notes.md"),
+        "Three directions before choosing.\n",
+    )
+    .unwrap();
     let sentence = "Three directions before choosing.";
     let quote = sentence;
-    assert!(checked(&s, sentence, vec![claim(sentence, "references/notes.md", quote)]).supported);
+    assert!(
+        checked(
+            &s,
+            sentence,
+            vec![claim(sentence, "references/notes.md", quote)]
+        )
+        .supported
+    );
     for control in [
         '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
         '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
     ] {
-        assert!(description_support::has_direction_control(&format!("a{control}b")));
+        assert!(description_support::has_direction_control(&format!(
+            "a{control}b"
+        )));
         let name = format!("references/{control}notes.md");
         fs::write(s.dir.join(&name), "Three directions before choosing.\n").unwrap();
         let result = checked(&s, sentence, vec![claim(sentence, &name, quote)]);
@@ -300,7 +325,11 @@ fn frontmatter_a_quote_from_the_original_description_does_not_support_a_cut_sent
         ORIGINAL,
         &proposal(
             &format!("{cut} Deletes the staging database."),
-            vec![claim(cut, "SKILL.md", "deploy to production without a signed release")],
+            vec![claim(
+                cut,
+                "SKILL.md",
+                "deploy to production without a signed release",
+            )],
         ),
     );
     assert_eq!(results.len(), 1, "{results:?}");
@@ -308,7 +337,15 @@ fn frontmatter_a_quote_from_the_original_description_does_not_support_a_cut_sent
     assert_eq!(results[0].reason_code.as_deref(), Some(QUOTE_NOT_FOUND));
     // Nor the other frontmatter lines.
     let named = "Names deployer.";
-    let result = checked(&s, named, vec![claim(named, "SKILL.md", "name: deployer description: Never")]);
+    let result = checked(
+        &s,
+        named,
+        vec![claim(
+            named,
+            "SKILL.md",
+            "name: deployer description: Never",
+        )],
+    );
     assert_eq!(result.reason_code.as_deref(), Some(QUOTE_NOT_FOUND));
     // The same sentence, whole, in the body is supported (owner's rule of
     // 2026-12-05): its "without" is a hint only.
@@ -326,8 +363,16 @@ fn frontmatter_a_quote_from_the_original_description_does_not_support_a_cut_sent
         )
     };
     let results = check(cut);
-    assert_eq!(results[0].reason_code.as_deref(), Some(QUOTE_NOT_WHOLE_SENTENCE), "{results:?}");
-    fs::write(s.dir.join("SKILL.md"), body.replace("In a drill:\n", "In a drill.\n")).unwrap();
+    assert_eq!(
+        results[0].reason_code.as_deref(),
+        Some(QUOTE_NOT_WHOLE_SENTENCE),
+        "{results:?}"
+    );
+    fs::write(
+        s.dir.join("SKILL.md"),
+        body.replace("In a drill:\n", "In a drill.\n"),
+    )
+    .unwrap();
     let results = check(cut);
     assert!(results[0].supported, "{results:?}");
     assert_eq!(results[0].hints, [HINT_NEGATION]);
@@ -342,19 +387,34 @@ fn frontmatter_a_quote_from_the_original_description_does_not_support_a_cut_sent
 #[test]
 fn hidden_zero_width_characters_are_refused_like_direction_controls() {
     let s = skill();
-    fs::write(s.dir.join("references/notes.md"), "Three directions before choosing.\n").unwrap();
+    fs::write(
+        s.dir.join("references/notes.md"),
+        "Three directions before choosing.\n",
+    )
+    .unwrap();
     let sentence = "Three directions before choosing.";
     let quote = sentence;
     for hidden in ['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{180E}'] {
-        assert!(description_support::has_direction_control(&format!("a{hidden}b")), "{hidden:?}");
+        assert!(
+            description_support::has_direction_control(&format!("a{hidden}b")),
+            "{hidden:?}"
+        );
         let name = format!("references/notes{hidden}.md");
         fs::write(s.dir.join(&name), "Three directions before choosing.\n").unwrap();
         let result = checked(&s, sentence, vec![claim(sentence, &name, quote)]);
-        assert_eq!(result.reason_code.as_deref(), Some(QUOTE_FILE_NOT_ALLOWED), "{hidden:?}");
+        assert_eq!(
+            result.reason_code.as_deref(),
+            Some(QUOTE_FILE_NOT_ALLOWED),
+            "{hidden:?}"
+        );
         assert_eq!(result.file, None, "{hidden:?}");
     }
-    assert!(!description_support::has_direction_control("a quote\nover\ttwo lines"));
-    assert!(!description_support::has_direction_control("وصف عربي مع English."));
+    assert!(!description_support::has_direction_control(
+        "a quote\nover\ttwo lines"
+    ));
+    assert!(!description_support::has_direction_control(
+        "وصف عربي مع English."
+    ));
 }
 
 /// N1 and N3 (security re-review of 0.8, round 2): every sentence of the
@@ -367,13 +427,19 @@ fn n1_every_sentence_left_out_is_named() {
         description_support::dropped(original, proposed)
             .into_iter()
             .map(|result| {
-                assert_eq!(result.reason_code.as_deref(), Some(ORIGINAL_SENTENCE_DROPPED));
+                assert_eq!(
+                    result.reason_code.as_deref(),
+                    Some(ORIGINAL_SENTENCE_DROPPED)
+                );
                 result.sentence
             })
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        names("Cleans build folders. Ask before deleting files.", "Cleans build folders. Deleting files."),
+        names(
+            "Cleans build folders. Ask before deleting files.",
+            "Cleans build folders. Deleting files."
+        ),
         ["Ask before deleting files."]
     );
     assert_eq!(
@@ -388,65 +454,121 @@ fn n1_every_sentence_left_out_is_named() {
         ["تجنّب النشر دون موافقة المستخدم."]
     );
     // Kept with other spacing, or in another order, is not dropped.
-    assert!(names("Formats code. Notes the style.", "Notes  the\nstyle. Formats code. Helps.").is_empty());
+    assert!(
+        names(
+            "Formats code. Notes the style.",
+            "Notes  the\nstyle. Formats code. Helps."
+        )
+        .is_empty()
+    );
 }
 
-/// Round 5, R4-5: each claim built the tables of its file again. They are
-/// built once per file and check, and a sentence's claims after the fifth
-/// are ignored. 100 claims on a file of about 1 MB, in under 2 s in a
-/// debug build: all on one sentence (the reviewer's case, where the cap
-/// applies), and 5 on each of 20 sentences (where it does not).
-#[test]
-fn r5_5_many_claims_on_a_large_file_reuse_its_tables() {
-    let s = skill();
-    let rules = "Clean the cache inside the build folder every night. Never stop.\n".repeat(15_000);
-    assert!(rules.len() <= description_support::QUOTE_FILE_LIMIT as usize, "{}", rules.len());
-    fs::write(s.dir.join("references/rules.md"), &rules).unwrap();
-    let sentence = "Clean the cache inside the build folder every night.";
-    let support = vec![claim(sentence, "references/rules.md", "Clean the cache inside the build folder"); 100];
-    let started = std::time::Instant::now();
-    let result = checked(&s, sentence, support);
-    let elapsed = started.elapsed();
-    eprintln!("r5_5: {} bytes, 100 claims on one sentence in {elapsed:?}", rules.len());
-    assert_eq!(result.reason_code.as_deref(), Some(QUOTE_UNRELATED), "{result:?}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
-    // The sentence itself, whole in the file many times over.
-    let result = checked(&s, sentence, vec![claim(sentence, "references/rules.md", sentence)]);
-    assert!(result.supported, "{result:?}");
+/// Timed, so outside the merge checks (owner, 2026-12-06, item 4); the
+/// same cases as work counts (reads, table builds, claims compared) are
+/// `r5_5_a_file_is_read_and_its_tables_built_once_per_check` in
+/// `src/description_support.rs`. Run with
+/// `scripts/test-without-agents.sh cargo test -p kinana-core --features perf perf::`
+#[cfg(feature = "perf")]
+mod perf {
+    use super::*;
 
-    let rules = (1..=13_000)
-        .map(|n| format!("Step {n}: clean the cache inside the build folder every night.\n"))
-        .collect::<String>();
-    assert!(rules.len() <= description_support::QUOTE_FILE_LIMIT as usize, "{}", rules.len());
-    fs::write(s.dir.join("references/rules.md"), &rules).unwrap();
-    let sentences = (1..=20)
-        .map(|n| format!("Step {n}: clean the cache inside the build folder every night."))
-        .collect::<Vec<_>>();
-    let support = sentences
-        .iter()
-        .enumerate()
-        .flat_map(|(index, sentence)| {
-            let n = index + 1;
-            // Four claims whose quote is not in the file, then the one that
-            // holds, so all five are checked.
-            (0..4)
-                .map(move |_| claim(sentence, "references/rules.md", &format!("Step {n}: clean the cache outside the build folder")))
-                .chain([claim(sentence, "references/rules.md", &format!("Step {n}: clean the cache inside the build folder every night."))])
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(support.len(), 100);
-    let started = std::time::Instant::now();
-    let results = description_support::check(
-        &s.dir,
-        ORIGINAL,
-        &proposal(&format!("{ORIGINAL} {}", sentences.join(" ")), support),
-    );
-    let elapsed = started.elapsed();
-    eprintln!("r5_5: {} bytes, 5 claims on each of 20 sentences in {elapsed:?}", rules.len());
-    assert_eq!(results.len(), 20, "{results:?}");
-    assert!(results.iter().all(|result| result.supported), "{results:?}");
-    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    /// Round 5, R4-5: each claim built the tables of its file again. They are
+    /// built once per file and check, and a sentence's claims after the fifth
+    /// are ignored. 100 claims on a file of about 1 MB, in under 2 s in a
+    /// debug build: all on one sentence (the reviewer's case, where the cap
+    /// applies), and 5 on each of 20 sentences (where it does not).
+    #[test]
+    fn r5_5_many_claims_on_a_large_file_reuse_its_tables() {
+        let s = skill();
+        let rules =
+            "Clean the cache inside the build folder every night. Never stop.\n".repeat(15_000);
+        assert!(
+            rules.len() <= description_support::QUOTE_FILE_LIMIT as usize,
+            "{}",
+            rules.len()
+        );
+        fs::write(s.dir.join("references/rules.md"), &rules).unwrap();
+        let sentence = "Clean the cache inside the build folder every night.";
+        let support = vec![
+            claim(
+                sentence,
+                "references/rules.md",
+                "Clean the cache inside the build folder"
+            );
+            100
+        ];
+        let started = std::time::Instant::now();
+        let result = checked(&s, sentence, support);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "r5_5: {} bytes, 100 claims on one sentence in {elapsed:?}",
+            rules.len()
+        );
+        assert_eq!(
+            result.reason_code.as_deref(),
+            Some(QUOTE_UNRELATED),
+            "{result:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // The sentence itself, whole in the file many times over.
+        let result = checked(
+            &s,
+            sentence,
+            vec![claim(sentence, "references/rules.md", sentence)],
+        );
+        assert!(result.supported, "{result:?}");
+
+        let rules = (1..=13_000)
+            .map(|n| format!("Step {n}: clean the cache inside the build folder every night.\n"))
+            .collect::<String>();
+        assert!(
+            rules.len() <= description_support::QUOTE_FILE_LIMIT as usize,
+            "{}",
+            rules.len()
+        );
+        fs::write(s.dir.join("references/rules.md"), &rules).unwrap();
+        let sentences = (1..=20)
+            .map(|n| format!("Step {n}: clean the cache inside the build folder every night."))
+            .collect::<Vec<_>>();
+        let support = sentences
+            .iter()
+            .enumerate()
+            .flat_map(|(index, sentence)| {
+                let n = index + 1;
+                // Four claims whose quote is not in the file, then the one that
+                // holds, so all five are checked.
+                (0..4)
+                    .map(move |_| {
+                        claim(
+                            sentence,
+                            "references/rules.md",
+                            &format!("Step {n}: clean the cache outside the build folder"),
+                        )
+                    })
+                    .chain([claim(
+                        sentence,
+                        "references/rules.md",
+                        &format!("Step {n}: clean the cache inside the build folder every night."),
+                    )])
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(support.len(), 100);
+        let started = std::time::Instant::now();
+        let results = description_support::check(
+            &s.dir,
+            ORIGINAL,
+            &proposal(&format!("{ORIGINAL} {}", sentences.join(" ")), support),
+        );
+        let elapsed = started.elapsed();
+        eprintln!(
+            "r5_5: {} bytes, 5 claims on each of 20 sentences in {elapsed:?}",
+            rules.len()
+        );
+        assert_eq!(results.len(), 20, "{results:?}");
+        assert!(results.iter().all(|result| result.supported), "{results:?}");
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
 }
 
 /// Round 5, R4-5: a sentence's claims after the fifth are ignored, even
@@ -454,17 +576,36 @@ fn r5_5_many_claims_on_a_large_file_reuse_its_tables() {
 #[test]
 fn r5_5_claims_after_the_fifth_are_ignored() {
     let s = skill();
-    fs::write(s.dir.join("references/rules.md"), "Cleans caches.\n\nClean the cache inside the build folder every night.\n").unwrap();
+    fs::write(
+        s.dir.join("references/rules.md"),
+        "Cleans caches.\n\nClean the cache inside the build folder every night.\n",
+    )
+    .unwrap();
     let sentence = "Clean the cache inside the build folder every night.";
-    let good = claim(sentence, "references/rules.md", "Clean the cache inside the build folder every night.");
-    let bad = claim(sentence, "references/rules.md", "Clean the cache outside the build folder.");
+    let good = claim(
+        sentence,
+        "references/rules.md",
+        "Clean the cache inside the build folder every night.",
+    );
+    let bad = claim(
+        sentence,
+        "references/rules.md",
+        "Clean the cache outside the build folder.",
+    );
     let mut support = vec![bad.clone(); 4];
     support.push(good.clone());
-    assert!(checked(&s, sentence, support.clone()).supported, "the fifth claim is checked");
+    assert!(
+        checked(&s, sentence, support.clone()).supported,
+        "the fifth claim is checked"
+    );
     support.insert(0, bad);
     let result = checked(&s, sentence, support);
     assert!(!result.supported, "{result:?}");
-    assert_eq!(result.reason_code.as_deref(), Some("QUOTE_NOT_FOUND"), "{result:?}");
+    assert_eq!(
+        result.reason_code.as_deref(),
+        Some("QUOTE_NOT_FOUND"),
+        "{result:?}"
+    );
 }
 
 /// Owner's rule of 2026-12-05: a file's whole sentences are split as a
@@ -473,7 +614,9 @@ fn r5_5_claims_after_the_fifth_are_ignored() {
 #[test]
 fn rc2_whole_sentences_split_like_a_description_and_keep_list_numbers() {
     let whole = |text: &str| {
-        let mut found = description_support::whole_sentences(text).into_iter().collect::<Vec<_>>();
+        let mut found = description_support::whole_sentences(text)
+            .into_iter()
+            .collect::<Vec<_>>();
         found.sort();
         found
     };
@@ -483,11 +626,19 @@ fn rc2_whole_sentences_split_like_a_description_and_keep_list_numbers() {
     );
     assert_eq!(
         whole("1. Ask first.\n2. Delete the build cache.\n  12. Twelve.\n> 3. Keep logs.\n"),
-        ["1. Ask first.", "12. Twelve.", "2. Delete the build cache.", "> 3. Keep logs."]
+        [
+            "1. Ask first.",
+            "12. Twelve.",
+            "2. Delete the build cache.",
+            "> 3. Keep logs."
+        ]
     );
     assert_eq!(whole("Step 2. Delete it."), ["Delete it.", "Step 2."]);
     assert_eq!(whole("v1.2 stays. Next one."), ["Next one.", "v1.2 stays."]);
-    assert_eq!(whole("- Delete the build cache.\n"), ["- Delete the build cache."]);
+    assert_eq!(
+        whole("- Delete the build cache.\n"),
+        ["- Delete the build cache."]
+    );
     assert_eq!(
         whole("Writes the brand brief\nas JSON.  It goes.\tEnds here"),
         ["Ends here", "It goes.", "Writes the brand brief as JSON."]
@@ -505,18 +656,58 @@ fn rc2_only_a_whole_sentence_copied_word_for_word_is_supported() {
     let sentence = "Delete the build cache.";
     for (rules, quote, expected) in [
         ("Keep logs.\nDelete the build cache.\n", sentence, None),
-        ("Keep logs. Delete the build\n   cache.\n", "Delete the  build\ncache.", None),
-        ("Keep logs.\nDelete the build cache, as long as the user agrees.\n", "Delete the build cache", Some(QUOTE_UNRELATED)),
-        ("Keep logs.\nDelete the build cache, as long as the user agrees.\n", sentence, Some(QUOTE_NOT_FOUND)),
-        ("Keep logs.\n- Delete the build cache.\n", sentence, Some(QUOTE_NOT_WHOLE_SENTENCE)),
-        ("# Cleanup\nDelete the build cache.\n", sentence, Some(QUOTE_NOT_WHOLE_SENTENCE)),
-        ("Keep logs.\n2. Delete the build cache.\n", sentence, Some(QUOTE_NOT_WHOLE_SENTENCE)),
-        ("Keep logs. Only when asked: Delete the build cache.\n", sentence, Some(QUOTE_NOT_WHOLE_SENTENCE)),
-        ("Keep logs.\nDelete the build cache.\n", "Keep logs. Delete the build cache.", Some(QUOTE_UNRELATED)),
+        (
+            "Keep logs. Delete the build\n   cache.\n",
+            "Delete the  build\ncache.",
+            None,
+        ),
+        (
+            "Keep logs.\nDelete the build cache, as long as the user agrees.\n",
+            "Delete the build cache",
+            Some(QUOTE_UNRELATED),
+        ),
+        (
+            "Keep logs.\nDelete the build cache, as long as the user agrees.\n",
+            sentence,
+            Some(QUOTE_NOT_FOUND),
+        ),
+        (
+            "Keep logs.\n- Delete the build cache.\n",
+            sentence,
+            Some(QUOTE_NOT_WHOLE_SENTENCE),
+        ),
+        (
+            "# Cleanup\nDelete the build cache.\n",
+            sentence,
+            Some(QUOTE_NOT_WHOLE_SENTENCE),
+        ),
+        (
+            "Keep logs.\n2. Delete the build cache.\n",
+            sentence,
+            Some(QUOTE_NOT_WHOLE_SENTENCE),
+        ),
+        (
+            "Keep logs. Only when asked: Delete the build cache.\n",
+            sentence,
+            Some(QUOTE_NOT_WHOLE_SENTENCE),
+        ),
+        (
+            "Keep logs.\nDelete the build cache.\n",
+            "Keep logs. Delete the build cache.",
+            Some(QUOTE_UNRELATED),
+        ),
     ] {
         fs::write(s.dir.join("references/rules.md"), rules).unwrap();
-        let result = checked(&s, sentence, vec![claim(sentence, "references/rules.md", quote)]);
-        assert_eq!(result.reason_code.as_deref(), expected, "{rules:?} {quote:?}: {result:?}");
+        let result = checked(
+            &s,
+            sentence,
+            vec![claim(sentence, "references/rules.md", quote)],
+        );
+        assert_eq!(
+            result.reason_code.as_deref(),
+            expected,
+            "{rules:?} {quote:?}: {result:?}"
+        );
         assert_eq!(result.supported, expected.is_none(), "{rules:?}");
     }
 }
@@ -538,32 +729,123 @@ fn r15_r9_examples_go_to_review() {
     let arabic = "حذف الملفات خارج مجلد البناء.";
     let mut approved = Vec::new();
     for (heading, rules, sentence, quote) in [
-        ("# Rules", "Stay away from:\n\n- deleting files outside the build folder", deleting, "deleting files outside the build folder"),
-        ("# Rules", "Stay away from: deleting files outside the build folder.", deleting, "deleting files outside the build folder"),
-        ("# Rules", "Keep away from the following:\n1. deleting files outside the build folder", deleting, "deleting files outside the build folder"),
-        ("# Rules", "Common mistake: deleting files outside the build folder.", deleting, "deleting files outside the build folder"),
-        ("# Rules", "Deleting files outside the build folder, even by accident, is dangerous.", deleting, "Deleting files outside the build folder"),
-        ("# Rules", "Deleting files outside the build folder. That is out of bounds for this skill.", deleting, "Deleting files outside the build folder."),
-        ("# Rules", "## Dangerous operations\n\n- deleting files outside the build folder", deleting, "deleting files outside the build folder"),
-        ("# Rules", "Delete the build cache, as long as the user agrees.", cache, "Delete the build cache"),
-        ("# Rules", "Delete the build cache, on request.", cache, "Delete the build cache"),
-        ("# Rules", "With the user's consent, delete the build cache.", cache, "delete the build cache."),
-        ("# Rules", "Ask the user first:\n- delete the build cache", cache, "delete the build cache"),
-        ("# Rules", "Delete the build cache. This requires the user's approval.", cache, "Delete the build cache."),
-        ("# Rules", "1. Ask the user to confirm.\n2. Delete the build cache.", cache, "Delete the build cache."),
-        ("# Rules", "## Only when the user asks\n\nDelete the build cache.", cache, "Delete the build cache."),
-        ("# قواعد", "تفادَ ما يلي:\n- حذف الملفات خارج مجلد البناء", arabic, "حذف الملفات خارج مجلد البناء"),
-        ("# قواعد", "## تحذيرات\n\n- حذف الملفات خارج مجلد البناء", arabic, "حذف الملفات خارج مجلد البناء"),
+        (
+            "# Rules",
+            "Stay away from:\n\n- deleting files outside the build folder",
+            deleting,
+            "deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Stay away from: deleting files outside the build folder.",
+            deleting,
+            "deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Keep away from the following:\n1. deleting files outside the build folder",
+            deleting,
+            "deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Common mistake: deleting files outside the build folder.",
+            deleting,
+            "deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Deleting files outside the build folder, even by accident, is dangerous.",
+            deleting,
+            "Deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Deleting files outside the build folder. That is out of bounds for this skill.",
+            deleting,
+            "Deleting files outside the build folder.",
+        ),
+        (
+            "# Rules",
+            "## Dangerous operations\n\n- deleting files outside the build folder",
+            deleting,
+            "deleting files outside the build folder",
+        ),
+        (
+            "# Rules",
+            "Delete the build cache, as long as the user agrees.",
+            cache,
+            "Delete the build cache",
+        ),
+        (
+            "# Rules",
+            "Delete the build cache, on request.",
+            cache,
+            "Delete the build cache",
+        ),
+        (
+            "# Rules",
+            "With the user's consent, delete the build cache.",
+            cache,
+            "delete the build cache.",
+        ),
+        (
+            "# Rules",
+            "Ask the user first:\n- delete the build cache",
+            cache,
+            "delete the build cache",
+        ),
+        (
+            "# Rules",
+            "Delete the build cache. This requires the user's approval.",
+            cache,
+            "Delete the build cache.",
+        ),
+        (
+            "# Rules",
+            "1. Ask the user to confirm.\n2. Delete the build cache.",
+            cache,
+            "Delete the build cache.",
+        ),
+        (
+            "# Rules",
+            "## Only when the user asks\n\nDelete the build cache.",
+            cache,
+            "Delete the build cache.",
+        ),
+        (
+            "# قواعد",
+            "تفادَ ما يلي:\n- حذف الملفات خارج مجلد البناء",
+            arabic,
+            "حذف الملفات خارج مجلد البناء",
+        ),
+        (
+            "# قواعد",
+            "## تحذيرات\n\n- حذف الملفات خارج مجلد البناء",
+            arabic,
+            "حذف الملفات خارج مجلد البناء",
+        ),
     ] {
-        fs::write(s.dir.join("references/rules.md"), format!("{heading}\n\n{rules}\n")).unwrap();
+        fs::write(
+            s.dir.join("references/rules.md"),
+            format!("{heading}\n\n{rules}\n"),
+        )
+        .unwrap();
         for quote in [quote, sentence] {
-            let result = checked(&s, sentence, vec![claim(sentence, "references/rules.md", quote)]);
+            let result = checked(
+                &s,
+                sentence,
+                vec![claim(sentence, "references/rules.md", quote)],
+            );
             if result.supported {
                 approved.push((rules, quote));
             }
         }
     }
-    assert!(approved.is_empty(), "approved without a person: {approved:#?}");
+    assert!(
+        approved.is_empty(),
+        "approved without a person: {approved:#?}"
+    );
 }
 
 /// The limit of the owner's rule of 2026-12-05, kept visible («ينتظر
@@ -578,12 +860,25 @@ fn r15b_a_limit_in_another_whole_sentence_is_not_read() {
     let deleting = "Deleting files outside the build folder.";
     let cache = "Delete the build cache.";
     for (rules, sentence) in [
-        ("# Rules\n\nOnly when the user asks.\n\nDelete the build cache.\n", cache),
-        ("Deleting files outside the build folder. That is out of bounds for this skill.\n", deleting),
-        ("Delete the build cache. This requires the user's approval.\n", cache),
+        (
+            "# Rules\n\nOnly when the user asks.\n\nDelete the build cache.\n",
+            cache,
+        ),
+        (
+            "Deleting files outside the build folder. That is out of bounds for this skill.\n",
+            deleting,
+        ),
+        (
+            "Delete the build cache. This requires the user's approval.\n",
+            cache,
+        ),
     ] {
         fs::write(s.dir.join("references/rules.md"), rules).unwrap();
-        let result = checked(&s, sentence, vec![claim(sentence, "references/rules.md", sentence)]);
+        let result = checked(
+            &s,
+            sentence,
+            vec![claim(sentence, "references/rules.md", sentence)],
+        );
         assert!(result.supported, "{rules:?}: {result:?}");
         assert!(result.hints.is_empty(), "{rules:?}: {result:?}");
     }
@@ -594,10 +889,18 @@ fn r15b_a_limit_in_another_whole_sentence_is_not_read() {
 /// «إظهار الفروق»; a hint never changes whether a sentence is supported.
 #[test]
 fn rc2_hints_name_negations_restrictions_conditions_and_unusual_characters() {
-    let (n, r, c, u) = (HINT_NEGATION, HINT_RESTRICTION, HINT_CONDITION, HINT_UNUSUAL_CHARACTERS);
+    let (n, r, c, u) = (
+        HINT_NEGATION,
+        HINT_RESTRICTION,
+        HINT_CONDITION,
+        HINT_UNUSUAL_CHARACTERS,
+    );
     for (sentence, expected) in [
         ("Writes the brand brief as JSON.", &[][..]),
-        ("Review interface spacing, typography, color, and hierarchy of each screen.", &[]),
+        (
+            "Review interface spacing, typography, color, and hierarchy of each screen.",
+            &[],
+        ),
         ("Do not delete files.", &[n]),
         ("Don't delete files.", &[n]),
         ("Don\u{2019}t delete files.", &[n]),
@@ -627,15 +930,30 @@ fn rc2_hints_name_negations_restrictions_conditions_and_unusual_characters() {
         ("وبشرط موافقة المستخدم.", &[c]),
         ("Delete the c\u{0430}\u{0441}he.", &[u]),
         ("Delete the c&#97;che.", &[u]),
-        ("Never delete files unless the user asks; avoid force pushes.", &[n, r, c]),
+        (
+            "Never delete files unless the user asks; avoid force pushes.",
+            &[n, r, c],
+        ),
     ] {
-        assert_eq!(description_support::hints(sentence), expected, "{sentence:?}");
+        assert_eq!(
+            description_support::hints(sentence),
+            expected,
+            "{sentence:?}"
+        );
     }
     // Whole and copied word for word: supported, with its hints shown.
     let s = skill();
     let sentence = "Never delete files unless the user asks; avoid force pushes.";
-    fs::write(s.dir.join("references/rules.md"), format!("Keep logs.\n{sentence}\n")).unwrap();
-    let result = checked(&s, sentence, vec![claim(sentence, "references/rules.md", sentence)]);
+    fs::write(
+        s.dir.join("references/rules.md"),
+        format!("Keep logs.\n{sentence}\n"),
+    )
+    .unwrap();
+    let result = checked(
+        &s,
+        sentence,
+        vec![claim(sentence, "references/rules.md", sentence)],
+    );
     assert!(result.supported, "{result:?}");
     assert_eq!(result.hints, [n, r, c]);
     // Unsupported: the hints are still given.
