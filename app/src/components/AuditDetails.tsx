@@ -17,6 +17,7 @@ const ruleLabels: Record<string, [string, string]> = {
   download_execution: ["تنزيل ثم تنفيذ", "Download then execution"],
   package_execution: ["تشغيل حزمة غير مقيّدة الإصدار", "Unpinned package execution"],
   instruction_override: ["تجاوز التعليمات أو إخفاء عن المستخدم", "Instruction override or concealment"],
+  dynamic_context: ["أمر يشغّله Claude Code عند تحميل المهارة", "Command Claude Code runs when it loads the skill"],
   executable: ["ملف تنفيذي أو سكربت", "Executable or script file"],
   symlink: ["رابط رمزي", "Symbolic link"],
   hooks: ["hooks في البيانات الأمامية", "Hooks in frontmatter"],

@@ -4,7 +4,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {approveState, blockers, defaultProvider, descriptionAcceptBlock, descriptionSupport, evidenceFor, hasEvidence, healthRevision, linkedBlock, linkedProjectNames, newPieces, noLongerAppliesPlace, pendingActions, pendingState, proposeState, providerOptions, revertView, rulesChange, targetLabel, visibleLines, visibleText, windowLength, DIFF_LINE_LIMIT} from '../src/lib/improvement.ts';
+import {approveState, blockers, defaultProvider, descriptionAcceptBlock, descriptionSupport, evidenceFor, hasEvidence, hintsFor, healthRevision, linkedBlock, linkedProjectNames, newPieces, noLongerAppliesPlace, noLongerAppliesReason, pendingActions, pendingState, proposeState, providerOptions, revertView, rulesChange, targetLabel, visibleLines, visibleText, windowLength, DIFF_LINE_LIMIT} from '../src/lib/improvement.ts';
 import {improvementMessages, linkedProjectsText, problemText} from '../src/improvement-i18n.ts';
 import {reasonText} from '../src/reasons.ts';
 
@@ -107,7 +107,7 @@ test('approvable false: the reason shows and there is no approve button', () => 
   assert.equal(problemText('not_found', 'en'), 'the text to replace is not in SKILL.md');
   assert.equal(problemText('a-new-word', 'ar'), 'a-new-word');
   // S3: the rules of the allow list, in both languages.
-  for (const reason of ['forbidden_character', 'code_line', 'nfkc_word', 'new_word']) {
+  for (const reason of ['forbidden_character', 'code_line', 'nfkc_word', 'new_word', 'mixed_script', 'new_symbol']) {
     for (const locale of ['ar', 'en']) assert.notEqual(problemText(reason, locale), reason, `${reason} ${locale}`);
   }
   // `&` (owner, 2026-12-07) is named with the other characters.
@@ -115,6 +115,8 @@ test('approvable false: the reason shows and there is no approve button', () => 
     assert.match(problemText('forbidden_character', locale), /&$/);
     assert.match(reasonText('IMPROVEMENT_PROTECTED_LINE', locale), / &/);
     assert.match(reasonText('IMPROVEMENT_PROTECTED_LINE', locale), /NFKC/);
+    // 0.10 item 6: UTS #39 and new symbols are named in the error too.
+    assert.match(reasonText('IMPROVEMENT_PROTECTED_LINE', locale), /UTS #39/);
   }
 });
 
@@ -145,6 +147,19 @@ test('IMPROVEMENT_NO_LONGER_APPLIES names the round and the replacement from 1, 
   assert.equal(noLongerAppliesPlace({round: 0, edit: 2}, 'en'), 'Round 1, replacement 3');
   // UpdateWarning.improvement names the replacement `index`.
   assert.equal(noLongerAppliesPlace({round: 1, index: 0}, 'ar'), 'الجولة 2، الاستبدال 1');
+});
+
+test('0.10 item 5: a round the allow list refuses when applied again says so, with the rule it breaks', () => {
+  // health's no_longer_applies and the source update's improvement warning.
+  assert.equal(noLongerAppliesReason({reason: 'not_found'}, 'en'), 'the text to replace is not in SKILL.md');
+  const en = noLongerAppliesReason({reason: 'protected_line', protected_reason: 'code_line'}, 'en');
+  assert.match(en, /allow list/);
+  assert.match(en, /code line/);
+  const ar = noLongerAppliesReason({reason: 'protected_line', protected_reason: 'forbidden_character'}, 'ar');
+  assert.match(ar, /قائمة السماح/);
+  assert.match(ar, /\$ \| </);
+  assert.doesNotMatch(reasonText('IMPROVEMENT_NO_LONGER_APPLIES', 'en'), /exactly once\. None/);
+  assert.match(reasonText('IMPROVEMENT_NO_LONGER_APPLIES', 'en'), /allow list/);
 });
 
 test('C18 and style before → after: every rule that fires on either side', () => {
@@ -208,4 +223,22 @@ test('the proposed description uses the existing «إظهار الفروق», wi
     {sentence: 'Review every file.', supported: false, reason_code: 'QUOTE_MISSING', hints: ['CONDITION'], file: null, quote: null},
     {sentence: 'Use for API work.', supported: false, reason_code: 'ORIGINAL_SENTENCE_DROPPED', hints: undefined, file: null, quote: null},
   ]);
+});
+
+// Owner, 2026-12-09 («ينتظر المالك» item 7): a word that starts with a dot
+// (`.env`) is a hint only, shown next to its replacement or the
+// description; a preview from an older core has none.
+test('a dot name is a hint next to its replacement or the description', () => {
+  const preview = {hints: [
+    {target: {kind: 'edit', index: 0}, code: 'dot_name', word: '.env'},
+    {target: {kind: 'description'}, code: 'dot_name', word: '(.npmrc)'},
+  ]};
+  assert.deepEqual(hintsFor(preview, {kind: 'edit', index: 0}).map(h => h.word), ['.env']);
+  assert.deepEqual(hintsFor(preview, {kind: 'edit', index: 1}), []);
+  assert.deepEqual(hintsFor(preview, {kind: 'description'}).map(h => h.word), ['(.npmrc)']);
+  assert.deepEqual(hintsFor({}, {kind: 'edit', index: 0}), []);
+  for (const locale of ['ar', 'en']) {
+    const w = improvementMessages[locale];
+    assert.ok(w.hint.length > 0 && w.dotName.includes('.env'), locale);
+  }
 });

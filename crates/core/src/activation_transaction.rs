@@ -755,7 +755,12 @@ impl ActivationTransaction {
                 {
                     return Err(changed("Owned directory gained contents; it was preserved"));
                 }
-                rename_exclusive(&write.plan.target, &write.stage.join("old"), write.network)?;
+                rename_exclusive(
+                    &write.plan.target,
+                    &write.stage.join("old"),
+                    write.network,
+                    "backup",
+                )?;
                 write.backed_up = true;
                 if !matches(&write.stage.join("old"), write.plan.before.as_ref())? {
                     return Err(changed(
@@ -782,7 +787,7 @@ impl ActivationTransaction {
                 // one is removed with the staging.
                 link_pinned(destination, &write.plan.target)?;
             } else {
-                rename_exclusive(&staged, &write.plan.target, write.network)?;
+                rename_exclusive(&staged, &write.plan.target, write.network, "publish")?;
             }
             write.published = true;
             if write.network {
@@ -851,7 +856,7 @@ impl ActivationTransaction {
         for (path, identity) in directories {
             match directory_identity(&path) {
                 Ok(Some(actual)) if actual == identity => {
-                    if let Err(error) = fs::remove_dir(&path) {
+                    if let Err(error) = remove_empty_directory(&path) {
                         warnings.push(format!("Directory preserved because it is nonempty or could not be removed: {} ({error})",path.display()));
                     }
                 }
@@ -882,8 +887,13 @@ impl ActivationTransaction {
             }
             if write.backed_up
                 && matches(&write.stage.join("old"), write.plan.before.as_ref()).unwrap_or(false)
-                && rename_exclusive(&write.stage.join("old"), &write.plan.target, write.network)
-                    .is_ok()
+                && rename_exclusive(
+                    &write.stage.join("old"),
+                    &write.plan.target,
+                    write.network,
+                    "restore",
+                )
+                .is_ok()
             {
                 write.backed_up = false;
             }
@@ -947,7 +957,7 @@ impl ActivationTransaction {
                         if fs::symlink_metadata(path)
                             .is_ok_and(|actual| same_entry(&expected, &actual))
                         {
-                            let _ = fs::remove_dir(path);
+                            let _ = remove_empty_directory(path);
                         }
                     }
                 }
@@ -971,7 +981,7 @@ impl ActivationTransaction {
                         let _ = remove_pinned(&path, snapshot, whole);
                     }
                 }
-                if fs::remove_dir(&write.stage).is_ok() {
+                if remove_empty_directory(&write.stage).is_ok() {
                     continue;
                 }
             }
@@ -985,7 +995,7 @@ impl ActivationTransaction {
                 if index::validate_path(path).is_ok()
                     && fs::symlink_metadata(path).is_ok_and(|actual| same_entry(expected, &actual))
                 {
-                    let _ = fs::remove_dir(path); // Empty directories only; never foreign contents.
+                    let _ = remove_empty_directory(path); // Empty directories only; never foreign contents.
                 }
             }
         }
@@ -1251,6 +1261,9 @@ thread_local! {
     /// tree (`root mode`), and a folder made writable in cleanup (`cleanup
     /// mode`). The stage check runs once, after the stage is made and
     /// before `new`, so it stays the hook for `new`, a link and a file.
+    /// 0.10 item 8: also before an empty folder is removed (`remove dir`)
+    /// and before an exclusive rename (`backup`, `publish`, `restore`),
+    /// after the checks that precede them.
     static BEFORE_STEP: std::cell::RefCell<Option<StepHook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1416,12 +1429,31 @@ fn create_link(target: &Path, path: &Path) -> std::io::Result<()> {
     dir.symlink(target, name)
 }
 
-/// An exclusive rename. On a network volume that refuses it (ENOTSUP, as
-/// smbfs does; 0.8 phase 1) the publication of [`rename_pinned`]. The user
-/// consented to this weaker saving for the project.
-fn rename_exclusive(source: &Path, target: &Path, network: bool) -> Result<()> {
+/// The empty folder `path` removed relative to the folder holding it,
+/// opened from `/` without following a link (`unlinkat` with
+/// `AT_REMOVEDIR`; 0.10 item 8), as the staging steps are made since 0.9
+/// item 4. A link put in place of that folder, or of a folder above it,
+/// after the caller's checks is not followed, so no empty folder of the
+/// same name outside the project is removed: the removal is refused.
+fn remove_empty_directory(path: &Path) -> std::io::Result<()> {
+    before_step("remove dir", path);
+    let (dir, name) = pinned_parent(path)?;
+    dir.remove_dir(name)
+}
+
+/// An exclusive rename relative to the folders holding `source` and
+/// `target`, each opened from `/` without following a link (0.10 item 8):
+/// a link put in place of either folder, or of a folder above it, after the
+/// checks is not followed, so nothing is renamed out of the project or into
+/// it from outside; the rename is refused naming the link. `step` names it
+/// for the tests' `before_step`: `backup`, `publish` or `restore`. On a
+/// network volume that refuses it (ENOTSUP, as smbfs does; 0.8 phase 1) the
+/// publication of [`rename_pinned`]. The user consented to this weaker
+/// saving for the project.
+fn rename_exclusive(source: &Path, target: &Path, network: bool, step: &str) -> Result<()> {
+    before_step(step, target);
     simulated_unsupported(target)
-        .and_then(|()| crate::safe_rename::rename_no_replace(source, target))
+        .and_then(|()| rename_exclusive_pinned(source, target))
         .or_else(|error| {
             if !(network && unsupported(&error)) {
                 return Err(error);
@@ -1439,6 +1471,27 @@ fn rename_exclusive(source: &Path, target: &Path, network: bool) -> Result<()> {
                 rename_failure(source, target, error)
             }
         })
+}
+
+/// `renameatx_np` with `RENAME_EXCL` between the folders holding `source`
+/// and `target`, opened without following a link. When the folder holding
+/// `target` was moved away between its opening and the rename, the node goes
+/// back to its name in the source folder and the rename is refused, as in
+/// [`rename_pinned`].
+fn rename_exclusive_pinned(source: &Path, target: &Path) -> std::io::Result<()> {
+    let (source_dir, source_name) = pinned_parent(source)?;
+    let (target_dir, target_name) = pinned_parent(target)?;
+    source_dir.rename_exclusive_to(source_name, &target_dir, target_name)?;
+    if !still_in_place(&target_dir, target) {
+        return Err(undo_moved(
+            &source_dir,
+            source_name,
+            &target_dir,
+            target_name,
+            target,
+        ));
+    }
+    Ok(())
 }
 
 /// The folder holding `path`, opened from `/` one component at a time
@@ -1834,7 +1887,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::create_dir(&target).unwrap();
         let identity = fs::metadata(&target).unwrap();
-        assert!(rename_exclusive(&source, &target, false).is_err());
+        assert!(rename_exclusive(&source, &target, false, "publish").is_err());
         assert!(source.is_dir());
         assert!(same_entry(&identity, &fs::metadata(&target).unwrap()));
     }
@@ -2819,5 +2872,295 @@ mod tests {
         assert_eq!(listing(&outside), outside_before, "outside");
         let error = result.err().expect("the invalid payload was refused");
         assert!(error.message.contains("preserved"), "{}", error.message);
+    }
+
+    /// 0.10 item 8: runs `act` with `BEFORE_STEP` set so that, the first
+    /// time `step` comes for a path `pick` accepts, the folder `pick`
+    /// returns is moved to `moved` and a link to `outside` put in its place
+    /// (after `prepare` makes `name` in `outside`, when given). Returns
+    /// whether the swap happened.
+    #[cfg(unix)]
+    fn swapped_at(
+        step: &'static str,
+        pick: impl Fn(&Path) -> Option<PathBuf> + 'static,
+        outside: &Path,
+        moved: &Path,
+        prepare: impl Fn(&Path, &Path) + 'static,
+        act: impl FnOnce(),
+    ) -> bool {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let done = Rc::new(Cell::new(false));
+        let guard = StepHookGuard;
+        BEFORE_STEP.with(|hook| {
+            let (outside, moved, done) = (outside.to_path_buf(), moved.to_path_buf(), done.clone());
+            *hook.borrow_mut() = Some(Box::new(move |at, path| {
+                if at != step || done.get() {
+                    return;
+                }
+                let Some(folder) = pick(path) else {
+                    return;
+                };
+                prepare(&outside, path);
+                fs::rename(&folder, &moved).unwrap();
+                std::os::unix::fs::symlink(&outside, &folder).unwrap();
+                done.set(true);
+            }));
+        });
+        act();
+        drop(guard);
+        done.get()
+    }
+
+    /// 0.10 item 8 (owner, 2026-12-08; docs/0.10-plan.md item 2): an empty
+    /// folder is removed relative to the folder holding it, opened without
+    /// following a link (`unlinkat` with `AT_REMOVEDIR`). At each removal
+    /// (cleanup of a partial folder, of the stage and of a folder made above
+    /// it, and `finish_removal`), the folder holding it is replaced by a link
+    /// to a folder outside the project that holds an empty folder of the
+    /// same name, after the checks and before the removal: the folder
+    /// outside stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_folder_is_not_removed_through_a_link_put_in_place_of_its_parent() {
+        let mut failures = Vec::new();
+        let check =
+            |scenario: &str, swapped: bool, outside: &Path, before: &[(PathBuf, String)]| {
+                let mut failures = Vec::new();
+                if !swapped {
+                    failures.push(format!("{scenario}: the folder was not swapped"));
+                }
+                let after = listing(outside);
+                if after != before {
+                    failures.push(format!("{scenario}: outside {before:?} became {after:?}"));
+                }
+                failures
+            };
+        let empty_named = |outside: &Path, path: &Path| {
+            let _ = fs::create_dir(outside.join(path.file_name().unwrap()));
+        };
+
+        // A partial folder of a tree whose preparation failed (cleanup).
+        let temp = Temp::new();
+        let mut payload = tree_with_folder(&temp.0);
+        let mut invalid = payload.entries[1].clone();
+        invalid.relative = "missing/asset".into();
+        payload.entries.push(invalid);
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        let (outside, moved) = (temp.0.join("outside"), temp.0.join("moved"));
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        let before = listing(&outside);
+        let swapped = swapped_at(
+            "remove dir",
+            |path| {
+                path.ends_with("new/sub")
+                    .then(|| path.parent().unwrap().to_path_buf())
+            },
+            &outside,
+            &moved,
+            |_, _| {},
+            || {
+                let result = ActivationTransaction::prepare(
+                    vec![PlannedWrite {
+                        target: parent.join("item"),
+                        stage_parent: parent.clone(),
+                        before: None,
+                        data: Data::Tree(payload),
+                    }],
+                    vec![],
+                    vec![],
+                );
+                assert!(result.is_err());
+            },
+        );
+        failures.extend(check("partial folder", swapped, &outside, &before));
+
+        // The stage, after a publication (finish).
+        let temp = Temp::new();
+        let parent = temp.0.join("project/.claude/skills");
+        fs::create_dir_all(&parent).unwrap();
+        let (outside, moved) = (temp.0.join("outside"), temp.0.join("moved"));
+        fs::create_dir(&outside).unwrap();
+        let target = parent.join("item");
+        let swapped = swapped_at(
+            "remove dir",
+            |path| {
+                path.file_name()
+                    .is_some_and(|name| {
+                        name.to_string_lossy().starts_with(".skillsbox-activation-")
+                    })
+                    .then(|| path.parent().unwrap().to_path_buf())
+            },
+            &outside,
+            &moved,
+            empty_named,
+            || {
+                let mut transaction = ActivationTransaction::prepare(
+                    vec![file(target.clone(), parent.clone(), "new")],
+                    vec![],
+                    vec![],
+                )
+                .unwrap();
+                transaction.apply().unwrap();
+                transaction.finish();
+            },
+        );
+        // The test made an empty folder of the stage's name outside; it
+        // must still be there, alone.
+        let after = listing(&outside);
+        if !swapped {
+            failures.push("stage: the folder was not swapped".into());
+        }
+        if after.len() != 1
+            || !after[0]
+                .0
+                .to_string_lossy()
+                .starts_with(".skillsbox-activation-")
+        {
+            failures.push(format!("stage: outside became {after:?}"));
+        }
+
+        // A folder made above the stage, after a failed preparation.
+        let temp = Temp::new();
+        let mut payload = tree_with_folder(&temp.0);
+        let mut invalid = payload.entries[1].clone();
+        invalid.relative = "missing/asset".into();
+        payload.entries.push(invalid);
+        let project = temp.0.join("project");
+        fs::create_dir(&project).unwrap();
+        let parent = project.join(".claude/skills");
+        let (outside, moved) = (temp.0.join("outside"), temp.0.join("moved"));
+        fs::create_dir_all(outside.join("skills")).unwrap();
+        let before = listing(&outside);
+        let swapped = swapped_at(
+            "remove dir",
+            |path| {
+                path.ends_with(".claude/skills")
+                    .then(|| path.parent().unwrap().to_path_buf())
+            },
+            &outside,
+            &moved,
+            |_, _| {},
+            || {
+                let result = ActivationTransaction::prepare(
+                    vec![PlannedWrite {
+                        target: parent.join("item"),
+                        stage_parent: parent.clone(),
+                        before: None,
+                        data: Data::Tree(payload),
+                    }],
+                    vec![],
+                    vec![],
+                );
+                assert!(result.is_err());
+            },
+        );
+        failures.extend(check("created folder", swapped, &outside, &before));
+
+        // A folder `finish_removal` is given.
+        let temp = Temp::new();
+        let parent = temp.0.join("project/.claude/skills");
+        let owned = parent.join("owned");
+        fs::create_dir_all(&owned).unwrap();
+        let identity = directory_identity(&owned).unwrap().unwrap();
+        let (outside, moved) = (temp.0.join("outside"), temp.0.join("moved"));
+        fs::create_dir_all(outside.join("owned")).unwrap();
+        let before = listing(&outside);
+        let mut warnings = Vec::new();
+        let swapped = swapped_at(
+            "remove dir",
+            |path| {
+                path.ends_with("skills/owned")
+                    .then(|| path.parent().unwrap().to_path_buf())
+            },
+            &outside,
+            &moved,
+            |_, _| {},
+            || {
+                let transaction = ActivationTransaction::prepare(vec![], vec![], vec![]).unwrap();
+                warnings = transaction.finish_removal(vec![(owned.clone(), identity)]);
+            },
+        );
+        if !warnings.iter().any(|w| w.contains("preserved")) {
+            failures.push(format!(
+                "finish_removal: the refusal was not reported: {warnings:?}"
+            ));
+        }
+        failures.extend(check("finish_removal", swapped, &outside, &before));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// 0.10 item 8 (owner, 2026-12-08; docs/0.10-plan.md item 2): the
+    /// exclusive rename is made relative to both folders, opened without
+    /// following a link (`renameatx_np` with `RENAME_EXCL`). At each rename
+    /// (the backup of the target into the stage, the publication, and the
+    /// restore in a rollback), a folder on the way is replaced by a link to
+    /// a folder outside the project after the checks and before the rename:
+    /// nothing appears outside, and the step is refused naming the link.
+    #[cfg(unix)]
+    #[test]
+    fn an_exclusive_rename_is_not_made_through_a_link_put_in_place_of_a_folder() {
+        let mut failures = Vec::new();
+        // The backup renames into the stage, so the stage is swapped; the
+        // publication and the restore rename into `skills`, so it is.
+        for step in ["backup", "publish", "restore"] {
+            let temp = Temp::new();
+            let claude = temp.0.join("project/.claude");
+            let parent = claude.join("skills");
+            fs::create_dir_all(&parent).unwrap();
+            let target = parent.join("item");
+            fs::write(&target, "old").unwrap();
+            let (outside, moved) = (temp.0.join("outside"), temp.0.join("moved"));
+            fs::create_dir(&outside).unwrap();
+            let before = listing(&outside);
+            let mut outcome = None;
+            // The stage is made in `.claude`, beside `skills`, so a link put
+            // in place of `skills` leaves the stage where it was.
+            let swapped = swapped_at(
+                step,
+                |path| path.parent().map(Path::to_path_buf),
+                &outside,
+                &moved,
+                |_, _| {},
+                || {
+                    let mut transaction = ActivationTransaction::prepare(
+                        vec![file(target.clone(), claude.clone(), "new")],
+                        vec![],
+                        vec![],
+                    )
+                    .unwrap();
+                    let result = if step == "restore" {
+                        transaction
+                            .apply_with(|_| Err(changed("simulated failure after publication")))
+                    } else {
+                        transaction.apply()
+                    };
+                    outcome = Some(match result {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(transaction.abort(error).message),
+                    });
+                },
+            );
+            if !swapped {
+                failures.push(format!("{step}: the folder was not swapped"));
+            }
+            let after = listing(&outside);
+            if after != before {
+                failures.push(format!("{step}: outside {before:?} became {after:?}"));
+            }
+            // The restore is refused inside the rollback, which names the
+            // target it could not restore.
+            let expected = if step == "restore" {
+                "Activation target was not restored"
+            } else {
+                "symbolic link"
+            };
+            match outcome {
+                Some(Err(message)) if message.contains(expected) => {}
+                other => failures.push(format!("{step}: not refused as expected: {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

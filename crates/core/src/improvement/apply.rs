@@ -9,7 +9,7 @@
 
 use super::{
     APPLY_SUBJECT_PREFIX, Edit, EditFailure, Improvement, MAX_CHANGED_LINES, MAX_EDITS,
-    MAX_NEW_CHARS, Round, apply_edits, apply_rounds, hidden_in_body, split,
+    MAX_NEW_CHARS, Round, apply_edits, hidden_in_body, split,
 };
 use crate::{
     BuildReport, Error, Result, SkillMetadata, build, edit, frontmatter, gitlog, vault::Vault,
@@ -28,6 +28,11 @@ pub struct NoLongerApplies {
     pub round: usize,
     pub index: usize,
     pub reason: EditFailure,
+    /// With [`EditFailure::ProtectedLine`] only (0.10 item 5): the allow
+    /// list's reason word (`forbidden_character`, `code_line`, …), as a
+    /// check problem of `IMPROVEMENT_PROTECTED_LINE` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_reason: Option<&'static str>,
 }
 
 /// Whether the approved rounds of a skill apply to its source now.
@@ -44,6 +49,8 @@ pub enum ImprovementStatus {
         round: usize,
         index: usize,
         reason: EditFailure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protected_reason: Option<&'static str>,
     },
 }
 
@@ -53,6 +60,7 @@ impl From<NoLongerApplies> for ImprovementStatus {
             round: failure.round,
             index: failure.index,
             reason: failure.reason,
+            protected_reason: failure.protected_reason,
         }
     }
 }
@@ -66,6 +74,7 @@ pub fn reason_code(reason: EditFailure) -> &'static str {
         EditFailure::NotUnique => "not_unique",
         EditFailure::Unchanged => "unchanged",
         EditFailure::Overlaps => "overlaps",
+        EditFailure::ProtectedLine => "protected_line",
     }
 }
 
@@ -77,6 +86,18 @@ pub fn reason_text(reason: EditFailure) -> &'static str {
         EditFailure::NotUnique => "its text occurs more than once in SKILL.md",
         EditFailure::Unchanged => "it replaces a text with the same text",
         EditFailure::Overlaps => "it overlaps another replacement",
+        EditFailure::ProtectedLine => {
+            "applied again to SKILL.md as it is now, it no longer passes the allow list of «اقترح تحسينًا»"
+        }
+    }
+}
+
+/// Why `failure` happened, in words, with the allow list's reason word
+/// when it is the allow list (0.10 item 5).
+pub fn failure_text(failure: &NoLongerApplies) -> String {
+    match failure.protected_reason {
+        Some(word) => format!("{} ({word})", reason_text(failure.reason)),
+        None => reason_text(failure.reason).to_owned(),
     }
 }
 
@@ -87,17 +108,46 @@ pub fn no_longer_applies_warning(id: &str, failure: &NoLongerApplies) -> String 
         "{NO_LONGER_APPLIES}: {id}: round {}, replacement {}: {}. dist was built from the source and the active description; the rounds stay saved",
         failure.round + 1,
         failure.index + 1,
-        reason_text(failure.reason)
+        failure_text(failure)
     )
+}
+
+/// The first replacement of `edits` (0-based) that breaks the allow list,
+/// and the rule it breaks: `text` is SKILL.md before the round, `body` its
+/// body, `after` the body after the round. The one place where a round
+/// applied again meets the allow list (0.10 item 5), so a change to the
+/// rules or to their inputs is made here once. `files` are the skill's
+/// files as the build read them: a path to one of them is allowed, as at
+/// the check and the approval (0.10 item 2).
+fn allow_list_refusal(
+    text: &str,
+    body: &str,
+    edits: &[Edit],
+    after: &str,
+    files: &super::protected::Files,
+) -> Option<(usize, super::protected::Kind)> {
+    super::protected::changes_in(text, body, edits, after, files)
+        .first()
+        .copied()
 }
 
 /// `text` (SKILL.md with the active description already in its
 /// frontmatter) with the rounds applied to its body: `Ok(None)` when there
 /// is no round, and the failure, with nothing applied, when one replacement
 /// of one round fails.
+///
+/// 0.10 item 5 (owner, 2026-12-08): each round, applied again, passes the
+/// allow list again, on the text it is applied to (SKILL.md with the rounds
+/// before it), as at the check and the approval; when a replacement breaks
+/// it, that is [`EditFailure::ProtectedLine`] and no round is applied. This
+/// runs every time the rounds are applied (build, `status`, `health`, the
+/// source update preview), not only after a source update: on an unchanged
+/// source it gives the approval's answer, unless the rules changed since
+/// (implementer's recommendation, awaiting the owner).
 pub(crate) fn improved_text(
     text: &str,
     improvement: Option<&Improvement>,
+    files: &super::protected::Files,
 ) -> std::result::Result<Option<String>, NoLongerApplies> {
     let Some(rounds) = improvement
         .map(|improvement| improvement.rounds.as_slice())
@@ -110,16 +160,34 @@ pub(crate) fn improved_text(
             round: 0,
             index: 0,
             reason: EditFailure::NotFound,
+            protected_reason: None,
         });
     };
-    match apply_rounds(body, rounds) {
-        Ok(improved) => Ok(Some(format!("{front}{improved}"))),
-        Err((round, error)) => Err(NoLongerApplies {
-            round,
+    let mut body = body.to_owned();
+    for (number, round) in rounds.iter().enumerate() {
+        let after = apply_edits(&body, &round.edits).map_err(|error| NoLongerApplies {
+            round: number,
             index: error.index,
             reason: error.reason,
-        }),
+            protected_reason: None,
+        })?;
+        if let Some((index, kind)) = allow_list_refusal(
+            &format!("{front}{body}"),
+            &body,
+            &round.edits,
+            &after,
+            files,
+        ) {
+            return Err(NoLongerApplies {
+                round: number,
+                index,
+                reason: EditFailure::ProtectedLine,
+                protected_reason: Some(kind.reason()),
+            });
+        }
+        body = after;
     }
+    Ok(Some(format!("{front}{body}")))
 }
 
 /// Whether the rounds stored for `id` apply to its source now. Read only.
@@ -206,12 +274,22 @@ fn skill_md(payload: &build::ActivationPayload) -> Result<&[u8]> {
 /// SKILL.md as a build makes it from `meta`, and why the rounds were left
 /// out when one no longer applies.
 fn built(vault: &Vault, meta: &SkillMetadata) -> Result<(String, Option<NoLongerApplies>)> {
+    let (text, failure, _) = built_with_files(vault, meta)?;
+    Ok((text, failure))
+}
+
+/// [`built`], and the files of the skill as the build read them (0.10 item
+/// 2: the approval asks the folder again).
+fn built_with_files(
+    vault: &Vault,
+    meta: &SkillMetadata,
+) -> Result<(String, Option<NoLongerApplies>, super::protected::Files)> {
     let (payload, failure) =
         build::built_source_payload(&vault.root.join("skills").join(&meta.id), meta)?;
     let text = std::str::from_utf8(skill_md(&payload)?)
         .map_err(|error| Error::new("INVALID_FRONTMATTER", error.to_string()))?
         .to_owned();
-    Ok((text, failure))
+    Ok((text, failure, super::protected::files_of(&payload.entries)))
 }
 
 /// SKILL.md of `id` as a build makes it now: what a preview shows as the
@@ -261,7 +339,13 @@ fn protected(which: &str, kind: super::protected::Kind) -> Error {
             "has a word that Unicode NFKC changes (a full-width letter, a ligature, … or a no-break space)"
         }
         super::protected::Kind::NewWord => {
-            "makes a word with . / : @ or = that SKILL.md does not already have"
+            "makes a word with / @ or =, or with . or : between two letters or digits, that SKILL.md does not already have and that is not the path of a file in the skill's folder"
+        }
+        super::protected::Kind::MixedScript => {
+            "makes a word that SKILL.md does not have and that mixes two writing systems (UTS #39)"
+        }
+        super::protected::Kind::NewSymbol => {
+            "holds punctuation or a symbol outside ASCII that SKILL.md does not already hold"
         }
     };
     Error::decision(
@@ -282,8 +366,14 @@ fn valid_evidence(item: &str) -> bool {
 }
 
 /// The limits and the replacement rule again, whatever the caller checked:
-/// the body after `edits`, applied to `body`, the body of `text`.
-fn checked_body(text: &str, body: &str, edits: &[Edit]) -> Result<String> {
+/// the body after `edits`, applied to `body`, the body of `text`, in a
+/// skill whose folder holds `files`.
+fn checked_body(
+    text: &str,
+    body: &str,
+    edits: &[Edit],
+    files: &super::protected::Files,
+) -> Result<String> {
     if edits.len() > MAX_EDITS {
         return Err(Error::decision(
             "IMPROVEMENT_EDIT_INVALID",
@@ -311,7 +401,9 @@ fn checked_body(text: &str, body: &str, edits: &[Edit]) -> Result<String> {
     }
     // Refused outright, whatever was ticked (owner, 2026-12-06, second S3
     // decision: the allow list).
-    if let Some((index, kind)) = super::protected::changes(text, body, edits, &after).first() {
+    if let Some((index, kind)) =
+        super::protected::changes_in(text, body, edits, &after, files).first()
+    {
         return Err(protected(&format!("Replacement {}", index + 1), *kind));
     }
     // Counted as the check counts them (proposal §3.1): a line diff of the
@@ -343,7 +435,7 @@ fn prepare(
     input: &RoundInput,
     approved_at: impl FnOnce() -> Result<String>,
 ) -> Result<Option<Prepared>> {
-    let (before, failure) = built(vault, meta)?;
+    let (before, failure, files) = built_with_files(vault, meta)?;
     if let Some(failure) = failure {
         return Err(Error::decision(
             NO_LONGER_APPLIES,
@@ -351,13 +443,13 @@ fn prepare(
                 "The improvement approved earlier no longer applies (round {}, replacement {}: {}); revert it before approving another",
                 failure.round + 1,
                 failure.index + 1,
-                reason_text(failure.reason)
+                failure_text(&failure)
             ),
         ));
     }
     let (front, body) = split(&before)
         .ok_or_else(|| Error::new("INVALID_FRONTMATTER", "SKILL.md has no closed frontmatter"))?;
-    let improved_body = checked_body(&before, body, &input.edits)?;
+    let improved_body = checked_body(&before, body, &input.edits, &files)?;
     let source =
         frontmatter::read_skill(&vault.root.join("skills").join(&meta.id).join("SKILL.md"))?;
     let active = match meta.description.active.as_str() {
@@ -386,7 +478,9 @@ fn prepare(
                 "The description does not read back unchanged from SKILL.md's frontmatter; nothing was written",
             ));
         }
-        if let Some(kind) = super::protected::description_change(&before, &active, description) {
+        if let Some(kind) =
+            super::protected::description_change_in(&before, &active, description, &files)
+        {
             return Err(protected("The description", kind));
         }
     }

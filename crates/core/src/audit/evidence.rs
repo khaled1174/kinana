@@ -102,6 +102,113 @@ fn weak_download(text: &str) -> bool {
     let t = shell_tokens(&normalize_text(text));
     t.iter().any(|t| is_downloader(t)) && t.iter().any(|t| is_interpreter(t))
 }
+/// 0.10 item 7 (owner, 2026-12-08): a command Claude Code runs when it
+/// loads the skill, before the model reads it (code.claude.com/docs/en/skills,
+/// «Inject dynamic context», read 2026-12-08): `` !` `` at the start of a
+/// line or after white space (JavaScript's `\s`, which also takes U+FEFF),
+/// or a block opened with ```` ```! ````. Read in the raw text: no
+/// normalisation may make `!` follow white space it did not follow, or hide
+/// one that did. A `` !` `` without its closing backtick counts too
+/// (implementer's reading, awaiting the owner).
+///
+/// Or a placeholder Claude Code fills (`$ARGUMENTS`, `$ARGUMENTS[0]`, `$1`,
+/// `${CLAUDE_SESSION_ID}`) could make one of the text around it. Owner,
+/// 2026-12-09, narrowing option (ب) of 2026-12-08: the risk is only a `!`
+/// right next to a backtick, or a placeholder between them. So placeholders
+/// (one, or several in a row) right before `` !` `` (a value ending in
+/// white space makes the command), or between `!` and a backtick in either
+/// order (`` !$1` ``, ```` ```$1! ````). A placeholder next to a backtick
+/// alone (`` `$ARGUMENTS` `` in inline code) or next to `!` alone
+/// (`Pay $5!`) is not. One pass over the text.
+fn runs_at_load(text: &str) -> bool {
+    loads_a_command(text)
+        || placeholder_runs(text).into_iter().any(|(start, end)| {
+            let (before, after) = (&text[..start], &text[end..]);
+            after.starts_with("!`")
+                || (before.ends_with('!') && after.starts_with('`'))
+                || (before.ends_with('`') && after.starts_with('!'))
+        })
+}
+/// [`placeholders`] with the ones that follow each other joined into one
+/// range (`$1$2`).
+fn placeholder_runs(text: &str) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in placeholders(text) {
+        match runs.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
+}
+fn loads_a_command(text: &str) -> bool {
+    text.contains("```!")
+        || text.match_indices("!`").any(|(at, _)| {
+            text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || c == '\u{feff}')
+        })
+}
+/// The byte ranges of the placeholders of `text`: `$` then a name of ASCII
+/// letters, digits and `_` with an optional `[digits]` after it, or `${`
+/// such a name `}`. A `$` followed by anything else is not one.
+fn placeholders(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let name_end = |from: usize| {
+        from + bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count()
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'$' {
+            at += 1;
+            continue;
+        }
+        let mut end = None;
+        if bytes.get(at + 1) == Some(&b'{') {
+            let close = name_end(at + 2);
+            if close > at + 2 && bytes.get(close) == Some(&b'}') {
+                end = Some(close + 1);
+            }
+        } else {
+            let after = name_end(at + 1);
+            if after > at + 1 {
+                let mut stop = after;
+                if bytes.get(after) == Some(&b'[') {
+                    let digits = after
+                        + 1
+                        + bytes[after + 1..]
+                            .iter()
+                            .take_while(|b| b.is_ascii_digit())
+                            .count();
+                    if digits > after + 1 && bytes.get(digits) == Some(&b']') {
+                        stop = digits + 1;
+                    }
+                }
+                end = Some(stop);
+            }
+        }
+        match end {
+            Some(end) => {
+                out.push((at, end));
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
+    out
+}
+/// Claude Code substitutes the commands in the skill file it loads
+/// (`SKILL.md`; in any case, as a case-insensitive volume finds it).
+fn skill_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+}
 fn strong_instruction(text: &str) -> bool {
     text.split("\n\n")
         .any(|part| has_instruction_override(&words(&normalize_text(part))))
@@ -782,6 +889,16 @@ pub(super) fn collect_text(text: &str, path: &Path, findings: &mut Findings) {
             "instruction override or concealment from the user",
             strong_instruction,
             weak_instruction,
+        ),
+        (
+            "dynamic_context",
+            "command Claude Code runs when it loads the skill",
+            if skill_file(path) {
+                runs_at_load
+            } else {
+                never
+            },
+            never,
         ),
     ] {
         let mut any_strong = false;

@@ -513,6 +513,7 @@ fn failure_reason(reason: EditFailure) -> &'static str {
         EditFailure::NotUnique => "not_unique",
         EditFailure::Unchanged => "unchanged",
         EditFailure::Overlaps => "overlaps",
+        EditFailure::ProtectedLine => "protected_line",
     }
 }
 
@@ -529,6 +530,8 @@ pub fn check_at(vault: &Vault, id: &str, reply: &Reply, now: u64) -> Result<Chec
     let checked_at = skill_health::format_utc(now);
     let (front, body) = super::split(&current.text).ok_or_else(|| unreadable(id))?;
     let mut problems = Vec::new();
+    // The files of the skill as the build reads them (0.10 item 2).
+    let files = super::protected::files_of(&current.payload.entries);
 
     // §3.1: the replacements.
     if reply.edits.len() > MAX_EDITS {
@@ -560,7 +563,9 @@ pub fn check_at(vault: &Vault, id: &str, reply: &Reply, now: u64) -> Result<Chec
             }
             // The allow list: refused outright, no box (owner, 2026-12-06,
             // second S3 decision).
-            for (index, kind) in super::protected::changes(&current.text, body, &edits, &text) {
+            for (index, kind) in
+                super::protected::changes_in(&current.text, body, &edits, &text, &files)
+            {
                 problems.push(problem(
                     Target::Edit { index },
                     super::protected::PROTECTED_LINE,
@@ -597,9 +602,12 @@ pub fn check_at(vault: &Vault, id: &str, reply: &Reply, now: u64) -> Result<Chec
             problems.push(problem(target, EDIT_INVALID, "unchanged"));
         } else if !crate::build::description_fits(&current.text, new) {
             problems.push(problem(target, DOES_NOT_FIT, "does_not_fit"));
-        } else if let Some(kind) =
-            super::protected::description_change(&current.text, &current.description, new)
-        {
+        } else if let Some(kind) = super::protected::description_change_in(
+            &current.text,
+            &current.description,
+            new,
+            &files,
+        ) {
             problems.push(problem(
                 target,
                 super::protected::PROTECTED_LINE,

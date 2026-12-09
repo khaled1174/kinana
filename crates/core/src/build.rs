@@ -778,13 +778,29 @@ pub(crate) fn built_source_payload(
     ActivationPayload,
     Option<crate::improvement::apply::NoLongerApplies>,
 )> {
-    let mut payload = source_payload(path)?;
+    let payload = source_payload(path)?;
     if payload.content_hash != meta.content_hash {
         return Err(Error::new(
             "SOURCE_HASH_MISMATCH",
             "Original skill hash differs from metadata",
         ));
     }
+    built_payload(payload, meta)
+}
+
+/// The payload a build makes of `payload`, a skill's source files, with
+/// `meta`: the active description, then the approved rounds when they apply
+/// (each passing the allow list again), and why they were left out when one
+/// does not. No hash check; writes nothing. 0.10 item 9: the source update
+/// preview shows the audit of this copy of the new source, which is what
+/// its gate reads.
+pub(crate) fn built_payload(
+    mut payload: ActivationPayload,
+    meta: &SkillMetadata,
+) -> Result<(
+    ActivationPayload,
+    Option<crate::improvement::apply::NoLongerApplies>,
+)> {
     apply_description(&mut payload.entries, meta, &meta.id)?;
     let failure = apply_improvement(&mut payload.entries, meta);
     payload.content_hash = payload_hash(&payload.entries);
@@ -801,12 +817,15 @@ fn apply_improvement(
     payload: &mut [PayloadEntry],
     metadata: &SkillMetadata,
 ) -> Option<crate::improvement::apply::NoLongerApplies> {
+    // The skill's files, so a round's path to one of them passes the allow
+    // list again as it did at the approval (0.10 items 2 and 5).
+    let files = crate::improvement::protected::files_of(payload);
     let skill = payload
         .iter_mut()
         .find(|entry| entry.relative == Path::new("SKILL.md"))
         .and_then(|entry| entry.bytes.as_mut())?;
     let text = std::str::from_utf8(skill).ok()?;
-    match crate::improvement::apply::improved_text(text, metadata.improvement.as_ref()) {
+    match crate::improvement::apply::improved_text(text, metadata.improvement.as_ref(), &files) {
         Ok(Some(improved)) => {
             *skill = improved.into_bytes();
             None
@@ -833,9 +852,25 @@ fn apply_description(
         })?;
     let text = std::str::from_utf8(skill)
         .map_err(|error| Error::new("INVALID_FRONTMATTER", error.to_string()))?;
+    if let Some(described) = described(text, metadata, id)? {
+        *skill = described.into_bytes();
+    }
+    Ok(())
+}
+
+/// `text`, a SKILL.md, with the active description of `metadata` in its
+/// frontmatter, as a build writes it (0.10 item 5: the text the approved
+/// rounds are applied to, wherever they are applied).
+pub(crate) fn described_text(text: &str, metadata: &SkillMetadata, id: &str) -> Result<String> {
+    Ok(described(text, metadata, id)?.unwrap_or_else(|| text.to_owned()))
+}
+
+/// [`described_text`], or `None` when the active description is the
+/// source's and `text` stays as it is.
+fn described(text: &str, metadata: &SkillMetadata, id: &str) -> Result<Option<String>> {
     frontmatter::parse_skill(text)?;
     match metadata.description.active.as_str() {
-        "original" => {}
+        "original" => Ok(None),
         "improved" => {
             let description = metadata
                 .description
@@ -859,16 +894,13 @@ fn apply_description(
                     format!("Active improved description has no approval: {id}"),
                 ));
             }
-            *skill = replace_description(text, description)?.into_bytes();
+            Ok(Some(replace_description(text, description)?))
         }
-        _ => {
-            return Err(Error::new(
-                "INVALID_METADATA",
-                format!("Unknown active description: {id}"),
-            ));
-        }
+        _ => Err(Error::new(
+            "INVALID_METADATA",
+            format!("Unknown active description: {id}"),
+        )),
     }
-    Ok(())
 }
 
 pub(crate) fn source_payload(path: &Path) -> Result<ActivationPayload> {

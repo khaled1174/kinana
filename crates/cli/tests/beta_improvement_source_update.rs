@@ -215,7 +215,8 @@ fn the_update_preview_says_when_the_improvement_no_longer_applies() {
         ImprovementStatus::NoLongerApplies {
             round: 0,
             index: 0,
-            reason: EditFailure::NotFound
+            reason: EditFailure::NotFound,
+            protected_reason: None,
         }
     );
     // And `build` says so too.
@@ -228,4 +229,120 @@ fn the_update_preview_says_when_the_improvement_no_longer_applies() {
             .starts_with("IMPROVEMENT_NO_LONGER_APPLIES: alpha: round 1, replacement 1")),
         "{built}"
     );
+}
+
+fn approve_margins(f: &Fixture) {
+    let vault = f.vault();
+    let input = RoundInput {
+        edits: vec![Edit {
+            old: "Keep margins even.".into(),
+            new: "Keep margins and gaps even.".into(),
+        }],
+        description: None,
+        evidence: vec!["rule:ST-2".into()],
+    };
+    let expected = apply::expected(&vault, "alpha").unwrap();
+    apply::commit_round(&vault, "alpha", &input, &expected).unwrap();
+    assert!(f.dist_skill().contains("margins and gaps even"));
+}
+
+/// 0.10 item 5 (owner, 2026-12-08): a round applied again to the updated
+/// source passes the allow list again. The replaced line is now inside a
+/// fenced block: the preview, `health` and the build say
+/// IMPROVEMENT_NO_LONGER_APPLIES with the allow list's reason, and dist is
+/// built without the replacement; the round stays saved.
+#[test]
+fn item5_a_round_that_lands_in_a_code_block_after_a_source_update_no_longer_applies() {
+    let f = Fixture::new();
+    let vault = f.vault();
+    approve_margins(&f);
+
+    f.upstream("Read the spacing guide.\n```\nKeep margins even.\n```\n");
+    let preview = f.run(&["update", "alpha", "--dry-run"], 0);
+    let expected_warning = json!({
+        "reason_code": "IMPROVEMENT_NO_LONGER_APPLIES",
+        "old_description": null,
+        "new_description": null,
+        "improvement": {
+            "round": 0,
+            "index": 0,
+            "reason": "protected_line",
+            "protected_reason": "code_line"
+        },
+    });
+    assert_eq!(
+        improvement_warnings(&preview),
+        vec![expected_warning.clone()],
+        "{preview}"
+    );
+    let token = preview["preview_token"].as_str().unwrap().to_owned();
+    let updated = f.run(&["update", "alpha", "--confirm", &token], 0);
+    assert_eq!(updated["committed"], true);
+    assert_eq!(improvement_warnings(&updated), vec![expected_warning]);
+
+    // dist is the new source, without the replacement written in the block.
+    assert_eq!(
+        f.dist_skill(),
+        "---\nname: alpha\ndescription: Lay out pages\n---\nRead the spacing guide.\n```\nKeep margins even.\n```\n"
+    );
+    let stored = edit::read_metadata(&vault, "alpha").unwrap();
+    assert_eq!(stored.improvement.unwrap().rounds.len(), 1);
+    assert_eq!(
+        serde_json::to_value(apply::status(&vault, "alpha").unwrap()).unwrap(),
+        json!({
+            "state": "no_longer_applies",
+            "round": 0,
+            "index": 0,
+            "reason": "protected_line",
+            "protected_reason": "code_line"
+        })
+    );
+    let health = f.run(&["health", "alpha"], 0);
+    assert_eq!(health["improvement"]["applies"], false, "{health}");
+    assert_eq!(
+        health["improvement"]["no_longer_applies"],
+        json!({
+            "code": "IMPROVEMENT_NO_LONGER_APPLIES",
+            "round": 0,
+            "edit": 0,
+            "reason": "protected_line",
+            "protected_reason": "code_line"
+        })
+    );
+    let built = f.run(&["build"], 0);
+    assert!(
+        built["warnings"].as_array().unwrap().iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.starts_with("IMPROVEMENT_NO_LONGER_APPLIES: alpha: round 1, replacement 1")
+                && w.contains("allow list")
+                && w.contains("code_line")
+        }),
+        "{built}"
+    );
+    assert!(!f.dist_skill().contains("margins and gaps even"));
+}
+
+/// The control of item 5: an update that leaves the replaced line alone (a
+/// fenced block elsewhere) keeps the round in dist.
+#[test]
+fn item5_a_source_update_that_leaves_the_line_alone_keeps_the_round() {
+    let f = Fixture::new();
+    let vault = f.vault();
+    approve_margins(&f);
+
+    f.upstream("Read the spacing guide.\nKeep margins even.\n\n```\nnpm test\n```\n");
+    let preview = f.run(&["update", "alpha", "--dry-run"], 0);
+    assert!(improvement_warnings(&preview).is_empty(), "{preview}");
+    let token = preview["preview_token"].as_str().unwrap().to_owned();
+    f.run(&["update", "alpha", "--confirm", &token], 0);
+    assert_eq!(
+        f.dist_skill(),
+        "---\nname: alpha\ndescription: Lay out pages\n---\nRead the spacing guide.\nKeep margins and gaps even.\n\n```\nnpm test\n```\n"
+    );
+    assert_eq!(
+        apply::status(&vault, "alpha").unwrap(),
+        ImprovementStatus::Applies
+    );
+    let health = f.run(&["health", "alpha"], 0);
+    assert_eq!(health["improvement"]["applies"], true, "{health}");
 }

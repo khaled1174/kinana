@@ -4,8 +4,8 @@
 // which control is open. Nothing here reads the meaning of agent text.
 import {visibleName} from "./paths.ts";
 import {fill} from "../health-i18n.ts";
-import {improvementText} from "../improvement-i18n.ts";
-import type {AgentLoad, HealthImprovement, ImprovementChecked, ImprovementEvidenceCheck, ImprovementProvider, ImprovementRevertPreview, ImprovementSentence, ImprovementTarget, SkillHealth} from "../bridge.ts";
+import {improvementText, problemText} from "../improvement-i18n.ts";
+import type {AgentLoad, HealthImprovement, ImprovementChecked, ImprovementEvidenceCheck, ImprovementHint, ImprovementProvider, ImprovementRevertPreview, ImprovementSentence, ImprovementTarget, SkillHealth} from "../bridge.ts";
 import type {SentenceSupport} from "./description-support.ts";
 
 /** The most added plus removed lines core computes a diff for
@@ -86,6 +86,12 @@ export function evidenceFor(checked:Pick<ImprovementChecked,"evidence">,target:I
  return checked.evidence.filter(item=>sameTarget(item.target,target));
 }
 
+/** The preview's hints for one replacement or the description (owner,
+ * 2026-12-09: a hint only). A preview without hints (an older core) has none. */
+export function hintsFor(preview:{hints?:readonly ImprovementHint[]},target:ImprovementTarget):ImprovementHint[]{
+ return (preview.hints??[]).filter(item=>sameTarget(item.target,target));
+}
+
 /** Every reason the proposal cannot be approved: its problems, then each
  * piece of evidence that does not hold, with the edit it belongs to (1-based). */
 export function blockers(checked:Pick<ImprovementChecked,"problems"|"evidence">):{target:ImprovementTarget;code:string;reason:string|null}[]{
@@ -154,6 +160,14 @@ export function windowLength(seconds:number,locale:string):string{
  * from 0; the window from 1). */
 export function noLongerAppliesPlace(place:{round:number;edit?:number;index?:number},locale:string):string{
  return fill(improvementText(locale).noLongerApplies,{round:place.round+1,edit:(place.edit??place.index??0)+1},locale);
+}
+
+/** Why IMPROVEMENT_NO_LONGER_APPLIES: the replacement's failure, and with
+ * `protected_line` (0.10 item 5: applied again, it breaks the allow list)
+ * the rule it breaks, in the words of the check's problems. */
+export function noLongerAppliesReason(item:{reason:string;protected_reason?:string},locale:string):string{
+ const why=problemText(item.reason,locale);
+ return item.protected_reason?`${why}: ${problemText(item.protected_reason,locale)}`:why;
 }
 
 export type RevertView=

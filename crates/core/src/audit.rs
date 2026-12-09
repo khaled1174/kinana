@@ -116,7 +116,10 @@ impl Findings {
 /// 6: A1 also withholds `--pass`, `--cookie`/`-b`, `Cookie:` and "password is
 /// X" values (0.7 item 16), and token shapes and URL forms (N2; owner
 /// 2026-12-02).
-pub const RULES_VERSION: u32 = 6;
+/// 7: a command Claude Code runs when it loads the skill (`` !`…` `` and
+/// ```` ```! ```` in SKILL.md) is a strong finding, `dynamic_context` (0.10
+/// item 7; owner 2026-12-08).
+pub const RULES_VERSION: u32 = 7;
 /// Stored excerpts of an audit below this version are withheld on read (SPEC
 /// §8: an audit by older rules shows no excerpt until it is re-audited).
 pub(crate) const REDACTED_EXCERPTS_VERSION: u32 = 6;

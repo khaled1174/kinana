@@ -1,6 +1,6 @@
 {
   "name": "kinana-desktop",
-  "version": "0.9.0-beta",
+  "version": "0.10.0-beta",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,7 +17,7 @@
     "test:release-isolation": "node tests/release-isolation.mjs",
     "build:native": "node scripts/build-native.mjs",
     "build:native:e2e": "node scripts/build-native.mjs e2e",
-    "test:unit": "node --experimental-strip-types --test tests/presentation.test.mjs tests/improvement.test.mjs tests/paths-reasons.test.mjs tests/scan-plan.test.mjs tests/classification-report.test.mjs tests/batch-review.test.mjs tests/taxonomy-draft.test.mjs tests/audit-rules.test.mjs tests/audit-groups.test.mjs tests/ui-marks.test.mjs tests/vault-filter.test.mjs tests/vault-categories.test.mjs tests/overlap-pairs.test.mjs tests/skill-spread.test.mjs tests/skill-health.test.mjs tests/health-line.test.mjs tests/stable-frames.test.mjs tests/scroll-replay.test.mjs tests/claude-choice.test.mjs tests/pi-choice.test.mjs tests/classify-agent.test.mjs tests/review-request.test.mjs tests/settings-job.test.mjs tests/source-job.test.mjs tests/skill-panel.test.mjs tests/vault-scope.test.mjs tests/undo-offer.test.mjs tests/bundle-editor.test.mjs tests/trace-calls.test.mjs tests/network-project.test.mjs tests/release-isolation-identity.test.mjs tests/description-support.test.mjs tests/auto-unreviewed.test.mjs"
+    "test:unit": "node --experimental-strip-types --test tests/presentation.test.mjs tests/improvement.test.mjs tests/paths-reasons.test.mjs tests/scan-plan.test.mjs tests/classification-report.test.mjs tests/batch-review.test.mjs tests/taxonomy-draft.test.mjs tests/audit-rules.test.mjs tests/audit-groups.test.mjs tests/ui-marks.test.mjs tests/vault-filter.test.mjs tests/vault-categories.test.mjs tests/overlap-pairs.test.mjs tests/skill-spread.test.mjs tests/skill-health.test.mjs tests/health-line.test.mjs tests/stable-frames.test.mjs tests/scroll-replay.test.mjs tests/claude-choice.test.mjs tests/pi-choice.test.mjs tests/classify-agent.test.mjs tests/review-request.test.mjs tests/settings-job.test.mjs tests/source-job.test.mjs tests/source-update.test.mjs tests/skill-panel.test.mjs tests/vault-scope.test.mjs tests/undo-offer.test.mjs tests/bundle-editor.test.mjs tests/trace-calls.test.mjs tests/network-project.test.mjs tests/release-isolation-identity.test.mjs tests/description-support.test.mjs tests/auto-unreviewed.test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

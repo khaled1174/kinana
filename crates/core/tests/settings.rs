@@ -629,7 +629,9 @@ fn the_upgrade_summary_lists_raised_skills_first_and_writes_nothing() -> Result<
     let f = Fixture::new();
     f.vault.init(false)?;
     import_skill(&f, "cleanup", "```bash\nrm -rf ~\n```")?;
-    import_skill(&f, "templates", "Use `${name}` and $ARGUMENTS here.")?;
+    // Placeholders away from `!` and backticks: in inline code they would
+    // be risky by the owner's option (ب) of 2026-12-08 (0.10 item 7).
+    import_skill(&f, "templates", "Use ${name} and $ARGUMENTS here.")?;
     import_skill(&f, "plain", "Compare layouts.")?;
     store_older_audit(&f, "cleanup", "clean")?;
     store_older_audit(&f, "templates", "risky")?;

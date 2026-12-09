@@ -260,11 +260,21 @@ describe('0.9 «اقترح تحسينًا»: estimate, the one call, a protected
 
  it('follow-up: before and after with the window, «ساءت», and the copy not activated again',async()=>{
   for(let i=0;i<3;i++)report(null,`The review failed again (${i+1}).`);
-  await reopen();await arabic();
-  const health=await invoke('skill_health',{id});
-  const follow=health.improvement.follow_up;
+  // Each window's length is the time since the approval (follow.rs), so the
+  // page's read and the core's read a moment later can differ by a second,
+  // and so can the counts (day run 2026-12-08, attempt 1: '1' and '2').
+  // Compare them only when both read the same length; otherwise open the
+  // page again and read both again, five times at most.
+  let health,follow,part;
+  for(let tries=1;;tries++){
+   await reopen();await arabic();
+   part=$('[data-testid="improvement-follow"]');await part.waitForDisplayed();
+   const seconds=await $('[data-testid="improvement-window"]').getAttribute('data-seconds');
+   health=await invoke('skill_health',{id});follow=health.improvement.follow_up;
+   if(String(follow.window_seconds)===seconds)break;
+   assert.ok(tries<5,`the page and the core never read the same window length (last: page ${seconds}, core ${follow.window_seconds})`);
+  }
   assert.equal(health.improvement.rounds,1);assert.equal(follow.after.failed,3);assert.equal(follow.worse,true);
-  const part=$('[data-testid="improvement-follow"]');await part.waitForDisplayed();
   assert.equal(await part.getAttribute('data-rounds'),'1');
   await $('[data-testid="improvement-worse-notice"]').waitForDisplayed();
   for(const name of ['before','after']){

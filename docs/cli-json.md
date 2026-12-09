@@ -79,7 +79,7 @@
 
 إضافة3 المعتمدة: `outdated` يجمع حسب المستودع والمرجع ونوعه، بسحب واحد للمجموعة، ويعيد Outdated برمز0 إذا complete=true وبرمز1 عند أخطاء العناصر مع بقائها في التقرير. الحالات: unchanged، source_advanced، outdated، tracking_required، unsupported_source، error. complete تعني اكتمال الفحص دون خطأ؛ tracking_required وunsupported_source حالتا معلومة دون سحب، ولا تعنيان أن المهارة محدثة.
 
-`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي رمز0، وكذلك عدم الحاجة لتغيير مع رمز المعاينة الحالية أو بلا `--confirm`. **0.8، البند 24 (أ):** `--confirm` برمز معاينة أخرى حين لم يبقَ تغيير (مثل تكرار تأكيد طُبّق) Error ‏`SOURCE_PREVIEW_STALE` برمز2 بلا كتابة، لا Update برمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله. **0.9 («اقترح تحسينًا»، §3.9 من المقترح):** إذا كان للمهارة تحسين معتمد (`[improvement]` في meta) ولا تنطبق جولاته على النسخة الجديدة، تحمل `warnings` عنصرًا `reason_code` فيه `IMPROVEMENT_NO_LONGER_APPLIES`، ومعه حقل اختياري `improvement`: ‏`round` و`index` (يبدآن من 0) لأول استبدال لا ينطبق، و`reason` (`not_found` أو `not_unique` أو `empty` أو `unchanged` أو `overlaps`). لا يُطبَّق شيء من الجولات، وتبقى محفوظة في meta، وdist يُبنى من المصدر الجديد والوصف النشط. الحقل لا يظهر مع أي تحذير آخر، وهو إضافة اختيارية: رقم العقد كما هو.
+`update <id>` يعيد Update بمعاينة كاملة ورمز2 إذا requires_confirmation=true؛ `--dry-run` يعيد المعاينة برمز0 دون كتابة. بعد المراجعة يُكرر الأمر مع `--confirm <preview_token>` (و`--allow-risky` عند الحاجة). النجاح الفعلي رمز0، وكذلك عدم الحاجة لتغيير مع رمز المعاينة الحالية أو بلا `--confirm`. **0.8، البند 24 (أ):** `--confirm` برمز معاينة أخرى حين لم يبقَ تغيير (مثل تكرار تأكيد طُبّق) Error ‏`SOURCE_PREVIEW_STALE` برمز2 بلا كتابة، لا Update برمز0. الرفض/التعارض Error برمز2، وفشل التنفيذ/المصدر Error برمز1. `--ref` يقبل اسم فرع أو branch:name أو tag:name أو commit:SHA أو default؛ يُحفظ بعد التأكيد فقط. --yes وحده مرفوض ولا يعوض التأكيد. preview_token معتم، لا يُنشئ العميل رمزه أو يستنتج صلاحيته من شكله. **0.9 («اقترح تحسينًا»، §3.9 من المقترح):** إذا كان للمهارة تحسين معتمد (`[improvement]` في meta) ولا تنطبق جولاته على النسخة الجديدة، تحمل `warnings` عنصرًا `reason_code` فيه `IMPROVEMENT_NO_LONGER_APPLIES`، ومعه حقل اختياري `improvement`: ‏`round` و`index` (يبدآن من 0) لأول استبدال لا ينطبق، و`reason` (`not_found` أو `not_unique` أو `empty` أو `unchanged` أو `overlaps`). لا يُطبَّق شيء من الجولات، وتبقى محفوظة في meta، وdist يُبنى من المصدر الجديد والوصف النشط. الحقل لا يظهر مع أي تحذير آخر، وهو إضافة اختيارية: رقم العقد كما هو. **0.10، البند 5 (المالك 2026-12-08):** الجولات تنعاد على المصدر الجديد بالوصف النشط، وكل استبدال يمر على قائمة السماح من جديد. إذا انرفض: نفس التحذير، و`reason` قيمته `protected_line`، ومعه حقل اختياري `protected_reason` بكلمة قائمة السماح (`forbidden_character` أو `code_line` أو `nfkc_word` أو `new_word` أو `mixed_script` أو `new_symbol`). اسم القيمة والحقل توصية المنفّذ، تنتظر المالك. إضافة اختيارية: رقم العقد كما هو. **0.10، البند 9 (N2، المالك 2026-12-08):** «معاينة تحديث المصدر تعرض فحص النسخة المبنية، وزر التأكيد يكون واقف مع السبب بنفس طريقة القرار (أ) في 0.9.» فيضيف Update خمسة حقول، موجودة دائمًا: `built_audit` فحص النسخة المبنية (المصدر الجديد مع الوصف النشط والجولات المعتمدة إن انطبقت)، وهو ما تقرأه البوابة عند التأكيد؛ و`new_audit` يبقى فحص المصدر كما في meta. و`risk_approval_required` صحيح إذا المصدر الجديد أو نسخته المبنية `risky`، يعني التأكيد يحتاج `--allow-risky`. و`approvable` خطأ إذا التأكيد بيرتفض مهما مُرّر: `reason_code` فيه السبب (`RISKY_STAGE_EXPOSED`: النسخة المبنية تصير خطرة والمهارة مفعّلة بالرابط)، و`linked_projects` مسارات المشاريع المربوطة، و`preview_token` نص فاضي. هذي المعاينة كانت Error ‏`RISKY_STAGE_EXPOSED`، وصارت Update بخروج 2 مع `--dry-run` وبدونه، والنص يسمّي المشاريع ولا يطلب `--confirm`. والتأكيد في هذي الحالة Error ‏`RISKY_STAGE_EXPOSED` برمز2 ورسالته تسمّي المشاريع. وإلا `approvable` صحيح و`reason_code` ‏null و`linked_projects` فاضية. ونص CLI يعرض `Built copy audit` ونتائجها، ويطلب `--allow-risky` من `risk_approval_required`. أسماء الحقول، وبقاء رمز الخروج 2، والمعاينة بدل الخطأ: توصية المنفّذ، تنتظر المالك. إضافة حقول، ورقم العقد كما هو (توصية المنفّذ).
 
 FileDiff يعلن نوع وحجم وصلاحيات وتجزئة الطرفين، وunified_diff للنص المعروض. diff_byte_limit=524288، والملف النصي الذي يتجاوز مجموع نصه القديم والجديد65536 بايت لا يُعرض نصه، مع truncated=true وزيادة omitted_files؛ تبقى تجزئاته ومعلوماته. null في unified_diff قد يعني ثنائيًا أو تغيير صلاحية/نوع بلا فرق نصي، أو نصًا لم يُعرض؛ truncated يميز الحذف بسبب الحد.
 
@@ -95,7 +95,7 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.9.0-beta",
+  "x-development-release": "0.10.0-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
@@ -354,8 +354,12 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
             "not_found",
             "not_unique",
             "unchanged",
-            "overlaps"
+            "overlaps",
+            "protected_line"
           ]
+        },
+        "protected_reason": {
+          "type": "string"
         }
       },
       "required": [
@@ -4386,6 +4390,9 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
             },
             "reason": {
               "type": "string"
+            },
+            "protected_reason": {
+              "type": "string"
             }
           },
           "required": [
@@ -4445,6 +4452,31 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "new_audit": {
           "$ref": "#/$defs/Audit"
         },
+        "built_audit": {
+          "$ref": "#/$defs/Audit"
+        },
+        "risk_approval_required": {
+          "type": "boolean"
+        },
+        "approvable": {
+          "type": "boolean"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "linked_projects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "warnings": {
           "type": "array",
           "items": {
@@ -4486,6 +4518,11 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
         "files",
         "old_audit",
         "new_audit",
+        "built_audit",
+        "risk_approval_required",
+        "approvable",
+        "reason_code",
+        "linked_projects",
         "warnings",
         "preview_token",
         "dry_run",
@@ -5121,6 +5158,10 @@ cargo test --locked -p kinana --test json_contract
 
 `Audit.rules_version` يصير `6` للتدقيقات الجديدة، والقواعد في SPEC §8 («حجب المقتطفات»). شكل الحقول ورقم العقد ثابتان. مسار نتيجة مخزنة أو سطر في `findings` فيه شكل توكن أو شكل URL يحجبه N2 يُقرأ مساره فارغًا ويُسقط السطر، كما يُقرأ المسار الذي فيه اعتماد URL. التدقيق المحفوظ بالإصدار 5 أقدم: يعدّه `refresh-audit` في `older`، وتعود مقتطفاته null عند القراءة حتى إعادة فحص صريحة. يقرأ 0.6.1 المنشور تدقيقًا بالإصدار 6 بلا خطأ ولا كتابة (`crates/cli/tests/beta061_rules_version.rs`).
 
+### البند 7 — قواعد الإصدار 7 (0.10، قرار المالك 2026-12-08)
+
+`Audit.rules_version` يصير `7` للتدقيقات الجديدة. قاعدة جديدة في `AuditFinding.rule`: `dynamic_context`، نتيجة قوية فقط (`strength: "strong"`، `level: "risky"`، `reason_code: "AUDIT_DYNAMIC_CONTEXT_STRONG"`)، لأمر يشغّله Claude Code عند تحميل المهارة (`` !`…` `` و```` ```! ````؛ SPEC §8، «الفحص الثابت عند الاستيراد»). `rule` نص حر في المخطط، فلا يتغير شكل الحقول ولا رقم العقد (توصية المنفّذ، تنتظر المالك). تفاصيل `RISKY_ACTIVATION_REQUIRES_CONFIRMATION` (`activation_preview.risky[].details`) تحمل هذه القاعدة كبقية القواعد القوية. التدقيق المحفوظ بالإصدار 6 أقدم: يعدّه `refresh-audit` في `older`، وإعادة فحصه ترفع مستوى مهارة فيها هذا الأمر إلى `risky`. يقرأ 0.8.0 و0.9.0 المنشوران تدقيقًا بالإصدار 7 فيه هذه القاعدة بلا خطأ ولا كتابة، ويبقى CLI كل منهما يرفض تفعيل المهارة، ومعاينة `refresh-audit` فيهما لا تعدّه أقدم وتعرض خفضه إلى مستوى قواعدهما (`crates/cli/tests/beta_rules_version_7.rs`، متجاهل افتراضيًا).
+
 ### R03 — استئناف التراجع (معتمد 2026-11-26)
 
 يبقى تقرير الترحيل في الإصدار 1 وشكل JSON ثابتًا. يميّز حقل الحالة الموجود بين restore وrestored في معاينة التراجع. يعيد المؤشر الموجود MIGRATION_INCOMPLETE للأوامر العادية. يصبح رمز المعاينة السابق غير صالح بعد تقدم الاستعادة. مؤشرات السجل داخلية.
@@ -5191,7 +5232,7 @@ cargo test --locked -p kinana --test json_contract
 **0.9 (SPEC «0.9 — اقترح تحسينًا»):** `health` يضيف الحقل الاختياري `improvement`، ولا يتغير أي حقل قائم، ورقم العقد يبقى 13. الحقل يغيب إذا ما فيه جولة معتمدة في `[improvement]` من `meta/<id>.toml` ولا اقتراح منتظر. وهو قراءة فقط مثل باقي `health`، وما يشغّل أي عملية:
 - `pending` حالة الاقتراح المنتظر في الحالة المحلية: `none`، أو `pending` (ينتظر المراجعة في التطبيق)، أو `stale` (انعمل على `SKILL.md` أو وصف أقدم، `IMPROVEMENT_SOURCE_CHANGED`، وما ينعتمد)، أو `unreadable` (ملف الاقتراحات ما ينقرأ، و`health` يجاوب مع ذلك).
 - `rounds` عدد الجولات المعتمدة (قد يكون 0 مع اقتراح منتظر). والحقول التالية تظهر فقط إذا ما كان 0: `last_round` لآخر جولة: `approved_at` و`evidence` كما حُفظا (`report:<id>` أو `rule:<RULE-ID>`). و`commit` آخر اعتماد ما يظهر هنا لأنه من git و`health` ما يشغّل عملية؛ التطبيق يعرضه مع معاينة التراجع.
-- `applies`: هل تنطبق الجولات كلها بترتيبها على متن `SKILL.md` المبني من الأصل والوصف النشط (كل `old` مرة وحدة بالضبط). ومع `false` يظهر `no_longer_applies`: `code` قيمته `IMPROVEMENT_NO_LONGER_APPLIES`، و`round` و`edit` (يبدآن من 0) لأول استبدال ما انطبق، و`reason` واحد من `empty` و`not_found` و`not_unique` و`unchanged` و`overlaps`. هذا تحذير، مو خطأ: الأمر يخرج بـ0.
+- `applies`: هل تنطبق الجولات كلها بترتيبها على متن `SKILL.md` المبني من الأصل والوصف النشط (كل `old` مرة وحدة بالضبط). ومع `false` يظهر `no_longer_applies`: `code` قيمته `IMPROVEMENT_NO_LONGER_APPLIES`، و`round` و`edit` (يبدآن من 0) لأول استبدال ما انطبق، و`reason` واحد من `empty` و`not_found` و`not_unique` و`unchanged` و`overlaps`، و(0.10، البند 5) `protected_line` إذا الاستبدال ما مر على قائمة السماح لما انعاد، ومعه `protected_reason` بكلمة قائمة السماح (`forbidden_character` أو `code_line` أو `nfkc_word` أو `new_word` أو `mixed_script` أو `new_symbol`). الجولات تنعاد هنا مثل البناء: على المصدر بالوصف النشط، وكل استبدال يمر على قائمة السماح من جديد. اسم القيمة والحقل توصية المنفّذ، تنتظر المالك. هذا تحذير، مو خطأ: الأمر يخرج بـ0.
 - `follow_up`: المتابعة. `approved_at` لآخر جولة، و`window_seconds` طول كل نافذة (الأقصر من المدة منذ الاعتماد و30 يومًا)، و`before` و`after` لكل منهما `from` و`to` و`total` و`failed` و`partial` و`worked` من تقارير المهارة المحفوظة (`before` تنتهي قبل الاعتماد، و`after` تبدأ منه). `worse` يصير `true` إذا كانت تقارير `after` ثلاثة على الأقل ونسبة `failed` مع `partial` فيها أعلى من `before` (بلا تقارير قبل، النسبة قبل صفر). `stale_copies` المشاريع المسجّلة اللي فيها المهارة بالنسخ ولسا نسختها أقدم من dist، بـ`project` و`agent`؛ تقاريرها تبقى في العدد.
 - أسماء الحقول وترقيم `round` و`edit` من 0، ونافذة `after` بعد 30 يومًا (أول 30 يومًا بعد الاعتماد)، ومعاملة غياب التقارير قبل، وقيمة `unreadable`، وغياب `commit`: توصية المنفّذ، تنتظر المالك.
 

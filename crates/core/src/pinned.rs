@@ -317,6 +317,28 @@ impl Dir {
         }
     }
 
+    /// `from` in this directory renamed to `to` in `target`, relative to
+    /// both descriptors and only when nothing, a link or an empty folder
+    /// included, is at `to` (`EEXIST` then): `renameatx_np` with
+    /// `RENAME_EXCL` (0.10 item 8). A link put in place of either directory
+    /// after it was opened is not followed, and a link at `from` is renamed,
+    /// not followed. Elsewhere the exclusive rename of the two paths.
+    pub(crate) fn rename_exclusive_to(
+        &self,
+        from: &OsStr,
+        target: &Self,
+        to: &OsStr,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            sys::rename_exclusive_at(&self.file, from, &target.file, to)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::safe_rename::rename_no_replace(&self.path.join(from), &target.path.join(to))
+        }
+    }
+
     /// A second hard link `to` in `target` to the node `from` in this
     /// directory, relative to both descriptors; it fails with `EEXIST` when
     /// anything is at `to`, and a link at `from` is linked, not followed.
@@ -572,6 +594,13 @@ mod sys {
         #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
         fn fstatat(fd: c_int, path: *const c_char, buf: *mut Stat, flag: c_int) -> c_int;
         fn renameat(from_fd: c_int, from: *const c_char, to_fd: c_int, to: *const c_char) -> c_int;
+        fn renameatx_np(
+            from_fd: c_int,
+            from: *const c_char,
+            to_fd: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
         fn linkat(
             from_fd: c_int,
             from: *const c_char,
@@ -762,6 +791,30 @@ mod sys {
                 from.as_ptr(),
                 to_dir.as_raw_fd(),
                 to.as_ptr(),
+            )
+        })
+    }
+
+    /// `renameatx_np(2)` flag: fail with `EEXIST` when anything is at the
+    /// destination.
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+
+    pub(super) fn rename_exclusive_at(
+        from_dir: &File,
+        from: &OsStr,
+        to_dir: &File,
+        to: &OsStr,
+    ) -> io::Result<()> {
+        let (from, to) = (c_name(from)?, c_name(to)?);
+        // SAFETY: both descriptors are open and both names NUL-terminated
+        // for the duration of the call.
+        checked(unsafe {
+            renameatx_np(
+                from_dir.as_raw_fd(),
+                from.as_ptr(),
+                to_dir.as_raw_fd(),
+                to.as_ptr(),
+                RENAME_EXCL,
             )
         })
     }

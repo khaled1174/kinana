@@ -83,6 +83,11 @@ pub enum EditFailure {
     Unchanged,
     /// Two replacements touch the same bytes.
     Overlaps,
+    /// 0.10 item 5 (owner, 2026-12-08): applied again to SKILL.md as it is
+    /// now, the replacement no longer passes the allow list of
+    /// [`protected`]. Never made by [`apply_edits`]; the name is the
+    /// implementer's recommendation, awaiting the owner.
+    ProtectedLine,
 }
 
 /// The replacement at `index` (0-based) failed for `reason`.

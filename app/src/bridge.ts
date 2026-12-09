@@ -146,7 +146,7 @@ export const settingsApi={
 export type SourceStatus={id:string;status:string;reason_code:string;repository:string|null;reference:string|null;tracking_kind:string|null;old_commit:string|null;new_commit:string|null;content_changed:boolean|null;error:CoreError|null};
 export type OutdatedReport={items:SourceStatus[];groups_fetched:number;complete:boolean};
 export type SourceFileInfo={kind:string;mode:number;bytes:number;content_hash:string|null};
-export type SourceUpdateReport={id:string;repository:string;reference:string;tracking_kind:string;old_commit:string;new_commit:string;status:string;old_content_hash:string;new_content_hash:string;files:{path:string;change:string;old:SourceFileInfo|null;new:SourceFileInfo|null;unified_diff:string|null;truncated:boolean}[];old_audit:Audit;new_audit:Audit;warnings:{reason_code:string;old_description:string|null;new_description:string|null;improvement?:{round:number;index:number;reason:string}}[];preview_token:string;dry_run:boolean;requires_confirmation:boolean;changed:boolean;committed:boolean;diff_byte_limit:number;omitted_files:number};
+export type SourceUpdateReport={id:string;repository:string;reference:string;tracking_kind:string;old_commit:string;new_commit:string;status:string;old_content_hash:string;new_content_hash:string;files:{path:string;change:string;old:SourceFileInfo|null;new:SourceFileInfo|null;unified_diff:string|null;truncated:boolean}[];old_audit:Audit;new_audit:Audit;built_audit:Audit;risk_approval_required:boolean;approvable:boolean;reason_code:string|null;linked_projects:string[];warnings:{reason_code:string;old_description:string|null;new_description:string|null;improvement?:{round:number;index:number;reason:string;protected_reason?:string}}[];preview_token:string;dry_run:boolean;requires_confirmation:boolean;changed:boolean;committed:boolean;diff_byte_limit:number;omitted_files:number};
 export type SourceUpdateOptions={id:string;reference?:string;confirm?:string;allow_risky?:boolean;dry_run?:boolean};
 export const sourceApi={
  start:(id:string,request:{action:"check"}|{action:"update";options:SourceUpdateOptions})=>invoke<void>("start_sources",{id,request}),
@@ -169,16 +169,19 @@ export type ImprovementEstimate = {id:string;provider:ImprovementProvider;model:
 export type ImprovementPending = {provider:ImprovementProvider;model:string|null;created_at:string;checked:ImprovementChecked};
 export type ImprovementRan = {provider:ImprovementProvider;attempts:number;reason_code:string|null;warnings:string[];searched_locations:string[];pending:ImprovementPending|null;replaced:boolean};
 export type ProjectUse = {project:string;agent:string};
-export type ImprovementPreview = {id:string;provider:ImprovementProvider;model:string|null;created_at:string;checked:ImprovementChecked;projects:{linked:ProjectUse[];copied:ProjectUse[]};worse:boolean;preview_token:string|null;new_words:ImprovementPiece[][]};
+export type ImprovementPreview = {id:string;provider:ImprovementProvider;model:string|null;created_at:string;checked:ImprovementChecked;projects:{linked:ProjectUse[];copied:ProjectUse[]};worse:boolean;preview_token:string|null;new_words:ImprovementPiece[][];hints:ImprovementHint[]};
 /** A piece of a replacement's `new`: `new` when SKILL.md lacks the word (owner, 2026-12-07; for the eye only). */
 export type ImprovementPiece = {text:string;new:boolean};
+/** A hint next to a replacement or the description (owner, 2026-12-09:
+ * a hint only; it changes neither approval nor the audit). */
+export type ImprovementHint = {target:ImprovementTarget;code:"dot_name";word:string};
 export type ImprovementApplyReport = {id:string;changed:boolean;committed:boolean;commit:string|null;description_changed:boolean;warnings:string[]};
 export type GitLogEntry = {commit:string;subject:string;time:string};
 export type ImprovementRevertPreview = {id:string;apply_commit:GitLogEntry;reason_code:string|null;changed:{path:string;commits:GitLogEntry[]}[];preview_token:string|null;meta_now:string;meta_after:string;built_now:string;built_after:string;linked_projects?:string[];built_diff:string|null;meta_diff:string|null;diff_line_limit:number};
 export type ImprovementRevertReport = {id:string;reverted_commit:string;commit:string;committed:boolean;warnings:string[]};
 export type FollowWindow = {from:string;to:string;total:number;failed:number;partial:number;worked:number};
 export type FollowUp = {approved_at:string;window_seconds:number;before:FollowWindow;after:FollowWindow;worse:boolean;stale_copies:ProjectUse[]};
-export type HealthImprovement = {pending:"none"|"pending"|"stale"|"unreadable";rounds:number;last_round?:{approved_at:string;evidence:string[]};applies?:boolean;no_longer_applies?:{code:string;round:number;edit:number;reason:string};follow_up?:FollowUp};
+export type HealthImprovement = {pending:"none"|"pending"|"stale"|"unreadable";rounds:number;last_round?:{approved_at:string;evidence:string[]};applies?:boolean;no_longer_applies?:{code:string;round:number;edit:number;reason:string;protected_reason?:string};follow_up?:FollowUp};
 export const improvementApi = {
  estimate:(id:string,provider:ImprovementProvider)=>invoke<ImprovementEstimate>("improvement_estimate",{id,provider}),
  run:(id:string,provider:ImprovementProvider,token:string)=>invoke<ImprovementRan>("improvement_run",{id,provider,token}),

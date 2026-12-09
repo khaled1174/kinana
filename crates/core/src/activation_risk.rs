@@ -43,7 +43,7 @@ pub(crate) fn decision(risks: &[Risk]) -> Error {
                     finding.rule.as_str(),
                     "network" | "secrets" | "destructive" | "download_execution"
                         | "instruction_override" | "executable" | "symlink" | "hooks"
-                        | "package_execution"
+                        | "package_execution" | "dynamic_context"
                 ) && finding.reason_code == format!("AUDIT_{}_STRONG", finding.rule.to_ascii_uppercase());
                 valid_path && (standard || (finding.rule == "destructive"
                     && finding.reason_code == "AUDIT_RECURSIVE_DELETE_STRONG"))

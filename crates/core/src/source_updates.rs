@@ -61,13 +61,16 @@ pub struct UpdateWarning {
 }
 /// The first replacement of the approved rounds that no longer applies to
 /// the new source: 0-based `round` and `index`, and why (`not_found`,
-/// `not_unique`, `empty`, `unchanged` or `overlaps`). None of the rounds is
-/// applied; they stay saved in meta.
+/// `not_unique`, `empty`, `unchanged`, `overlaps`, or, since 0.10 item 5,
+/// `protected_line` with the allow list's word in `protected_reason`).
+/// None of the rounds is applied; they stay saved in meta.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImprovementWarning {
     pub round: usize,
     pub index: usize,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_reason: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateReport {
@@ -83,6 +86,20 @@ pub struct UpdateReport {
     pub files: Vec<FileDiff>,
     pub old_audit: Audit,
     pub new_audit: Audit,
+    /// 0.10 item 9 (N2, owner 2026-12-08): the audit of the built copy, the
+    /// new source with the active description and the approved rounds when
+    /// they apply: what the gate reads at confirmation (S6), and what
+    /// projects get. `new_audit` stays the source's (as in meta).
+    pub built_audit: Audit,
+    /// Whether confirming needs `--allow-risky`: the new source or its built
+    /// copy is risky, the gate's own test.
+    pub risk_approval_required: bool,
+    /// False when confirming is refused whatever is passed: `reason_code`
+    /// says why (`RISKY_STAGE_EXPOSED`), with `linked_projects`, and
+    /// `preview_token` is empty (the way of decision أ in 0.9).
+    pub approvable: bool,
+    pub reason_code: Option<String>,
+    pub linked_projects: Vec<PathBuf>,
     pub warnings: Vec<UpdateWarning>,
     pub preview_token: String,
     pub dry_run: bool,
@@ -659,19 +676,14 @@ pub fn update(
             improvement: None,
         });
     }
-    // 0.9 (proposal §3.9): the approved rounds are kept, and applied to the
-    // new source when it is built; when one no longer applies, none is, and
-    // the preview says so before anything is written.
-    if let Some(failure) = payload
-        .entries
-        .iter()
-        .find(|entry| entry.relative == Path::new("SKILL.md"))
-        .and_then(|entry| entry.bytes.as_deref())
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| {
-            crate::improvement::apply::improved_text(text, old_meta.improvement.as_ref()).err()
-        })
-    {
+    // The copy a build makes of the new source (0.10 item 9): its audit is
+    // shown, and the approved rounds are applied to it as the build applies
+    // them. 0.9 (proposal §3.9): the rounds are kept; when one no longer
+    // applies (0.10 item 5: or no longer passes the allow list), none is,
+    // and the preview says so before anything is written.
+    let (built, failure) = build::built_payload(payload.clone(), &updated)?;
+    let built_audit = audit::audit_payload(&built.entries);
+    if let Some(failure) = failure {
         warnings.push(UpdateWarning {
             reason_code: crate::improvement::apply::NO_LONGER_APPLIES.into(),
             old_description: None,
@@ -680,6 +692,7 @@ pub fn update(
                 round: failure.round,
                 index: failure.index,
                 reason: crate::improvement::apply::reason_code(failure.reason).into(),
+                protected_reason: failure.protected_reason.map(Into::into),
             }),
         });
     }
@@ -703,6 +716,11 @@ pub fn update(
         files,
         old_audit: old_meta.audit.clone(),
         new_audit: updated.audit.clone(),
+        risk_approval_required: updated.audit.level == "risky" || built_audit.level == "risky",
+        built_audit,
+        approvable: true,
+        reason_code: None,
+        linked_projects: Vec::new(),
         warnings,
         preview_token: String::new(),
         dry_run: options.dry_run,
@@ -876,9 +894,32 @@ pub fn update(
     // A2 checks the built copy): the new source with the active description
     // and the approved rounds of «اقترح تحسينًا» when they apply. `audit`
     // in meta stays the source's.
-    let risky =
-        updated.audit.level == "risky" || audit::audit_payload(&generated.entries).level == "risky";
-    let guarded = crate::activation_risk::guard_cache_writes(vault, &writes, risky)?;
+    // 0.10 item 9: the preview shows this very audit and this test.
+    report.built_audit = audit::audit_payload(&generated.entries);
+    let risky = updated.audit.level == "risky" || report.built_audit.level == "risky";
+    report.risk_approval_required = risky;
+    let guarded = match crate::activation_risk::guard_cache_writes(vault, &writes, risky) {
+        Ok(guarded) => guarded,
+        // Refused whatever is passed (0.10 item 9, the way of decision أ):
+        // the preview says why and names the projects that link the skill,
+        // with no token; a confirmation is refused naming them.
+        Err(error) if error.code == crate::improvement::approve::STAGE_EXPOSED => {
+            let linked = crate::improvement::approve::linked_paths(
+                &crate::improvement::approve::projects(vault, &options.id)?,
+            );
+            if options.dry_run || options.confirm.is_none() {
+                report.approvable = false;
+                report.reason_code = Some(error.code);
+                report.linked_projects = linked;
+                report.preview_token = String::new();
+                return Ok(report);
+            }
+            return Err(crate::improvement::approve::stage_exposed_before(
+                &linked, "updating",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     for path in [
         &vault.root,
         &vault.root.join("skills"),

@@ -141,13 +141,14 @@ fn i5_rounds_apply_in_order_or_none() {
         ImprovementStatus::None
     );
     // The second round applies to the result of the first, after the
-    // approved description.
+    // approved description. (0.10 item 5: the rounds pass the allow list
+    // again, so they write no new word with a mark, such as `brief.`.)
     f.store(
         &[
             &[("Write a draft.", "Write a first draft.")],
             &[
                 ("first draft", "short first draft"),
-                ("Keep it short.", "Keep it brief."),
+                ("Keep it short.", "Keep it very short."),
             ],
         ],
         Some("Write short drafts."),
@@ -156,7 +157,7 @@ fn i5_rounds_apply_in_order_or_none() {
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert_eq!(
         f.dist_skill(),
-        "---\nname: drafts\ndescription: Write short drafts.\n---\n# Drafts\n\nWrite a short first draft.\nRun the tests.\nKeep it brief.\n"
+        "---\nname: drafts\ndescription: Write short drafts.\n---\n# Drafts\n\nWrite a short first draft.\nRun the tests.\nKeep it very short.\n"
     );
     assert_eq!(
         apply::status(&f.vault, ID).unwrap(),
@@ -197,7 +198,8 @@ fn i6_no_longer_applies_builds_from_the_source() {
         ImprovementStatus::NoLongerApplies {
             round: 1,
             index: 0,
-            reason: EditFailure::NotFound
+            reason: EditFailure::NotFound,
+            protected_reason: None,
         }
     );
     // The rounds stay saved.
@@ -812,4 +814,65 @@ fn s3_protected_lines_are_refused_at_approval() {
     )
     .unwrap();
     assert!(report.committed);
+}
+
+/// 0.10 item 5 (owner, 2026-12-08): the rounds pass the allow list again
+/// each time they are applied, so a round stored earlier (by 0.9, under the
+/// rules of then) that the allow list refuses now is left out of dist like
+/// one whose text is gone: IMPROVEMENT_NO_LONGER_APPLIES with the allow
+/// list's reason, in the build, `status` and `health`. It is not dropped:
+/// the round stays saved, and the warning names it (implementer's
+/// recommendation, awaiting the owner).
+#[test]
+fn item5_a_stored_round_the_allow_list_refuses_now_is_left_out_and_kept() {
+    let f = Fixture::new();
+    // Touches the line "Run the tests." with a backtick: refused by the
+    // allow list (forbidden_character), whatever version stored it.
+    f.store(
+        &[&[("Run the tests.", "Run the tests with `cargo test` first")]],
+        None,
+    );
+    let report = build::build(&f.vault, &[], false).unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    let warning = &report.warnings[0];
+    assert!(
+        warning.starts_with(&format!(
+            "{NO_LONGER_APPLIES}: {ID}: round 1, replacement 1"
+        )),
+        "{warning}"
+    );
+    assert!(warning.contains("allow list"), "{warning}");
+    assert!(warning.contains("forbidden_character"), "{warning}");
+    // dist is the source: the replacement is not written.
+    assert_eq!(
+        f.dist_skill(),
+        format!("---\nname: {ID}\ndescription: Write drafts.\n---\n{BODY}")
+    );
+    assert_eq!(
+        serde_json::to_value(apply::status(&f.vault, ID).unwrap()).unwrap(),
+        serde_json::json!({
+            "state": "no_longer_applies",
+            "round": 0,
+            "index": 0,
+            "reason": "protected_line",
+            "protected_reason": "forbidden_character"
+        })
+    );
+    let health = kinana_core::improvement::health::for_health(&f.vault, ID, 1_800_000_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.applies, Some(false));
+    assert_eq!(
+        serde_json::to_value(health.no_longer_applies.unwrap()).unwrap(),
+        serde_json::json!({
+            "code": NO_LONGER_APPLIES,
+            "round": 0,
+            "edit": 0,
+            "reason": "protected_line",
+            "protected_reason": "forbidden_character"
+        })
+    );
+    // Kept: the round stays saved in meta.
+    let stored = edit::read_metadata(&f.vault, ID).unwrap();
+    assert_eq!(stored.improvement.unwrap().rounds.len(), 1);
 }

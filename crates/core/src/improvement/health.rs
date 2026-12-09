@@ -8,7 +8,7 @@
 //! ([`super::pending`]).
 
 use super::follow::{self, FollowUp};
-use super::{EditFailure, apply_rounds, split};
+use super::{EditFailure, split};
 use crate::vault::Vault;
 use crate::{Error, Result};
 use serde::Serialize;
@@ -33,6 +33,10 @@ pub struct NoLongerApplies {
     pub round: usize,
     pub edit: usize,
     pub reason: EditFailure,
+    /// With `reason` `protected_line` only (0.10 item 5): the allow list's
+    /// reason word, as in [`super::apply::NoLongerApplies`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_reason: Option<&'static str>,
 }
 
 /// The waiting proposal, as `health` shows it (proposal §7).
@@ -62,9 +66,9 @@ pub struct HealthImprovement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_round: Option<LastRound>,
     /// Whether every round still applies, in order, to the body of the
-    /// skill's SKILL.md (the source with the active description: the
-    /// description changes the frontmatter only, so the body is the
-    /// source's, byte for byte).
+    /// skill's SKILL.md (the source with the active description), each
+    /// replacement passing the allow list again (0.10 item 5), as a build
+    /// applies them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applies: Option<bool>,
     /// Present when `applies` is false.
@@ -108,20 +112,32 @@ pub fn for_health(vault: &Vault, id: &str, now: u64) -> Result<Option<HealthImpr
             }),
         );
     };
-    let (_, body) = split(&detail.raw_skill_md).ok_or_else(|| {
+    split(&detail.raw_skill_md).ok_or_else(|| {
         Error::new(
             "INVALID_FRONTMATTER",
             format!("SKILL.md has no closed frontmatter: {id}"),
         )
     })?;
+    // The rounds are applied as a build applies them (0.10 item 5): to the
+    // source with the active description, each passing the allow list
+    // again. A description a build would refuse leaves the source's.
+    let described = crate::build::described_text(&detail.raw_skill_md, &detail.metadata, id)
+        .unwrap_or_else(|_| detail.raw_skill_md.clone());
+    // The skill's files as a build reads them (0.10 items 2 and 5); a skill
+    // a build cannot read gives none, so a path to a file is not allowed.
+    let files =
+        crate::build::built_source_payload(&vault.root.join("skills").join(id), &detail.metadata)
+            .map(|(payload, _)| super::protected::files_of(&payload.entries))
+            .unwrap_or_default();
     let no_longer_applies =
-        apply_rounds(body, rounds)
+        super::apply::improved_text(&described, detail.metadata.improvement.as_ref(), &files)
             .err()
-            .map(|(round, error)| NoLongerApplies {
+            .map(|failure| NoLongerApplies {
                 code: NO_LONGER_APPLIES,
-                round,
-                edit: error.index,
-                reason: error.reason,
+                round: failure.round,
+                edit: failure.index,
+                reason: failure.reason,
+                protected_reason: failure.protected_reason,
             });
     let follow_up = follow::follow(vault, id, now)?.ok_or_else(|| {
         Error::new(

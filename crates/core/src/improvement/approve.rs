@@ -70,6 +70,10 @@ pub struct Preview {
     /// have marked (owner, 2026-12-07: the preview colours them). For the
     /// eye only: the token does not bind it and no rule reads it.
     pub new_words: Vec<Vec<super::protected::Piece>>,
+    /// Hints next to a replacement or the description (owner, 2026-12-09:
+    /// a hint only, until the owner decides): [`super::protected::Hint`].
+    /// For the eye only, as `new_words`.
+    pub hints: Vec<super::protected::Hint>,
 }
 
 /// The projects registered with the vault whose lock enables `id`, split by
@@ -183,6 +187,22 @@ fn preview_of(vault: &Vault, id: &str, pending: pending::Pending) -> Result<Prev
         .iter()
         .map(|edit| super::protected::new_words(&text, &edit.new))
         .collect();
+    let hint = |target: super::check::Target, new: &str| {
+        super::protected::dot_names(&text, new)
+            .into_iter()
+            .map(move |word| super::protected::Hint {
+                target,
+                code: super::protected::DOT_NAME,
+                word,
+            })
+    };
+    let mut hints: Vec<super::protected::Hint> = Vec::new();
+    for (index, edit) in checked.reply.edits.iter().enumerate() {
+        hints.extend(hint(super::check::Target::Edit { index }, &edit.new));
+    }
+    if let Some(description) = &checked.reply.description {
+        hints.extend(hint(super::check::Target::Description, &description.new));
+    }
     Ok(Preview {
         id: id.to_owned(),
         provider: pending.provider,
@@ -193,6 +213,7 @@ fn preview_of(vault: &Vault, id: &str, pending: pending::Pending) -> Result<Prev
         worse,
         preview_token,
         new_words,
+        hints,
     })
 }
 
@@ -258,6 +279,11 @@ fn stage_exposed(projects: &Projects) -> Error {
 /// [`STAGE_EXPOSED`] with what to do: the projects that link the skill
 /// (their folder names), to switch to a copy or turn the skill off there.
 pub(crate) fn stage_exposed_at(paths: &[PathBuf]) -> Error {
+    stage_exposed_before(paths, "approving")
+}
+
+/// [`stage_exposed_at`] before `doing` (`approving`, `updating`).
+pub(crate) fn stage_exposed_before(paths: &[PathBuf], doing: &str) -> Error {
     let mut names = paths
         .iter()
         .map(|path| {
@@ -284,7 +310,7 @@ pub(crate) fn stage_exposed_at(paths: &[PathBuf]) -> Error {
     Error::decision(
         STAGE_EXPOSED,
         format!(
-            "The skill would become risky while {where_}; switch it to a copy there or turn it off before approving; nothing was written"
+            "The skill would become risky while {where_}; switch it to a copy there or turn it off before {doing}; nothing was written"
         ),
     )
 }

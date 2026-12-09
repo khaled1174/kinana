@@ -107,7 +107,10 @@ impl Temp {
                     evidence: vec!["rule:CL-2".into()],
                     edits: vec![Edit {
                         old: "Inert data.".into(),
-                        new: format!("Inert data, round {number}."),
+                        // 0.10 item 5: the rounds pass the allow list
+                        // again when applied, so no new word with a mark
+                        // (`0.`); `data.` is a word of the skill.
+                        new: format!("Inert data, round {number} data."),
                     }],
                 })
                 .collect(),
@@ -347,7 +350,7 @@ fn health_improvement_is_absent_until_approved_and_says_whether_it_applies() {
     );
 
     // Two rounds: the second looks for "Inert data." in the first one's
-    // result ("Inert data, round 0."), where it is gone. Nothing applies.
+    // result ("Inert data, round 0 data."), where it is gone. Nothing applies.
     t.approve(&[APPROVED - DAY, APPROVED]);
     let health = skill_health::health_at(&t.vault, SKILL, false, now).unwrap();
     let value = serde_json::to_value(&health).unwrap();

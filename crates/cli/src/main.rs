@@ -1087,13 +1087,14 @@ fn run(args: &Args) -> Result<u8> {
                 None,
             )?;
             let mut text = format!(
-                "{}: {}\n{} -> {}\nAudit: {} -> {}",
+                "{}: {}\n{} -> {}\nAudit: {} -> {}\nBuilt copy audit: {}",
                 report.id,
                 report.status,
                 report.old_commit,
                 report.new_commit,
                 report.old_audit.level,
-                report.new_audit.level
+                report.new_audit.level,
+                report.built_audit.level
             );
             for file in &report.files {
                 text.push_str(&format!(
@@ -1118,6 +1119,15 @@ fn run(args: &Args) -> Result<u8> {
                         .map_err(|e| Error::new("JSON_ERROR", e.to_string()))?
                 ));
             }
+            // 0.10 item 9 (N2): the findings of the built copy, which the
+            // gate reads at confirmation.
+            for finding in &report.built_audit.details {
+                text.push_str(&format!(
+                    "\nBuilt copy finding: {}",
+                    serde_json::to_string(finding)
+                        .map_err(|e| Error::new("JSON_ERROR", e.to_string()))?
+                ));
+            }
             for warning in &report.warnings {
                 text.push_str(&format!(
                     "\nWARNING: {}\nOriginal before: {}\nOriginal after: {}",
@@ -1126,11 +1136,17 @@ fn run(args: &Args) -> Result<u8> {
                     warning.new_description.as_deref().unwrap_or("-")
                 ));
             }
-            if report.requires_confirmation {
+            if !report.approvable {
+                text.push_str(&format!(
+                    "\n{}: {}",
+                    report.reason_code.as_deref().unwrap_or("-"),
+                    update_blocked_text(&report.linked_projects)
+                ));
+            } else if report.requires_confirmation {
                 text.push_str(&format!(
                     "\nReview the preview, then repeat with --confirm {}{}",
                     report.preview_token,
-                    if report.new_audit.level == "risky" {
+                    if report.risk_approval_required {
                         " --allow-risky"
                     } else {
                         ""
@@ -1138,11 +1154,14 @@ fn run(args: &Args) -> Result<u8> {
                 ));
             }
             output::emit(&report, args.json, &text)?;
-            return Ok(if report.requires_confirmation && !args.dry_run {
-                2
-            } else {
-                0
-            });
+            // Refused whatever is passed: a refusal, as the error it was.
+            return Ok(
+                if (report.requires_confirmation && !args.dry_run) || !report.approvable {
+                    2
+                } else {
+                    0
+                },
+            );
         }
         Commands::RefreshAudit { confirm } => {
             let report = refresh_audit(&vault, &home, confirm.as_deref(), args.dry_run)?;
@@ -1643,6 +1662,28 @@ fn refresh_audit(
             settings::apply_controlled(vault, home, &Action::RefreshAudit, token, None)?.committed;
     }
     Ok(report)
+}
+
+/// Why a source update cannot be confirmed (RISKY_STAGE_EXPOSED, 0.10 item
+/// 9): the projects that link the skill, and what to do.
+fn update_blocked_text(linked: &[std::path::PathBuf]) -> String {
+    let names = linked
+        .iter()
+        .map(|path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| kinana_core::names::visible(&name.to_string_lossy()),
+            )
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "the built copy would be risky while an agent's skills folder links it; remove that link, then review a new preview".to_owned()
+    } else {
+        format!(
+            "the built copy would be risky while it is enabled by link in: {}; switch it to a copy there or turn it off, then review a new preview",
+            names.join(", ")
+        )
+    }
 }
 
 fn refresh_audit_text(report: &RefreshAuditReport) -> String {

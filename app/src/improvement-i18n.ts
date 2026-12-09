@@ -16,10 +16,10 @@ export const improvementMessages={
   provider:"المزوّد",model:"الموديل",modelDefault:"الافتراضي",
   tokens:"توكنات الطلب",tokensLine:"{total} توكن: {fixed} ثابتة و{variable} من نص المهارة والتقارير",
   retryLimit:"الحد مع محاولة إعادة واحدة",
-  preliminary:"تقدير أولي، لم يُعاير على استدعاء حي لهذه الميزة",
-  calibrated:"يشمل معايرة Claude Code القائمة للتصنيف",
+  preliminary:"تقدير أولي، معايَر على ثلاثة استدعاءات حية لهذه الميزة مع Claude فقط",
+  calibrated:"معاير على القبول الحي لـ0.9: ثلاثة استدعاءات بـClaude Code",
   sentReports:"التقارير التي ستُرسل",sentRules:"القواعد التي ستُرسل",none:"لا شيء",
-  sentNote:"يُرسل متن SKILL.md كاملًا والوصف النشط، والتقارير بعد الحجب. لا تُرسل أسماء المشاريع ولا مساراتها ولا أي ملف آخر.",
+  sentNote:"يُرسل متن SKILL.md كاملًا والوصف النشط، وأسماء ملفات مجلد المهارة بلا محتواها، والتقارير بعد الحجب. لا تُرسل أسماء المشاريع ولا مساراتها ولا محتوى أي ملف آخر.",
   replaces:"يوجد اقتراح منتظر لهذه المهارة؛ الاقتراح الجديد يحل محله.",
   confirmRun:"أرسل الطلب",
   running:"ينتظر رد الوكيل…",
@@ -45,6 +45,7 @@ export const improvementMessages={
   evidence:"الأدلة",verified:"تحقّق",ignored:"أدلة بعد أول خمسة لكل تعديل لم تُفحص: {n}",
   report:"تقرير",rule:"قاعدة",
   descriptionTitle:"الوصف",
+  hint:"تلميح:",dotName:"يبدأ بنقطة، مثل اسم ملف مخفي (.env). قائمة السماح ما تفحص هذا الشكل، فراجعه قبل الموافقة.",
   rulesTitle:"قواعد التوافق والأسلوب: قبل ← بعد",
   fires:"تقع",clear:"لا تقع",noRules:"لا قاعدة تقع قبل التعديل ولا بعده.",
   projectsTitle:"الأثر على المشاريع",
@@ -84,10 +85,10 @@ export const improvementMessages={
   provider:"Provider",model:"Model",modelDefault:"Default",
   tokens:"Request tokens",tokensLine:"{total} tokens: {fixed} fixed and {variable} from the skill's text and the reports",
   retryLimit:"Limit with one retry",
-  preliminary:"Preliminary estimate, not calibrated on a live call of this feature",
-  calibrated:"Includes the existing Claude Code calibration of the classification",
+  preliminary:"Preliminary estimate, calibrated on three live calls of this feature with Claude only",
+  calibrated:"Calibrated on the 0.9 live acceptance: three Claude Code calls",
   sentReports:"Reports sent",sentRules:"Rules sent",none:"None",
-  sentNote:"The whole SKILL.md body and the active description are sent, and the reports after withholding. No project name or path and no other file is sent.",
+  sentNote:"The whole SKILL.md body, the active description, the names of the files in the skill's folder (not their text), and the reports after withholding are sent. No project name or path and no other file's text is sent.",
   replaces:"A proposal is waiting for this skill; the new one replaces it.",
   confirmRun:"Send the request",
   running:"Waiting for the agent's reply…",
@@ -113,6 +114,7 @@ export const improvementMessages={
   evidence:"Evidence",verified:"Verified",ignored:"Evidence after the first five of an edit, not checked: {n}",
   report:"Report",rule:"Rule",
   descriptionTitle:"Description",
+  hint:"Hint:",dotName:"starts with a dot, like the name of a hidden file (.env). The allow list does not check this shape, so review it before you approve.",
   rulesTitle:"Compatibility and style rules: before → after",
   fires:"Fires",clear:"Does not fire",noRules:"No rule fires before or after the edit.",
   projectsTitle:"Effect on projects",
@@ -144,8 +146,8 @@ export function improvementText(locale:string):ImprovementText{return locale==="
 
 /** The fixed words of a problem (`Problem.reason` in core's check). */
 const problems={
- ar:{empty:"النص المراد استبداله فارغ",not_found:"النص المراد استبداله غير موجود في SKILL.md",not_unique:"النص المراد استبداله يتكرر في SKILL.md",unchanged:"النص المقترح مطابق للحالي",overlaps:"يتداخل مع استبدال آخر",touches_frontmatter:"يلمس الواجهة الأمامية",too_many_edits:"أكثر من 5 استبدالات",new_too_long:"النص المقترح أطول من 2,000 محرف",too_many_changed_lines:"الأسطر المضافة والمحذوفة أكثر من 80",too_large:"SKILL.md بعد التعديل أكبر من 1 MiB",unreadable:"SKILL.md بعد التعديل لا يُقرأ",name_changed:"يغيّر name",description_too_long:"الوصف المقترح أطول من 1,024 محرفًا",does_not_fit:"الوصف المقترح لا يدخل الواجهة الأمامية ويُقرأ منها كما هو",nothing_proposed:"لا يغيّر شيئًا",hidden_characters:"فيه محارف مخفية أو محارف تحكم",hidden_characters_in_quote:"في اقتباس من أدلته محارف مخفية أو محارف تحكم",forbidden_character:"فيه، أو في سطر يلمسه، واحد من ` $ | < > \\ &",code_line:"يلمس سطر كود: داخل كتلة ``` أو ~~~، أو مزاحًا بأربع مسافات أو tab، أو أمرًا يشغّله Claude Code (!`…`)",nfkc_word:"فيه كلمة يغيّرها تطبيع NFKC: حرف بعرض كامل، أو حرفان مدموجان، أو …، أو مسافة لا تنكسر",new_word:"يضيف كلمة أو يلمسها، فيها . أو / أو : أو @ أو = وليست في SKILL.md"},
- en:{empty:"the text to replace is empty",not_found:"the text to replace is not in SKILL.md",not_unique:"the text to replace occurs more than once in SKILL.md",unchanged:"the proposed text is the current one",overlaps:"it overlaps another replacement",touches_frontmatter:"it touches the frontmatter",too_many_edits:"more than 5 replacements",new_too_long:"the proposed text is over 2,000 characters",too_many_changed_lines:"more than 80 lines added and removed",too_large:"SKILL.md after the edit is over 1 MiB",unreadable:"SKILL.md after the edit cannot be read",name_changed:"it changes name",description_too_long:"the proposed description is over 1,024 characters",does_not_fit:"the proposed description does not go into the frontmatter and read back unchanged",nothing_proposed:"it changes nothing",hidden_characters:"it holds hidden or control characters",hidden_characters_in_quote:"a quote in its evidence holds hidden or control characters",forbidden_character:"it holds, or touches a line that holds, one of ` $ | < > \\ &",code_line:"it touches a code line: inside a ``` or ~~~ block, indented by four spaces or a tab, or a command Claude Code runs (!`…`)",nfkc_word:"it has a word that Unicode NFKC changes: a full-width letter, a ligature, … or a no-break space",new_word:"it adds or touches a word with . / : @ or = that SKILL.md does not have"},
+ ar:{empty:"النص المراد استبداله فارغ",not_found:"النص المراد استبداله غير موجود في SKILL.md",not_unique:"النص المراد استبداله يتكرر في SKILL.md",unchanged:"النص المقترح مطابق للحالي",overlaps:"يتداخل مع استبدال آخر",touches_frontmatter:"يلمس الواجهة الأمامية",too_many_edits:"أكثر من 5 استبدالات",new_too_long:"النص المقترح أطول من 2,000 محرف",too_many_changed_lines:"الأسطر المضافة والمحذوفة أكثر من 80",too_large:"SKILL.md بعد التعديل أكبر من 1 MiB",unreadable:"SKILL.md بعد التعديل لا يُقرأ",name_changed:"يغيّر name",description_too_long:"الوصف المقترح أطول من 1,024 محرفًا",does_not_fit:"الوصف المقترح لا يدخل الواجهة الأمامية ويُقرأ منها كما هو",nothing_proposed:"لا يغيّر شيئًا",hidden_characters:"فيه محارف مخفية أو محارف تحكم",hidden_characters_in_quote:"في اقتباس من أدلته محارف مخفية أو محارف تحكم",forbidden_character:"فيه، أو في سطر يلمسه، واحد من ` $ | < > \\ &",code_line:"يلمس سطر كود: داخل كتلة ``` أو ~~~، أو مزاحًا بأربع مسافات أو tab، أو أمرًا يشغّله Claude Code (!`…`)",nfkc_word:"فيه كلمة يغيّرها تطبيع NFKC: حرف بعرض كامل، أو حرفان مدموجان، أو …، أو مسافة لا تنكسر",new_word:"يضيف كلمة أو يلمسها، فيها / أو @ أو =، أو . أو : بين حرفين أو رقمين، وليست في SKILL.md ولا مسار ملف في مجلد المهارة (. : ; , ! ? في آخر الكلمة ترقيم)",mixed_script:"يضيف كلمة أو يلمسها، تخلط نظامَي كتابة (UTS #39) وليست في SKILL.md: حروف من الكريلية بين حروف لاتينية مثلًا",new_symbol:"فيه علامة ترقيم أو رمز خارج ASCII ليس في SKILL.md: « » — ✅ ≠ مثلًا",protected_line:"أُعيد على SKILL.md الحالي فلم يعد يمر على قائمة السماح في «اقترح تحسينًا»"},
+ en:{empty:"the text to replace is empty",not_found:"the text to replace is not in SKILL.md",not_unique:"the text to replace occurs more than once in SKILL.md",unchanged:"the proposed text is the current one",overlaps:"it overlaps another replacement",touches_frontmatter:"it touches the frontmatter",too_many_edits:"more than 5 replacements",new_too_long:"the proposed text is over 2,000 characters",too_many_changed_lines:"more than 80 lines added and removed",too_large:"SKILL.md after the edit is over 1 MiB",unreadable:"SKILL.md after the edit cannot be read",name_changed:"it changes name",description_too_long:"the proposed description is over 1,024 characters",does_not_fit:"the proposed description does not go into the frontmatter and read back unchanged",nothing_proposed:"it changes nothing",hidden_characters:"it holds hidden or control characters",hidden_characters_in_quote:"a quote in its evidence holds hidden or control characters",forbidden_character:"it holds, or touches a line that holds, one of ` $ | < > \\ &",code_line:"it touches a code line: inside a ``` or ~~~ block, indented by four spaces or a tab, or a command Claude Code runs (!`…`)",nfkc_word:"it has a word that Unicode NFKC changes: a full-width letter, a ligature, … or a no-break space",new_word:"it adds or touches a word with / @ or =, or with . or : between two letters or digits, that SKILL.md does not have and that is not the path of a file in the skill's folder (. : ; , ! ? at the end of a word are punctuation)",mixed_script:"it adds or touches a word that SKILL.md does not have and that mixes two writing systems (UTS #39), such as Cyrillic letters among Latin ones",new_symbol:"it holds punctuation or a symbol outside ASCII that SKILL.md does not hold, such as « » — ✅ ≠",protected_line:"applied again to SKILL.md as it is now, it no longer passes the allow list of «Suggest an improvement»"},
 } as const;
 export function problemText(reason:string,locale:string):string{
  const table:Record<string,string>=locale==="ar"?problems.ar:problems.en;

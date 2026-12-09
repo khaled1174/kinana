@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { improvementApi, settingsApi, asError, type CoreError, type HealthImprovement, type ImprovementEstimate, type ImprovementEvidenceCheck, type ImprovementPreview, type ImprovementProvider, type ImprovementRevertPreview, type SkillHealth, type FollowWindow } from "../bridge";
+import { improvementApi, settingsApi, asError, type CoreError, type HealthImprovement, type ImprovementEstimate, type ImprovementEvidenceCheck, type ImprovementHint, type ImprovementPreview, type ImprovementProvider, type ImprovementRevertPreview, type SkillHealth, type FollowWindow } from "../bridge";
 import type { Text } from "../i18n";
 import { fill, healthText, ruleText } from "../health-i18n";
 import { improvementText, linkedProjectsText, problemText } from "../improvement-i18n";
 import { reasonText } from "../reasons";
-import { approveState, blockers, defaultProvider, linkedBlock, linkedProjectNames, STAGE_EXPOSED, descriptionSupport, DIFF_LINE_LIMIT, evidenceFor, newPieces, noLongerAppliesPlace, pendingActions, pendingState, proposeState, providerOptions, revertView, rulesChange, targetLabel, visibleLines, visibleText, windowLength } from "../lib/improvement";
+import { approveState, blockers, defaultProvider, linkedBlock, linkedProjectNames, STAGE_EXPOSED, descriptionSupport, DIFF_LINE_LIMIT, evidenceFor, hintsFor, newPieces, noLongerAppliesPlace, noLongerAppliesReason, pendingActions, pendingState, proposeState, providerOptions, revertView, rulesChange, targetLabel, visibleLines, visibleText, windowLength } from "../lib/improvement";
 import { visibleName } from "../lib/paths";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
@@ -72,7 +72,7 @@ function FollowUpView({ improvement, t, onRevert }: { improvement: HealthImprove
  </tr>;
  return <div className="improvement-follow" data-testid="improvement-follow" data-rounds={improvement.rounds}>
   <h4>{w.followTitle}</h4>
-  {improvement.no_longer_applies && <p role="status" className="support-warning" data-testid="improvement-no-longer-applies" data-reason={improvement.no_longer_applies.code}>{reasonText(improvement.no_longer_applies.code, t.locale)}{" "}<UiMark />{" "}{noLongerAppliesPlace(improvement.no_longer_applies, t.locale)}: {problemText(improvement.no_longer_applies.reason, t.locale)}</p>}
+  {improvement.no_longer_applies && <p role="status" className="support-warning" data-testid="improvement-no-longer-applies" data-reason={improvement.no_longer_applies.code}>{reasonText(improvement.no_longer_applies.code, t.locale)}{" "}<UiMark />{" "}{noLongerAppliesPlace(improvement.no_longer_applies, t.locale)}: {noLongerAppliesReason(improvement.no_longer_applies, t.locale)}</p>}
   {follow && <>
    <p>{w.approvedAt}{" "}<time dateTime={follow.approved_at}>{new Date(follow.approved_at).toLocaleString(t.locale)}</time>{" "}<UiMark />{" "}{w.window}: <bdi data-testid="improvement-window" data-seconds={follow.window_seconds}>{windowLength(follow.window_seconds, t.locale)}</bdi></p>
    {follow.worse && <p role="alert" className="support-warning" data-testid="improvement-worse-notice">{w.worseNotice}</p>}
@@ -243,12 +243,14 @@ function PreviewDialog({ id, t, onClose, onApproved }: { id: string; t: Text; on
    {checked.reply.edits.map((edit, index) => <section key={index} className="improvement-edit" data-testid="improvement-edit" data-index={index}>
     <h4>{fill(w.edit, { n: index + 1 }, t.locale)}</h4>
     <div className="source-file-pair"><div><h5>{w.old}</h5><pre dir="ltr" data-testid="improvement-edit-old">{visibleText(edit.old)}</pre></div><div><h5>{w.new}</h5><pre dir="ltr" data-testid="improvement-edit-new">{newText(edit.new, preview.new_words[index])}</pre></div></div>
+    <HintList items={hintsFor(preview, { kind: "edit", index })} t={t} />
     <EvidenceList items={evidenceFor(checked, { kind: "edit", index })} t={t} />
    </section>)}
    {checked.ignored_evidence > 0 && <p className="notice">{fill(w.ignored, { n: checked.ignored_evidence }, t.locale)}</p>}
    {checked.reply.description && <section data-testid="improvement-description">
     <h4>{w.descriptionTitle}</h4>
     {checked.description ? <DescriptionReview original={checked.description.active} proposed={checked.description.new} support={descriptionSupport(checked.description)} t={t} /> : <p className="raw-agent-text" dir="auto">{visibleLines(checked.reply.description.new).map((line, i) => <span key={i} className="raw-line">{line}</span>)}</p>}
+    <HintList items={hintsFor(preview, { kind: "description" })} t={t} />
     <EvidenceList items={evidenceFor(checked, { kind: "description" })} t={t} />
    </section>}
    <section data-testid="improvement-rules">
@@ -266,6 +268,13 @@ function PreviewDialog({ id, t, onClose, onApproved }: { id: string; t: Text; on
    {control.shown && <Button data-testid="improvement-approve" disabled={control.disabled} onClick={() => void approve()}>{w.approve}</Button>}
   </DialogFooter>
  </DialogContent></Dialog>;
+}
+
+/** Hints next to a replacement or the description (owner, 2026-12-09: a
+ * hint only; approval and the audit do not read them). Text only. */
+function HintList({ items, t }: { items: ImprovementHint[]; t: Text }) {
+ const w = improvementText(t.locale);
+ return <>{items.map((hint, i) => <p key={i} className="notice" data-testid="improvement-hint" data-code={hint.code}>{w.hint}{" "}<bdi dir="ltr">{visibleText(hint.word)}</bdi>{" "}{w.dotName}</p>)}</>;
 }
 
 /** A replacement's `new`, its words that SKILL.md lacks coloured (owner,

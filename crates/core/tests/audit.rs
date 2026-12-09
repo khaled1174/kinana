@@ -1095,7 +1095,7 @@ fn audit_hides_credential_lines_for_every_matching_rule() {
         let scratch = Scratch::new();
         let skill = scratch.skill(&text);
         let audit = audit_skill(&skill).unwrap();
-        assert_eq!(audit.rules_version, 6);
+        assert_eq!(audit.rules_version, 7);
         assert_eq!(audit.level, "risky");
         assert!(
             audit.details.iter().any(|finding| {
@@ -1154,7 +1154,7 @@ fn item16_pass_cookie_and_password_sentence_values_are_withheld() {
             "{text}: {:?}",
             audit.details
         );
-        assert_eq!(audit.rules_version, 6, "{text}");
+        assert_eq!(audit.rules_version, 7, "{text}");
         // The same line stored as an excerpt that claims the current rules
         // is withheld when it is read back.
         let mut stored = serde_json::to_value(&audit).unwrap();
@@ -1801,4 +1801,135 @@ fn n2_token_shapes_and_url_forms_are_withheld_in_stored_paths_and_excerpts() {
         assert_eq!(loaded.details[0].path, Path::new(text));
         assert_eq!(loaded.findings, [reason]);
     }
+}
+
+/// 0.10 item 7 (owner, 2026-12-08): a command Claude Code runs when it loads
+/// the skill (`` !`…` `` at the start of a line or after white space, and a
+/// block opened with ```` ```! ````; code.claude.com/docs/en/skills, «Inject
+/// dynamic context») is a strong finding of its own rule in SKILL.md, and
+/// the rules version goes up to 7.
+#[test]
+fn dynamic_context_commands_in_skill_md_are_risky() {
+    assert_eq!(kinana_core::audit::RULES_VERSION, 7);
+    for (body, line) in [
+        ("## Context\n- PR diff: !`gh pr diff`", 6),
+        ("!`date`", 5),
+        ("Intro.\n\nx\t!`id`", 7),
+        ("x\u{feff}!`id`", 5),
+        ("## Environment\n```!\nnode --version\n```", 6),
+        ("Steps:\n1. ```!\n   git status --short\n   ```", 6),
+        ("Unclosed: !`echo", 5),
+        // After placeholders Claude Code fills (0.10 review sec1).
+        ("Context: $ARGUMENTS!`id`", 5),
+        ("Context: $0!`id`", 5),
+        ("Context: $1!`id`", 5),
+        ("Context: $ARGUMENTS[0]!`id`", 5),
+        ("${CLAUDE_SESSION_ID}!`id`", 5),
+        ("Context: $1$2!`id`", 5),
+        ("Context: !$1`id`", 5),
+        ("Context: !${CLAUDE_SESSION_ID}`id`", 5),
+        ("Steps:\n```$1!\nid\n```", 6),
+        // A value that is a space or a backtick (automated review of e4bb6b0).
+        ("KEY=$1!`cmd`", 5),
+        ("Run !$1id` now", 5),
+        ("Steps:\n``$1!\nid\n```", 6),
+        // Owner, 2026-12-09 (narrowing option (ب)): a placeholder between
+        // `!` and a backtick, in either order (a value of backticks, the
+        // fourth review round).
+        ("Use `$1! now", 5),
+        ("Context: !$1$2`id`", 5),
+        ("Use ``$ARGUMENTS[0]! now", 5),
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(body)).unwrap();
+        assert_eq!(audit.level, "risky", "{body:?}: {:?}", audit.details);
+        assert_eq!(audit.rules_version, 7);
+        let found = audit
+            .details
+            .iter()
+            .filter(|d| d.rule == "dynamic_context")
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{body:?}: {:?}", audit.details);
+        assert_eq!(found[0].strength, "strong");
+        assert_eq!(found[0].level, "risky");
+        assert_eq!(found[0].reason_code, "AUDIT_DYNAMIC_CONTEXT_STRONG");
+        assert_eq!(found[0].path, Path::new("SKILL.md"));
+        assert_eq!((found[0].line, found[0].end_line), (Some(line), Some(line)));
+    }
+    // The excerpt is shown as for any rule.
+    let scratch = Scratch::new();
+    let audit = audit_skill(&scratch.skill("- PR diff: !`gh pr diff`")).unwrap();
+    let found = audit
+        .details
+        .iter()
+        .find(|d| d.rule == "dynamic_context")
+        .unwrap();
+    assert_eq!(found.excerpt.as_deref(), Some("- PR diff: !`gh pr diff`"));
+    assert!(
+        audit
+            .findings
+            .iter()
+            .any(|f| f.starts_with("SKILL.md: ") && f.contains("Claude Code")),
+        "{:?}",
+        audit.findings
+    );
+
+    // Not what Claude Code leaves as text: `!` after another character, or
+    // in inline code; and not in a file other than SKILL.md.
+    for body in [
+        "KEY=!`cmd`",
+        "Cost $!`cmd`",
+        "Pay $5 now, or !5 later.",
+        "Use $1 and $2, then `$ ls`.",
+        "Negate with `!` before the value.",
+        "Run `!`date`` to see it.",
+        "Shell history: !!",
+        // Owner, 2026-12-09: a placeholder next to a backtick alone, or next
+        // to `!` alone, is not risky (option (ب) of 2026-12-08 read these
+        // as risky).
+        "Use `$ARGUMENTS` here.",
+        "| Daemon log | `$PASEO_HOME/daemon.log` |",
+        "Read plan file: `$ARGUMENTS`",
+        "Context: $ARGUMENTS`",
+        "Pay $5!",
+        "Run !$1 now",
+        "Use \u{e9}`$1 x",
+    ] {
+        let scratch = Scratch::new();
+        let audit = audit_skill(&scratch.skill(body)).unwrap();
+        assert!(
+            !audit.details.iter().any(|d| d.rule == "dynamic_context"),
+            "{body:?}: {:?}",
+            audit.details
+        );
+    }
+    let scratch = Scratch::new();
+    let skill = scratch.skill("Read notes.md.");
+    fs::write(
+        skill.join("notes.md"),
+        "- Diff: !`gh pr diff`\n```!\nls\n```\n",
+    )
+    .unwrap();
+    let audit = audit_skill(&skill).unwrap();
+    assert!(
+        !audit.details.iter().any(|d| d.rule == "dynamic_context"),
+        "{:?}",
+        audit.details
+    );
+
+    // A SKILL.md named in another case is the one Claude Code loads on a
+    // case-insensitive volume.
+    let scratch = Scratch::new();
+    let skill = scratch.0.join("lower");
+    fs::create_dir(&skill).unwrap();
+    fs::write(skill.join("skill.md"), manifest("- Diff: !`gh pr diff`")).unwrap();
+    let audit = audit_skill(&skill).unwrap();
+    assert!(
+        audit
+            .details
+            .iter()
+            .any(|d| d.rule == "dynamic_context" && d.strength == "strong"),
+        "{:?}",
+        audit.details
+    );
 }
