@@ -1244,15 +1244,21 @@ mod tests {
         }
     }
 
-    /// SPEC.md quotes the shipped template verbatim (the block under
-    /// «مهارة الموجِّه»); the two may not drift apart.
+    /// SPEC.md quotes the shipped template verbatim; the two may not drift apart.
     #[test]
     fn the_spec_quotes_the_shipped_template_verbatim() {
         let spec =
             fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/SPEC.md"))
                 .unwrap();
-        let section = spec.split_once("### مهارة الموجِّه").unwrap().1;
-        let block = section.split_once("```markdown\n").unwrap().1;
+        let marker = "name: kinana";
+        assert_eq!(
+            spec.matches(marker).count(),
+            1,
+            "template marker must be unique"
+        );
+        let marker_at = spec.find(marker).unwrap();
+        let fence_at = spec[..marker_at].rfind("```markdown\n").unwrap();
+        let block = &spec[fence_at + "```markdown\n".len()..];
         let quoted = block.split_once("\n```\n").unwrap().0;
         assert_eq!(format!("{quoted}\n"), SKILL);
     }

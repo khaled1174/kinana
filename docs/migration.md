@@ -1,85 +1,85 @@
-# الترحيل من Skills Box إلى Kinana
+# Migration from Skills Box to Kinana
 
-الاسم الجديد `Kinana`، والأمر `kinana`؛ الثنائي `skillsbox` المرفق بإصدار التوافق ينفذ الكود نفسه. المستودع [khaled1174/kinana](https://github.com/khaled1174/kinana)، وbundle id `io.github.khaled1174.kinana`. لا يحتاج التشغيل أي نطاق.
+The new name is `Kinana`, and the command is `kinana`; the `skillsbox` binary bundled with the compatibility release runs the same code. The repository is [khaled1174/kinana](https://github.com/khaled1174/kinana), and the bundle id is `io.github.khaled1174.kinana`. No domain access is required to run it.
 
-## معاينة ثم تأكيد
+## Preview, then confirm
 
-أغلق التطبيق وأي نسخة Skills Box قديمة قبل التنفيذ. النسخة القديمة السابقة لإصدار التوافق لا تفهم قفل الكاتب الجديد؛ لا تشغلها بعد الترحيل. القراءة من الحالة أو القفل القديمين مسموحة دون كتابة؛ أوامر التعديل ترفض بـ`MIGRATION_REQUIRED` إلى أن تؤكد الترحيل.
+Close the app and any old Skills Box instance before proceeding. The old version predating the compatibility release does not understand the new writer lock; do not run it after migration. Reading from the old state or lock is allowed without writing; mutating commands return `MIGRATION_REQUIRED` until you confirm migration.
 
 ```sh
 kinana migrate --dry-run --json
-# أضف --project لكل مشروع قديم غير موجود في السجل، بنفس الوسائط في الأمرين:
+# Add --project for each old project missing from the registry, using the same arguments in both commands:
 kinana migrate --project /path/to/project --dry-run --json
 kinana migrate --project /path/to/project --confirm PREVIEW_TOKEN --json
 ```
 
-انسخ `preview_token` من الناتج بعد مراجعة الملفات والأقفال والموجّه والتحذيرات. البصمة مرتبطة بالحالة والهوية والمحتوى؛ التغيير أو الرمز الخاطئ يُرفض دون كتابة. `migrate` بلا تأكيد يعرض الخطة ويخرج برمز2 إذا احتاج تغييرًا؛ `--dry-run` يخرج0 للمعاينة الناجحة. لا تستخدم sudo. أعد فتح التطبيق بعد نجاح الترحيل.
+Copy `preview_token` from the output after reviewing the files, locks, router, and warnings. The fingerprint is bound to the state, identity, and contents; a change or incorrect token is rejected without writing. `migrate` without confirmation displays the plan and exits with code2 if a change is needed; `--dry-run` exits with code0 for a successful preview. Do not use sudo. Reopen the app after migration succeeds.
 
-- تُستخدم مشاريع `projects.toml` والوسائط الصريحة فقط، دون مسح المنزل. المشروع المفقود في السجل يُتجاوز؛ لا يُنشأ. الأقفال الحالية وغياب القفل يردان في المعاينة دون كتابة.
-- تُنسخ `~/.skillsbox` كاملة إلى `~/.kinana`، وتبقى القديمة دون تغيير. ملفات الحالة والامتدادات غير المعروفة والأذونات محفوظة. يُنشأ فهرس SQLite الجديد بـbackup API من نسخة خاصة تشمل WAL؛ لا تُفتح القاعدة الأصلية للكتابة ولا يُفقد commit في WAL.
-- يُنقل `.skillsbox.lock` إلى `.kinana.lock` مع البايتات والأذونات والهوية نفسها. لا تُنقل الخزنة أو `skills/` أو `meta/` أو `dist/`، ولا تتغير أهداف link/copy/manual أو تاريخ Git أو remotes. تبقى الحقول المستقبلية في تحديثات القفل والسجل والإعدادات، ولا تؤثر في صلاحية المسارات.
-- الموجّه القديم المملوك في `~/.claude/skills/skillsbox` و`~/.agents/skills/skillsbox` يُحفظ في journal؛ يُنشَر `kinana` في الوجهتين نفسيهما بعد فحصهما كاملتين. الموجود الأجنبي أو المعدّل تعارض محفوظ. لا يثبّت الترحيل مهارة مفقودة لم تكن موجودة أصلًا. ابدأ جلسة وكيل جديدة أو `/reload-skills` في Claude.
-- المخزن الجديد الافتراضي `~/KinanaVault` لحساب جديد فقط. المخزن الصحيح في `~/SkillsBox` أو `~/Documents/Kinana` أو اختيار `desktop.toml` أو `--vault` يبقى كما هو. يتقدم `--vault` الصريح على الاختيار الدائم.
+- Only projects from `projects.toml` and explicit arguments are used; there is no home-directory scan. A project missing from the registry is skipped; it is not created. Existing locks and the absence of a lock are reported in the preview without writing.
+- The entire `~/.skillsbox` directory is copied to `~/.kinana`, and the old directory remains unchanged. State files, unknown extensions, and permissions are preserved. The new SQLite index is created with the backup API from a private copy that includes WAL; the original database is not opened for writing, and no commit in WAL is lost.
+- `.skillsbox.lock` is moved to `.kinana.lock` with the same bytes, permissions, and identity. The vault, `skills/`, `meta/`, and `dist/` are not moved, and link/copy/manual targets, Git history, and remotes are not changed. Future fields in lock, registry, and settings updates are preserved and do not affect path validity.
+- The old owned router in `~/.claude/skills/skillsbox` and `~/.agents/skills/skillsbox` is preserved in the journal; `kinana` is published to those same two destinations after both are fully inspected. Foreign or modified content is preserved as a conflict. Migration does not install a missing skill that was not present originally. Start a new agent session or run `/reload-skills` in Claude.
+- The new default vault, `~/KinanaVault`, applies only to a new account. A valid vault at `~/SkillsBox` or `~/Documents/Kinana`, or one selected in `desktop.toml` or with `--vault`, remains as is. An explicit `--vault` takes precedence over the persistent selection.
 
-## الاستعادة والتراجع
+## Recovery and rollback
 
 ```sh
 kinana migrate --rollback --dry-run --json
 kinana migrate --rollback --confirm ROLLBACK_PREVIEW_TOKEN --json
 ```
 
-التراجع يخص أحدث ترحيل فقط. يُعيد اسم القفل والموجّه الأصليين وهوياتهما، ويحتفظ **بكامل الحالة الجديدة** تحت `journal/rolled-back-state`، وبالموجّه الجديد تحت `router-rolled-back-N`؛ لا يحذف البيانات الأحدث. تبقى النسخة القديمة ونسخ الاستعادة. يمكن إعادة معاينة الترحيل وتأكيده بعد التراجع.
+Rollback applies only to the latest migration. It restores the original lock and router names and identities, and retains **the entire new state** under `journal/rolled-back-state` and the new router under `router-rolled-back-N`; it does not delete newer data. The old copy and recovery copies remain. You can preview and confirm migration again after rollback.
 
-تظهر المسارات الدقيقة في `journal` و`control_paths`. تتضمن ملفات تحكم خارج المشاريع: `~/.kinana-write.lock` لقفل الكاتب، و`~/.kinana-migrations/` لسجلات الاستعادة، و`~/.kinana-migration-head` لأحدث عملية. الانقطاع يترك `~/.kinana-migrating.json` ويمنع الكتابة حتى تراجع صريح. الملفات الدائمة خارج المشروع لا تؤثر في مقارنة شجرته بعد `unuse`.
+Exact paths appear in `journal` and `control_paths`. Control files outside projects include `~/.kinana-write.lock` for the writer lock, `~/.kinana-migrations/` for recovery records, and `~/.kinana-migration-head` for the latest operation. An interruption leaves `~/.kinana-migrating.json` and blocks writes until an explicit rollback. Persistent files outside a project do not affect its tree comparison after `unuse`.
 
-إذا تغيّر قفل أو هدف مملوك بعد الترحيل، أو استبدله برنامج آخر حتى ببايتات مطابقة، يتوقف التراجع ويحفظ الملفات ويذكر مسار الاستعادة. لا يُحذف مجهول ولا يتم اختيار إحدى حالتين متعارضتين تلقائيًا. التحديثات العادية بعد الترحيل قد تجعل التراجع المباشر غير ممكن؛ راجع النسخ المحفوظة بدل الاستبدال القسري. إذا كتبت النسخة القديمة إلى `~/.skillsbox` بعد الترحيل، تظهر `MIGRATION_SOURCE_CHANGED` ويتوقف الاختيار التلقائي؛ أغلقها وراجع النسختين. لا تحذف journal أو ملفات الملكية لتجاوز الخطأ.
+If a lock or owned target changes after migration, or another program replaces it even with identical bytes, rollback stops, preserves the files, and reports the recovery path. Unknown content is not deleted, and conflicting states are never resolved by automatically choosing one. Ordinary updates after migration may make direct rollback impossible; consult the preserved copies instead of forcing replacement. If the old version writes to `~/.skillsbox` after migration, `MIGRATION_SOURCE_CHANGED` is reported and automatic selection stops; close it and review both copies. Do not delete the journal or ownership files to bypass the error.
 
-لا تُتبع روابط رمزية أو عقد خاصة في شجرة الحالة أو مسارات الترحيل. ملفات التحكم/الأقفال المقروءة وسجلات الاستعادة لها حد8MiB، مع `MIGRATION_RECORD_TOO_LARGE` بدل قصها؛ ملفات الحالة العادية تُنسخ وتُجزّأ تدفقيًا. مصدر قديم غير مقروء أو قاعدة مجهولة الملكية أو حالة جديدة أجنبية أو وجود القفلين معًا يُرفض قبل النشر. لا يتم إصلاحها تلقائيًا.
+Symbolic links and special files are not followed in the state tree or migration paths. Readable control/lock files and recovery records have an 8MiB limit; oversized ones produce `MIGRATION_RECORD_TOO_LARGE` instead of being truncated. Ordinary state files are copied and hashed as streams. An unreadable old source, database of unknown ownership, foreign new state, or presence of both locks is rejected before publication. These cases are not repaired automatically.
 
-## توافق العلامة القديمة
+## Compatibility with the old branding
 
-تبقى `.skillsbox-build.toml` و`.skillsbox-manual.toml` و`.skillsbox-router.toml`، وsalt تجزئة المجلد، وSQLite application_id، وتوقيع Git guard ثابتة؛ تغييرها تجميليًا يفسد إثبات الملكية أو يجعل النسخ الحالية تبدو معدّلة. البادئات الخاصة للتجهيز والاستعادة القديمة تبقى متوافقة. الأدلة التاريخية وأسماء المهارات المستوردة وملفاتها لا يعاد تحريرها.
+`.skillsbox-build.toml`, `.skillsbox-manual.toml`, and `.skillsbox-router.toml`, the folder hash salt, SQLite application_id, and Git guard signature remain fixed; changing them cosmetically would invalidate ownership proof or make current copies appear modified. Legacy preparation and recovery prefixes remain compatible. Historical evidence, imported skill names, and their files are not re-edited.
 
-لا يغيّر الترحيل تفضيلات macOS أو Keychain أو صلاحيات الخصوصية باسم التطبيق القديم، ولا يحذفها. الواجهة الحالية تحفظ اختيار الخزنة في ملف الحالة، ولا تخزن اللغة أو موضع النافذة كتفضيل منتج دائم. بسبب bundle id الجديد قد يطلب macOS صلاحيات للتطبيق الموقع الجديد؛ اختبار ترقية الحزمة الموقعة يبقى في المرحلة7، وليس ادعاءً من بناء محلي غير موقع.
+Migration does not change macOS or Keychain preferences or privacy permissions for the old app name, and does not delete them. The current UI saves the vault selection in the state file and does not store language or window position as persistent product preferences. Because the bundle id is new, macOS may request permissions for the newly signed app; signed-package upgrade testing remains in phase 7 and is not claimed by an unsigned local build.
 
-تقرير البروفة والاختبارات. التراجع عن كود إعادة التسمية يكون عبر `git revert` للـcommits الموثقة بترتيب عكسي، دون إعادة كتابة التاريخ؛ راجع تراجع البيانات أولًا إذا كانت الحالة قد رُحلت.
+Rehearsal and test report. To revert the code rename, use `git revert` on the documented commits in reverse order without rewriting history; review data rollback first if the state has been migrated.
 
-## فهرس نسخة2 في ملف مستقل (أبعاد التصنيف، 8.3)
+## Version 2 index in a separate file (classification dimensions, 8.3)
 
-هذا مستقل عن ترحيل الاسم أعلاه، ولا يحتاج `kinana migrate`. الفهرس ذاكرة مؤقتة تُبنى من ملفات المخزن. نسخة مخططه صارت2 بإضافة عمود واحد، `when_to_use`، إلى جدولي `skills` و`skills_fts` ليشمل البحث «متى تُستخدم»، وهذه النسخة تُكتب في ملف خاص بها: `~/.kinana/index-v2.db`.
+This is separate from the rename migration above and does not require `kinana migrate`. The index is a cache built from vault files. Its schema version became 2 by adding one column, `when_to_use`, to the `skills` and `skills_fts` tables to support “when to use” search. This version is written to its own file: `~/.kinana/index-v2.db`.
 
-**فهرس بيتا 0.1.0 لا يُمس.** `~/.kinana/index.db` بنسخة1 يبقى في مكانه بايتًا ببايت: لا ترحيل في المكان، ولا كتابة، ولا استبدال، ولا حذف. بيتا 0.1.0 يستمر في العمل على المخزن نفسه وحالة التطبيق نفسها، ويمكن تشغيل الإصدارين على جهاز واحد.
+**Beta 0.1.0's index is untouched.** Its version 1 `~/.kinana/index.db` remains in place byte for byte: no in-place migration, writing, replacement, or deletion. Beta 0.1.0 continues to work with the same vault and app state, and both versions can run on one machine.
 
-**ما يحدث تلقائيًا:** لا يلزمك شيء بعد التحديث. أول أمر يكتب (مثل `use` أو `add` أو `scan`، أو فتح تطبيق سطح المكتب) يجد `index.db` ولا يجد `index-v2.db`، فيبني فهرس نسخة2 لمخزنك من ملفاته ومن ملفات قفل مشاريعه المسجلة، كما يفعل `kinana doctor --rebuild-index`. لا يُنقل شيء من محتوى الفهرس القديم، ولا يُكتب شيء داخل المخزن، ولا يجري نشاط Git. لا يتغير شيء في `box.toml` أو `meta/` أو المشاريع بسبب التحديث نفسه.
+**What happens automatically:** You do not need to do anything after updating. The first mutating command (such as `use`, `add`, or `scan`, or opening the desktop app) finds `index.db` but not `index-v2.db`, then builds a version 2 index for your vault from its files and the project lock files in its registry, as `kinana doctor --rebuild-index` does. Nothing is transferred from the old index contents, nothing is written inside the vault, and no Git activity occurs. The update itself changes nothing in `box.toml`, `meta/`, or projects.
 
-**ما قد تراه بعد التحديث:**
+**What you may see after updating:**
 
-| الحالة | الناتج | الحل |
+| Situation | Result | Resolution |
 | --- | --- | --- |
-| أول `kinana search` أو `list` أو `show` أو `doctor` بعد التحديث | النتائج المعتادة، من نسخة في الذاكرة؛ لا يُكتب شيء (0.7) | لا شيء |
-| فتح الواجهة أو أول أمر يكتب بعد التحديث | النتائج المعتادة؛ ظهر `index-v2.db` بجوار `index.db` | لا شيء |
-| أول أمر بعد التحديث كان معاينة تحتاج الفهرس (`--dry-run`، أو `update` أو `refresh-audit` قبل تأكيدهما) | `INDEX_MISSING`: المعاينة لا تكتب شيئًا، ومنه الفهرس | `kinana doctor --rebuild-index`، أو أي أمر يكتب، ثم أعد المعاينة |
-| مخزن آخر كان يشارك الفهرس القديم | تُبنى صفوفه عند أول أمر يكتب عليه | لا شيء |
-| البحث بهذا الإصدار بعد أن غيّر البيتا المخزن، أو بالبيتا بعد أن غيّره هذا الإصدار | `INDEX_STALE`: كل إصدار يحدّث فهرسه هو | `kinana doctor --rebuild-index` بالإصدار الذي أعاد الخطأ، أو أي أمر يغيّر المخزن به |
-| `kinana doctor` بأحد الإصدارين بعد أن فعّل الآخر مهارة في مشروع | فحص فهرس المشاريع يفشل إلى أن يُحدَّث | `kinana doctor --rebuild-index` بذلك الإصدار |
-| البحث والحالة ما زالت في `~/.skillsbox` قبل `kinana migrate` | النتائج من الاسم والوصف والدور والوسوم، دون «متى تُستخدم»، وبلا أي كتابة | `kinana migrate` وفق أعلى هذا المستند؛ بعده يُبنى `index-v2.db` كما في السطر الأول |
+| First `kinana search`, `list`, `show`, or `doctor` after updating | Usual results, from an in-memory version; nothing is written (0.7) | None |
+| Open the UI or run the first mutating command after updating | Usual results; `index-v2.db` appears next to `index.db` | None |
+| The first command after updating was a preview that needs the index (`--dry-run`, or `update` or `refresh-audit` before confirmation) | `INDEX_MISSING`: the preview writes nothing, including the index | `kinana doctor --rebuild-index`, or any mutating command, then retry the preview |
+| Another vault shared the old index | Its rows are built when the first command writes to it | None |
+| Search with this version after beta changed the vault, or with beta after this version changed it | `INDEX_STALE`: each version updates its own index | `kinana doctor --rebuild-index` with the version that reported the error, or any command that changes the vault using that version |
+| `kinana doctor` in either version after the other activated a skill in a project | Project-index check fails until it is updated | `kinana doctor --rebuild-index` with that version |
+| Search while state is still in `~/.skillsbox`, before `kinana migrate` | Results use name, description, role, and tags, without “when to use”, and with no writes | Run `kinana migrate` as described above; afterward `index-v2.db` is built as in the first row |
 
-`list` و`show` و`status` تُقرأ من ملفات المخزن والمشاريع، فلا تتأثر بقدم أي من الفهرسين.
+`list`, `show`, and `status` read from vault and project files, so they are unaffected by either stale index.
 
-**تشغيل الإصدارين على مخزن واحد:** مجرّب بالملف التنفيذي الحقيقي للبيتا (الاختبار `the_beta_and_this_version_both_work_on_one_vault`). البيتا يتجاهل ما لا يعرفه ويبقيه في الملف عند إعادة كتابته، لأنه لا يكتب إلا مفاتيحه:
+**Running both versions on one vault:** Tested with the actual beta executable (`the_beta_and_this_version_both_work_on_one_vault`). Beta ignores fields it does not know and preserves them when rewriting a file, because it writes only its own keys:
 
-- قائمتا `stacks` و`stages` في `box.toml`.
-- `stack` و`stage` داخل `[classification]`، حتى بعد `pin` أو `category` بالبيتا.
-- جدول `[proposal_dimensions]` في ملف meta، وفيه `stack` و`stage` لاقتراح الوكيل المنتظر. يُخزنان هناك لا داخل `[proposal]`، لأن البيتا يرفض أي مفتاح لا يعرفه داخل `[proposal]` فيتعذر عليه قراءة المخزن كله.
+- The `stacks` and `stages` lists in `box.toml`.
+- `stack` and `stage` under `[classification]`, including after `pin` or `category` with beta.
+- The `[proposal_dimensions]` table in a meta file, containing `stack` and `stage` for the pending agent proposal. These are stored there rather than inside `[proposal]`, because beta rejects any unknown key inside `[proposal]` and then cannot read the whole vault.
 
-ما يجب أن تعرفه عند الخلط بين الإصدارين:
+What to know when switching between versions:
 
-- البيتا لا يعرض الأبعاد ولا يصفّي بها، ولا يبحث في «متى تُستخدم».
-- إذا قبلت بالبيتا أو رفضت اقتراحًا كتبه هذا الإصدار، يحذف البيتا `[proposal]` ويبقي جدول `[proposal_dimensions]` في الملف بلا اقتراح، ولا يمس `stack` و`stage` في `[classification]`. هذا الإصدار يتجاهل الجدول الباقي ويحذفه عند أول كتابة لذلك الملف. إذا أعدت التصنيف بالبيتا قبل ذلك، فسيقرأ هذا الإصدار الاقتراح الجديد ومعه القيمتان القديمتان؛ راجعهما قبل القبول أو ارفض الاقتراح.
-- التراجع والحذف وباقي الأوامر تسجل commits عادية في المخزن يقرؤها الإصداران.
-- **الموجّه ليس مشتركًا بين الإصدارين.** بعد `init --install-router` بهذا الإصدار يحمل الموجّه المثبت النص الجديد الذي يطلب `kinana list --brief`، وهو أمر لا يعرفه البيتا (`INVALID_ARGUMENTS`)؛ و`init --install-router` بالبيتا يرفض بعدها بـ`ROUTER_CONFLICT` لأنه لا يعرف النص الجديد، ولا يغيّر شيئًا. الوكيل الذي يحمّل الموجّه يحتاج أن يكون `kinana` في PATH هو هذا الإصدار.
-- إذا بدأت عدة أوامر معًا في أول تشغيل بعد التحديث ينتظر كل منها بناء الفهرس حتى ثلاث ثوانٍ؛ وإذا تعذر البناء يُطبع تحذير بسببه على stderr ويكمل الأمر.
+- Beta does not display or filter by dimensions, and does not search “when to use”.
+- If you accept or reject a proposal written by this version in beta, beta deletes `[proposal]` but leaves the `[proposal_dimensions]` table in the file without a proposal, and does not touch `stack` and `stage` under `[classification]`. This version ignores the remaining table and deletes it on the next write to that file. If you reclassify with beta before that, this version will read the new proposal along with the old two values; review them before accepting or reject the proposal.
+- Rollback, deletion, and other commands create ordinary commits in the vault that both versions can read.
+- **The router is not shared between versions.** After `init --install-router` in this version, the installed router contains new text that asks for `kinana list --brief`, a command beta does not know (`INVALID_ARGUMENTS`); beta's `init --install-router` then returns `ROUTER_CONFLICT` because it does not know the new text, and changes nothing. The agent loading the router needs this version of `kinana` in PATH.
+- If several commands start together on the first run after updating, each waits up to three seconds for the index build; if it cannot be built, a warning explaining why is printed to stderr and the command continues.
 
-**الرجوع إلى بيتا 0.1.0:** لا يلزم شيء. فهرسه `index.db` لم يتغير؛ إذا غيّر هذا الإصدار المخزن بعد آخر استعمال للبيتا فشغّل `doctor --rebuild-index` بالبيتا مرة لكل مخزن. `index-v2.db` لا يقرؤه البيتا ولا يضره، ويمكن حذفه إذا لم تعد تستعمل هذا الإصدار.
+**Returning to beta 0.1.0:** Nothing is required. Its `index.db` was not changed; if this version changed the vault since beta was last used, run `doctor --rebuild-index` with beta once for each vault. Beta does not read `index-v2.db`, which does not affect it; you can delete that file if you no longer use this version.
 
-**حدود:** ملف في `index-v2.db` لا يحمل معرّف Kinana، أو يحمل نسخة غير1 و2، أو لا تطابق جداوله تخطيط نسخته، لا يُبنى فوقه ولا يُستبدل (`INDEX_CONFLICT`)؛ وإذا حمل ترويسة نسخة2 فـ`doctor --rebuild-index` يعامله كفهرس مملوك تالف: يبني نطاق المخزن المحدد من جديد ويحفظ الأصل نسخة احتياطية يذكر مسارها. ملف بنسخة1 في أي مسار فهرس لا يكتبه هذا الإصدار إطلاقًا، ومنه `doctor --rebuild-index`. إذا قُتلت العملية أثناء كتابة للفهرس وبقي ملف `index-v2.db-journal`، تنطبق القاعدة القائمة: الأوامر تتوقف بـ`INDEX_BUSY` ولا تحذف الملف الجانبي؛ ولأن الفهرس ذاكرة مؤقتة يكفي نقل `index-v2.db` وملفه الجانبي معًا ثم `doctor --rebuild-index` لكل مخزن.
+**Limits:** A file at `index-v2.db` that lacks a Kinana identifier, has a version other than 1 or 2, or whose tables do not match its version's layout is not built over or replaced (`INDEX_CONFLICT`). If it has a version 2 header, `doctor --rebuild-index` treats it as a corrupt owned index: it rebuilds the selected vault scope and saves the original as a backup whose path it reports. This version never writes a version 1 file at any index path, including with `doctor --rebuild-index`. If a process is killed while writing the index and leaves `index-v2.db-journal`, commands stop with `INDEX_BUSY` and do not delete the sidecar; because the index is a cache, move `index-v2.db` and its sidecar together, then run `doctor --rebuild-index` for each vault.

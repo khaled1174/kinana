@@ -215,7 +215,8 @@ command_contracts! {
         assert_eq!(checked(&s, "error", &["list", "--stage", "deploy"], 1)["error"]["code"], "INVALID_STAGE");
     },
     list_brief_json: "list --brief" => |s, run| {
-        assert!(include_str!("../../../docs/SPEC.md").contains("بثمانية مفاتيح ثابتة"));
+        let spec = include_str!("../../../docs/SPEC.md");
+        assert!(spec.contains("بثمانية مفاتيح ثابتة") || spec.contains("eight fixed keys"));
         checked(&s, "init", &["init"], 0);
         assert_eq!(run(&["list", "--brief"], 0), json!({"skills": [], "bundles": [], "bundles_total": 0, "total": 0, "limit": 20, "page": 1, "pages": 1, "hint": ""}));
         let file = bundle_setup(&s);
@@ -1035,7 +1036,9 @@ fn documented_fields(anchor: &str, inline: bool) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
     if inline {
         let line = rest.lines().next().unwrap();
-        let definition = line.split("، و`").next().unwrap();
+        let definition = line
+            .split_once(". ")
+            .map_or(line, |(first_sentence, _)| first_sentence);
         for part in definition.split('`').skip(1).step_by(2) {
             if let Some((key, kind)) = part.split_once(": ") {
                 fields.insert(key.to_owned(), kind.to_owned());
@@ -1044,7 +1047,7 @@ fn documented_fields(anchor: &str, inline: bool) -> BTreeMap<String, String> {
     } else {
         for line in rest
             .lines()
-            .skip_while(|line| !line.starts_with("| المفتاح"))
+            .skip_while(|line| !line.starts_with('|'))
             .skip(2)
             .take_while(|line| line.starts_with('|'))
         {
@@ -1105,19 +1108,13 @@ fn version_8_prose_schema_and_real_output_agree_field_by_field() {
     let types = [
         (
             "BriefCatalog",
-            documented_fields("يعيد `BriefCatalog`، كائنًا في الجذر", false),
+            documented_fields("**`list --brief [--limit <n>] [--page <n>]`**", false),
         ),
-        (
-            "BriefSkill",
-            documented_fields("`BriefSkill`، وكل مفاتيحه حاضرة دائمًا", false),
-        ),
-        (
-            "BriefBundle",
-            documented_fields("`BriefBundle`: `name: string`", true),
-        ),
+        ("BriefSkill", documented_fields("`BriefSkill`", false)),
+        ("BriefBundle", documented_fields("`BriefBundle`:", true)),
         (
             "BriefBundleSkill",
-            documented_fields("`BriefBundleSkill`: `id: string`", true),
+            documented_fields("`BriefBundleSkill`:", true),
         ),
     ];
     assert_eq!(doc["x-development-contract"], 13);
@@ -1267,9 +1264,9 @@ fn version_8_prose_schema_and_real_output_agree_field_by_field() {
     };
     // The brief catalog is documented in the version 7 section, which version 8 extends.
     let sections = text
-        .split("## الفهرس المختصر ونص الموجّه — عقد إصدار7")
-        .nth(1)
-        .unwrap();
+        .split_once("**`list --brief [--limit <n>] [--page <n>]`**")
+        .unwrap_or_else(|| panic!("list --brief section marker is missing"))
+        .1;
     for code in [
         "SKILL_HAS_UNRECOVERABLE_CONTENT",
         "SKILL_IN_USE",
