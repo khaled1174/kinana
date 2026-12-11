@@ -16,6 +16,7 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 ## Features
 
 - **Scan and import.** Find skills in known agent folders, review duplicates and competing versions, then choose what to add. When you add a project, you can review and import its local skills without changing the project.
+- **Install from a GitHub link.** Paste a link to a repository, a folder, or a skill's `SKILL.md`, preview what it contains, and add it to the vault. Nothing is downloaded before you press **Preview**, and nothing from the repository is run.
 - **Review security findings.** See a risk level and inspect the file, line, and short excerpt behind a finding. Audit excerpts hide detected secret values. Preview imported skill text without running it.
 - **Classify with your local agent.** Use Claude Code or opt in to experimental Pi support. Review the model and estimated input before confirming a run. Offline keyword classification is also available.
 - **Approve descriptions.** Every suggested description waits for your review by default. If you turn automatic approval on in **Settings**, a description is approved only when every new sentence is copied word for word from the skill. High-risk proposals wait for you. You can approve selected proposals together.
