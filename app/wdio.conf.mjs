@@ -6,6 +6,7 @@ import {prepareSourceFixture} from './scripts/source-ui-fixture.mjs';
 import {isolatedSession, e2eService, focusTestWindow, prepareTestDriver, networkEnv} from './tests/support/isolated-ui.mjs';
 import {syntheticSkill} from './tests/support/synthetic-skill.mjs';
 import {classificationFixture} from './tests/support/classification-fixture.mjs';
+import {GITHUB_INSTALL_SPEC, prepareGithubInstallFixture} from './tests/support/github-install-fixture.mjs';
 
 const session = isolatedSession();
 const {base, home, evidence, cli} = session;
@@ -80,8 +81,19 @@ if (!existsSync(fixturePath)) {
 }
 const fixture = JSON.parse(readFileSync(fixturePath, 'utf8'));
 process.env.KINANA_UI_SOURCE_FIXTURE = fixture.source;
+// 0.11: the synthetic GitHub source of github-install.e2e.mjs. Its fake git
+// goes first on the app's PATH for that spec only (`--spec github-install`);
+// every other spec keeps the PATH below unchanged.
+let githubBin = [];
+if (process.env.KINANA_ISOLATED_SPEC === GITHUB_INSTALL_SPEC) {
+  const githubPath = path.join(base, 'github-install-fixture.json');
+  if (!existsSync(githubPath)) writeFileSync(githubPath, JSON.stringify(prepareGithubInstallFixture(base)));
+  const github = JSON.parse(readFileSync(githubPath, 'utf8'));
+  process.env.KINANA_UI_GITHUB_FIXTURE = path.join(github.root, 'fixture.json');
+  githubBin = [github.bin];
+}
 process.env.KINANA_UI_AGENT_PATH = agentCase ? '/usr/bin:/bin:/usr/sbin:/sbin'
-  : [fixture.bin, fixture.provider, process.env.PATH].join(path.delimiter);
+  : [...githubBin, fixture.bin, fixture.provider, process.env.PATH].join(path.delimiter);
 export const config={
  runner:'local',specs:['./tests/shell.e2e.mjs','./tests/vault.e2e.mjs','./tests/projects.e2e.mjs','./tests/settings.e2e.mjs','./tests/acceptance.e2e.mjs','./tests/cursor.e2e.mjs','./tests/source-updates.e2e.mjs','./tests/description-quotes.e2e.mjs','./tests/improvement.e2e.mjs','./tests/vault-location.e2e.mjs'],maxInstances:1,
  logLevel:'warn',outputDir:evidence,framework:'mocha',reporters:['spec'],

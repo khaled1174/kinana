@@ -24,9 +24,197 @@ pub struct PreparedSource {
 struct Scratch {
     root: PathBuf,
     identity: Metadata,
+    /// The watcher of a GitHub fetch (sec1-1); `None` for a ZIP extraction.
+    guard: Option<(std::process::Child, GuardLink)>,
+}
+
+/// sec1-1 (0.11 review): Git must not outlive Kinana. Each GitHub scratch has
+/// a watcher: a `/bin/sh` in its own process group that reads lines from a
+/// pipe only this process writes. `g<pgid>` names the Git group now running,
+/// `e` says it ended, `d` says the scratch was handled and the watcher may
+/// leave. When the pipe closes without `d` (Ctrl-C, the app quitting,
+/// SIGKILL: the kernel closes the pipe whenever this process ends), the
+/// watcher stops that one group (STOP, so nothing more is written), removes
+/// the scratch, kills the group (KILL), waits for it at most 5 s and removes
+/// the scratch again. It removes only a real `source-*` folder whose parent
+/// still resolves to the folder this process named, and signals only the
+/// group this process created and named.
+#[cfg(unix)]
+const GUARD_SCRIPT: &str = r#"parent=$1
+name=$2
+group=
+while IFS= read -r line; do
+  case $line in
+    g*) group=${line#g} ;;
+    e) group= ;;
+    d) exit 0 ;;
+  esac
+done
+case $group in ''|0*|1|*[!0-9]*) group= ;; esac
+remove() {
+  case $name in source-*) ;; *) return ;; esac
+  case $name in */*|.|..) return ;; esac
+  cd -P -- "$parent" 2>/dev/null || return
+  [ "$(pwd -P)" = "$parent" ] || return
+  if [ -d "$name" ] && [ ! -L "$name" ]; then /bin/rm -rf -- "$name" 2>/dev/null; fi
+  cd /
+}
+if [ -n "$group" ]; then kill -s STOP -- "-$group" 2>/dev/null; fi
+remove
+if [ -n "$group" ]; then
+  kill -s KILL -- "-$group" 2>/dev/null
+  waited=0
+  while [ "$waited" -lt 100 ] && kill -0 -- "-$group" 2>/dev/null; do
+    /bin/sleep 0.05
+    waited=$((waited + 1))
+  done
+fi
+remove
+"#;
+
+/// The gate a guarded Git command starts behind: it waits until the watcher
+/// knows its process group, so no Git process ever runs unwatched.
+#[cfg(unix)]
+const GATE_SCRIPT: &str = r#"IFS= read -r line || exit 125
+[ "$line" = go ] || exit 125
+exec "$@" </dev/null
+"#;
+
+/// The write end of a watcher's pipe.
+#[derive(Clone, Debug)]
+struct GuardLink(std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>);
+
+impl GuardLink {
+    fn send(&self, line: &str) -> Result<()> {
+        use std::io::Write;
+        let mut input = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(pipe) = input.as_mut() else {
+            return Err(Error::new("IO_ERROR", "The source watcher is closed"));
+        };
+        pipe.write_all(line.as_bytes())
+            .and_then(|()| pipe.flush())
+            .map_err(|error| Error::new("IO_ERROR", format!("The source watcher stopped: {error}")))
+    }
+
+    fn close(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+}
+
+/// Remove the scratch folders of Kinana processes that ended without
+/// removing them (sec1-1: a watcher that was itself killed, or a power
+/// loss). Only `source-<pid>-<n>-<n>` real folders directly under `parent`
+/// whose process is gone; never this process's own, never pid 0 (test
+/// builds with fixed names), never a symlink.
+pub fn remove_stale_scratch(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = stale_scratch_pid(name) else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() || process_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            let _cleanup = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn stale_scratch_pid(name: &str) -> Option<u32> {
+    let mut parts = name.strip_prefix("source-")?.split('-');
+    let pid = parts.next()?;
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let rest: Vec<&str> = parts.collect();
+    if !numeric(pid) || rest.len() != 2 || !rest.iter().all(|part| numeric(part)) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Whether a process of this user with `pid` may be running. Anything other
+/// than a clear "no such process" counts as running.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        match Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => {
+                output.status.success()
+                    || !String::from_utf8_lossy(&output.stderr).contains("No such process")
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 impl Scratch {
+    /// The watcher of this scratch, started on first use (sec1-1).
+    fn guard(&mut self) -> Result<Option<GuardLink>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if let Some((_, link)) = &self.guard {
+                return Ok(Some(link.clone()));
+            }
+            let parent = self
+                .root
+                .parent()
+                .ok_or_else(|| Error::new("IO_ERROR", "Source scratch has no parent"))?
+                .canonicalize()?;
+            let name = self
+                .root
+                .file_name()
+                .ok_or_else(|| Error::new("IO_ERROR", "Source scratch has no name"))?;
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(GUARD_SCRIPT)
+                .arg("kinana-source-guard")
+                .arg(parent)
+                .arg(name)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            let input = child
+                .stdin
+                .take()
+                .ok_or_else(|| Error::new("IO_ERROR", "Missing source watcher input"))?;
+            let link = GuardLink(std::sync::Arc::new(std::sync::Mutex::new(Some(input))));
+            self.guard = Some((child, link.clone()));
+            Ok(Some(link))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(None)
+        }
+    }
+
     fn new(state_dir: &Path) -> Result<Self> {
         let state_dir = crate::index::validate_path(state_dir)?;
         fs::create_dir_all(&state_dir)?;
@@ -37,6 +225,7 @@ impl Scratch {
                 "Source scratch parent is not a directory",
             ));
         }
+        remove_stale_scratch(&state_dir);
         let timestamp = crate::scratch::clock_tag(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -58,9 +247,20 @@ impl Scratch {
             match builder.create(&root) {
                 Ok(()) => {
                     let identity = fs::symlink_metadata(&root)?;
-                    return Ok(Self { root, identity });
+                    return Ok(Self {
+                        root,
+                        identity,
+                        guard: None,
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // Another fetch removed the empty parent meanwhile (the
+                // `updates` folder of `outdated` and `update`).
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&state_dir)?;
+                    crate::hash::checked_absolute_path(&state_dir)?;
+                    continue;
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -73,6 +273,18 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        self.remove();
+        // The scratch was handled here: the watcher leaves without touching it.
+        if let Some((mut child, link)) = self.guard.take() {
+            let _ = link.send("d\n");
+            link.close();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Scratch {
+    fn remove(&self) {
         // Never follow a substituted parent or delete a replacement directory.
         if crate::hash::checked_absolute_path(&self.root).is_err() {
             return;
@@ -144,7 +356,12 @@ pub fn prepare(input: &str, state_dir: &Path) -> Result<PreparedSource> {
         ));
     }
     if is_remote(input) {
-        return github(GithubSource::parse(input)?, state_dir, None);
+        return github(
+            GithubSource::parse(input)?,
+            state_dir,
+            None,
+            FetchLimits::default(),
+        );
     }
     let root = crate::index::validate_path(Path::new(input))?;
     let metadata = crate::hash::checked_metadata(&root)?;
@@ -180,7 +397,12 @@ pub fn prepare_controlled(
     control.stage("preparing")?;
     validate_input(input)?;
     let source = if is_remote(input) {
-        github(GithubSource::parse(input)?, state_dir, Some(control))?
+        github(
+            GithubSource::parse(input)?,
+            state_dir,
+            Some(control),
+            FetchLimits::default(),
+        )?
     } else {
         prepare(input, state_dir)?
     };
@@ -188,9 +410,244 @@ pub fn prepare_controlled(
     Ok(source)
 }
 
+/// Limits for one GitHub fetch (owner, 0.11 item 1: the ZIP numbers). Only
+/// tests lower them; the application always uses `FetchLimits::default()`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchLimits {
+    /// Bytes the clone or fetch may write (the downloaded pack and metadata).
+    pub download_bytes: u64,
+    /// Bytes of the checked-out files, without `.git`.
+    pub checkout_bytes: u64,
+    /// Checked-out files, without `.git`.
+    pub files: usize,
+    /// The whole fetch: clone or fetch, inspection and checkout.
+    pub time: std::time::Duration,
+}
+
+impl Default for FetchLimits {
+    fn default() -> Self {
+        Self {
+            download_bytes: MAX_ARCHIVE_BYTES,
+            checkout_bytes: MAX_EXTRACTED_BYTES,
+            files: MAX_ARCHIVE_MEMBERS,
+            time: std::time::Duration::from_secs(120),
+        }
+    }
+}
+
+/// `prepare_controlled` for a GitHub link with explicit limits, for tests.
+#[doc(hidden)]
+pub fn prepare_github_with_limits(
+    input: &str,
+    state_dir: &Path,
+    control: &crate::import::ImportControl,
+    limits: FetchLimits,
+) -> Result<PreparedSource> {
+    github(
+        GithubSource::parse(input)?,
+        state_dir,
+        Some(control),
+        limits,
+    )
+}
+
+/// One GitHub fetch: its cancellation, its limits and its deadline. A fetch
+/// without the caller's control (the CLI) owns a control nobody cancels, so
+/// the limits and the deadline still hold.
+struct Fetch<'a> {
+    control: &'a crate::import::ImportControl,
+    limits: FetchLimits,
+    deadline: std::time::Instant,
+    /// The watcher of the scratch the Git commands write to (sec1-1).
+    guard: std::cell::RefCell<Option<GuardLink>>,
+    /// Git's private, empty HOME inside that scratch (sec1-5).
+    home: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl<'a> Fetch<'a> {
+    fn new(control: &'a crate::import::ImportControl, limits: FetchLimits) -> Self {
+        Self {
+            control,
+            limits,
+            deadline: std::time::Instant::now() + limits.time,
+            guard: std::cell::RefCell::new(None),
+            home: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Run the following Git commands under the watcher of `scratch`, with
+    /// an empty HOME of their own in it: the user's `~/.netrc` and other
+    /// files under HOME stay out of reach (sec1-5, 0.11 review).
+    fn attach(&self, scratch: &mut Scratch) -> Result<()> {
+        *self.guard.borrow_mut() = scratch.guard()?;
+        let home = scratch.root.join("home");
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&home)?;
+        *self.home.borrow_mut() = Some(home);
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        self.control.check()?;
+        if std::time::Instant::now() >= self.deadline {
+            return Err(Error::new(
+                "SOURCE_FETCH_TIMEOUT",
+                format!(
+                    "Fetching the GitHub source took longer than {} seconds; Git was stopped and its temporary folder removed",
+                    self.limits.time.as_secs()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn download_too_large(&self) -> Error {
+        Error::new(
+            "SOURCE_DOWNLOAD_TOO_LARGE",
+            format!(
+                "The GitHub download exceeded {}; Git was stopped and its temporary folder removed",
+                size_text(self.limits.download_bytes)
+            ),
+        )
+    }
+
+    fn checkout_too_large(&self) -> Error {
+        Error::new(
+            "SOURCE_CHECKOUT_TOO_LARGE",
+            format!(
+                "The GitHub source's files exceed {} after checkout; nothing was imported",
+                size_text(self.limits.checkout_bytes)
+            ),
+        )
+    }
+
+    fn too_many_files(&self) -> Error {
+        Error::new(
+            "SOURCE_TOO_MANY_FILES",
+            format!(
+                "The GitHub source has more than {} files and folders after checkout; nothing was imported",
+                self.limits.files
+            ),
+        )
+    }
+
+    /// sec1-3 (0.11 review): the ZIP's depth and path-length limits.
+    fn path_too_deep(&self, path: &str) -> Error {
+        Error::new(
+            "SOURCE_PATH_TOO_DEEP",
+            format!(
+                "A path in the GitHub source is deeper than {MAX_MEMBER_DEPTH} parts or longer than {MAX_MEMBER_PATH_BYTES} bytes; nothing was imported: {}",
+                crate::names::visible(&path.chars().take(160).collect::<String>())
+            ),
+        )
+    }
+
+    /// Compare what Git has written so far with the limits. While Git runs
+    /// files appear and are renamed, so a vanished entry is skipped; the final
+    /// check after checkout is `strict`.
+    fn watch(&self, watch: Watch<'_>, strict: bool) -> Result<()> {
+        match watch {
+            Watch::Nothing => Ok(()),
+            Watch::Download(root) => {
+                // Every entry counts toward the download, however many.
+                let (bytes, _) = measure(
+                    root,
+                    false,
+                    strict,
+                    (usize::MAX, self.limits.download_bytes),
+                )?;
+                if bytes > self.limits.download_bytes {
+                    return Err(self.download_too_large());
+                }
+                Ok(())
+            }
+            Watch::Checkout(root) => {
+                // Files and folders: a ZIP pays one member for each (sec1-3).
+                let (bytes, files) = measure(
+                    root,
+                    true,
+                    strict,
+                    (self.limits.files, self.limits.checkout_bytes),
+                )?;
+                if files > self.limits.files {
+                    return Err(self.too_many_files());
+                }
+                if bytes > self.limits.checkout_bytes {
+                    return Err(self.checkout_too_large());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Watch<'a> {
+    Nothing,
+    /// Everything under the scratch: the clone or fetch writes only `.git`.
+    Download(&'a Path),
+    /// The working tree, without the top-level `.git`.
+    Checkout(&'a Path),
+}
+
+fn size_text(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Bytes, and entries (files, links and folders) under `root`, never
+/// following a link. Counting stops as soon as either passes its limit in
+/// `stop`.
+fn measure(root: &Path, skip_git: bool, strict: bool, stop: (usize, u64)) -> Result<(u64, usize)> {
+    let mut bytes = 0_u64;
+    let mut count = 0_usize;
+    let walker = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !(skip_git && entry.depth() == 1 && entry.file_name() == ".git"));
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if !strict => continue,
+            Err(error) => return Err(Error::new("IO_ERROR", error.to_string())),
+        };
+        if entry.file_type().is_dir() {
+            count += 1;
+            if count > stop.0 {
+                break;
+            }
+            continue;
+        }
+        let length = match entry.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(_) if !strict => continue,
+            Err(error) => return Err(Error::new("IO_ERROR", error.to_string())),
+        };
+        bytes = bytes.saturating_add(length);
+        count += 1;
+        if count > stop.0 || bytes > stop.1 {
+            break;
+        }
+    }
+    Ok((bytes, count))
+}
+
 struct ControlledChild {
     child: std::process::Child,
     finished: bool,
+    /// The watcher that knows this group; told when the group is done.
+    guard: Option<GuardLink>,
 }
 impl ControlledChild {
     fn stop(&mut self) {
@@ -212,16 +669,67 @@ impl Drop for ControlledChild {
         if !self.finished {
             self.stop();
         }
+        if let Some(guard) = self.guard.take() {
+            let _ = guard.send("e\n");
+        }
     }
 }
-fn controlled_output(
+
+/// `command` behind the gate: `/bin/sh` waits for `go` on its input, then
+/// execs the command with the same arguments, environment and folder.
+#[cfg(unix)]
+fn gated(command: &Command) -> Command {
+    let mut gated = Command::new("/bin/sh");
+    gated
+        .arg("-c")
+        .arg(GATE_SCRIPT)
+        .arg("kinana-git")
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => gated.env(key, value),
+            None => gated.env_remove(key),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        gated.current_dir(directory);
+    }
+    gated.stdin(Stdio::piped());
+    gated
+}
+
+const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Run one Git command of a fetch in its own process group. Cancellation, the
+/// deadline and the watched limit stop the whole group; the caller's scratch
+/// is then dropped, which removes it.
+fn controlled_output(command: &mut Command, fetch: &Fetch<'_>, watch: Watch<'_>) -> Result<Output> {
+    controlled_output_bounded(command, fetch, watch, OUTPUT_LIMIT)
+}
+
+/// `controlled_output` with its own bound on each of stdout and stderr.
+fn controlled_output_bounded(
     command: &mut Command,
-    control: Option<&crate::import::ImportControl>,
+    fetch: &Fetch<'_>,
+    watch: Watch<'_>,
+    output_limit: usize,
 ) -> Result<Output> {
-    let Some(control) = control else {
-        return Ok(command.output()?);
+    fetch.check()?;
+    if let Some(home) = fetch.home.borrow().as_ref() {
+        command.env("HOME", home);
+    }
+    let guard = fetch.guard.borrow().clone();
+    #[cfg(unix)]
+    let mut gate;
+    #[cfg(unix)]
+    let command = if guard.is_some() {
+        gate = gated(command);
+        &mut gate
+    } else {
+        command
     };
-    control.check()?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -233,7 +741,19 @@ fn controlled_output(
             .stderr(Stdio::piped())
             .spawn()?,
         finished: false,
+        guard: None,
     };
+    if let Some(guard) = guard {
+        // The watcher learns the group before Git may start (sec1-1).
+        guard.send(&format!("g{}\n", owned.child.id()))?;
+        owned.guard = Some(guard);
+        let mut gate = owned
+            .child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::new("IO_ERROR", "Missing source gate input"))?;
+        std::io::Write::write_all(&mut gate, b"go\n")?;
+    }
     let stdout = owned
         .child
         .stdout
@@ -255,7 +775,7 @@ fn controlled_output(
             let mut v = Vec::new();
             let r = pipe
                 .by_ref()
-                .take(4 * 1024 * 1024 + 1)
+                .take(output_limit as u64 + 1)
                 .read_to_end(&mut v)
                 .map(|_| v);
             let _ = tx.send((index, r));
@@ -264,8 +784,13 @@ fn controlled_output(
     drop(tx);
     let mut output: [Option<Vec<u8>>; 2] = [None, None];
     let mut status = None;
+    let mut watched = std::time::Instant::now();
     loop {
-        control.check()?;
+        fetch.check()?;
+        if watched.elapsed() >= WATCH_INTERVAL {
+            fetch.watch(watch, false)?;
+            watched = std::time::Instant::now();
+        }
         if status.is_none() {
             status = owned.child.try_wait()?;
         }
@@ -275,7 +800,7 @@ fn controlled_output(
         match rx.recv_timeout(std::time::Duration::from_millis(25)) {
             Ok((index, result)) => {
                 let bytes = result?;
-                if bytes.len() > 4 * 1024 * 1024 {
+                if bytes.len() > output_limit {
                     return Err(Error::new(
                         "SOURCE_OUTPUT_LIMIT",
                         "Git source output exceeded its bounded limit",
@@ -298,12 +823,206 @@ fn controlled_output(
             .map_err(|_| Error::new("IO_ERROR", "Source output worker failed"))?;
     }
     owned.finished = true;
-    control.check()?;
+    fetch.check()?;
+    // A command that finished between two looks is measured once more.
+    fetch.watch(watch, false)?;
     Ok(Output {
         status: status.ok_or_else(|| Error::new("IO_ERROR", "Source exit status missing"))?,
         stdout: output[0].take().unwrap_or_default(),
         stderr: output[1].take().unwrap_or_default(),
     })
+}
+
+/// The listing of `check_tree` passed its bound: either the tree names more
+/// entries than the limit, or a path is longer than the ZIP allows. Each limit
+/// keeps its own code (owner, 0.11 item 1: «رمز خطأ واضح لكل حد»; sec2-1), so
+/// the entries are counted once more without their paths. With no more
+/// entries than the limit and every path within 1024 bytes the listing would
+/// have fit, so a path is too long.
+fn listing_too_long(executable: &Path, checkout: &Path, commit: &str, fetch: &Fetch<'_>) -> Error {
+    let count_limit = fetch
+        .limits
+        .files
+        .saturating_add(1)
+        .saturating_mul(8)
+        .max(OUTPUT_LIMIT);
+    let output = controlled_output_bounded(
+        git_command(executable, checkout).args([
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            "--full-tree",
+            "--format=%(objecttype)",
+            commit,
+        ]),
+        fetch,
+        Watch::Nothing,
+        count_limit,
+    );
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.code == "SOURCE_OUTPUT_LIMIT" => return fetch.too_many_files(),
+        Err(error) => return error,
+    };
+    let output = match successful(output, "Could not list source files") {
+        Ok(output) => output,
+        Err(error) => return error,
+    };
+    let entries = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .count();
+    if entries > fetch.limits.files {
+        fetch.too_many_files()
+    } else {
+        fetch.path_too_deep(&format!(
+            "(a path longer than {MAX_MEMBER_PATH_BYTES} bytes)"
+        ))
+    }
+}
+
+/// Before checkout: the entries and bytes the commit would write, read from
+/// Git's object database without writing anything (owner, 0.11 item 1:
+/// «بعد الـ checkout: 256 MiB بالكثير، و10,000 ملف بالكثير»; «نفس أرقام
+/// الـ ZIP»). As in a ZIP, folders count toward the entry limit, and so do
+/// gitlinks (submodules), which Git checks out as empty folders; a path may
+/// have at most 64 parts and 1024 bytes (sec1-3, 0.11 review; «قراءة
+/// المنفّذ، تنتظر المالك»).
+fn check_tree(executable: &Path, checkout: &Path, commit: &str, fetch: &Fetch<'_>) -> Result<()> {
+    // An entry takes at most its path, a type, a size and three separators,
+    // so a listing longer than this names more entries than the limit or a
+    // path longer than the ZIP allows.
+    let listing_limit = fetch
+        .limits
+        .files
+        .saturating_add(1)
+        .saturating_mul(MAX_MEMBER_PATH_BYTES + 32)
+        .max(OUTPUT_LIMIT);
+    let output = controlled_output_bounded(
+        git_command(executable, checkout).args([
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            "--full-tree",
+            "--format=%(objecttype) %(objectsize) %(path)",
+            commit,
+        ]),
+        fetch,
+        Watch::Nothing,
+        listing_limit,
+    )
+    .map_err(|error| {
+        if error.code == "SOURCE_OUTPUT_LIMIT" {
+            listing_too_long(executable, checkout, commit, fetch)
+        } else {
+            error
+        }
+    })?;
+    let output = successful(output, "Could not list source files")?;
+    let mut entries = 0_usize;
+    let mut bytes = 0_u64;
+    for entry in output.stdout.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let unreadable = || Error::new("SOURCE_GIT_ERROR", "Git listed an unreadable entry");
+        let mut fields = entry.splitn(3, |byte| *byte == b' ');
+        let (Some(kind), Some(size), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(unreadable());
+        };
+        // The depth and length of the path's bytes, as a ZIP member's name.
+        if path.len() > MAX_MEMBER_PATH_BYTES
+            || path.split(|byte| *byte == b'/').count() > MAX_MEMBER_DEPTH
+        {
+            return Err(fetch.path_too_deep(&String::from_utf8_lossy(path)));
+        }
+        entries += 1;
+        if entries > fetch.limits.files {
+            return Err(fetch.too_many_files());
+        }
+        if kind != b"blob" {
+            continue;
+        }
+        let size = std::str::from_utf8(size)
+            .ok()
+            .and_then(|size| size.parse::<u64>().ok())
+            .ok_or_else(|| Error::new("SOURCE_GIT_ERROR", "Git listed an unreadable size"))?;
+        bytes = bytes.saturating_add(size);
+        if bytes > fetch.limits.checkout_bytes {
+            return Err(fetch.checkout_too_large());
+        }
+    }
+    Ok(())
+}
+
+/// sec1-2 (0.11 review): written to `.git/info/attributes` before every
+/// checkout. That file outranks the repository's own `.gitattributes`, so no
+/// end-of-line, `ident`, filter or encoding conversion runs, and the written
+/// files are exactly the blobs `check_tree` measured (the vault does the same
+/// with `gitlog.rs`'s `ATTRIBUTE_GUARD`).
+const CHECKOUT_ATTRIBUTES: &[u8] = b"* -text -ident -filter !eol !working-tree-encoding\n";
+
+fn guard_checkout_attributes(checkout: &Path) -> Result<()> {
+    let git = crate::hash::checked_absolute_path(&checkout.join(".git"))?;
+    if !fs::symlink_metadata(&git)?.is_dir() {
+        return Err(Error::new(
+            "SOURCE_GIT_ERROR",
+            "The source checkout has no Git directory",
+        ));
+    }
+    let info = git.join("info");
+    match fs::create_dir(&info) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    if !crate::hash::checked_metadata(&info)?.is_dir() {
+        return Err(Error::new(
+            "SOURCE_GIT_ERROR",
+            "The source checkout's .git/info is not a directory",
+        ));
+    }
+    let attributes = info.join("attributes");
+    match fs::symlink_metadata(&attributes) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(Error::new(
+                "SOURCE_GIT_ERROR",
+                "The source checkout's .git/info/attributes is not a file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::write(&attributes, CHECKOUT_ATTRIBUTES)?;
+    Ok(())
+}
+
+/// Neutralise the repository's attributes, check the tree, check it out
+/// while watching its size, then measure the written files once more.
+fn checkout_commit(
+    executable: &Path,
+    checkout: &Path,
+    commit: &str,
+    fetch: &Fetch<'_>,
+    failure: &str,
+) -> Result<()> {
+    guard_checkout_attributes(checkout)?;
+    check_tree(executable, checkout, commit, fetch)?;
+    successful(
+        controlled_output(
+            git_command(executable, checkout)
+                .args(["checkout", "--quiet", "--force", "--detach", commit, "--"]),
+            fetch,
+            Watch::Checkout(checkout),
+        )?,
+        failure,
+    )?;
+    fetch.watch(Watch::Checkout(checkout), true)
 }
 
 #[cfg(all(test, unix))]
@@ -320,11 +1039,133 @@ mod controlled_tests {
         let start = std::time::Instant::now();
         let result = controlled_output(
             Command::new("/bin/sh").args(["-c", "/bin/sleep 30 & wait"]),
-            Some(&control),
+            &Fetch::new(&control, FetchLimits::default()),
+            Watch::Nothing,
         );
         cancel.join().unwrap();
         assert_eq!(result.unwrap_err().code, "CANCELLED");
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_deadline_stops_a_process_that_keeps_its_pipes_open() {
+        let control = crate::import::ImportControl::default();
+        let limits = FetchLimits {
+            time: std::time::Duration::from_millis(300),
+            ..FetchLimits::default()
+        };
+        let start = std::time::Instant::now();
+        let result = controlled_output(
+            Command::new("/bin/sh").args(["-c", "/bin/sleep 30 &"]),
+            &Fetch::new(&control, limits),
+            Watch::Nothing,
+        );
+        assert_eq!(result.unwrap_err().code, "SOURCE_FETCH_TIMEOUT");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A fresh folder under the system temporary folder, for one test.
+    fn parent(name: &str) -> PathBuf {
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kinana-guard-{name}-{}", std::process::id()));
+        fs::create_dir_all(&parent).unwrap();
+        parent
+    }
+
+    fn wait_until(done: impl Fn() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while !done() && started.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        done()
+    }
+
+    /// sec1-1: the pipe closes without `d` when Kinana ends. The watcher then
+    /// kills the group it was told about and removes the scratch.
+    #[test]
+    fn the_watcher_stops_the_named_group_and_removes_the_scratch_when_kinana_ends() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let parent = parent("ends");
+        let mut scratch = Scratch::new(&parent).unwrap();
+        fs::create_dir(scratch.root.join("checkout")).unwrap();
+        fs::write(scratch.root.join("checkout/file"), "x").unwrap();
+        let link = scratch.guard().unwrap().unwrap();
+        let mut git = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        link.send(&format!("g{}\n", git.id())).unwrap();
+        let started = std::time::Instant::now();
+        link.close();
+        let status = git.wait().unwrap();
+        assert_eq!(status.signal(), Some(9), "{status:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let root = scratch.root.clone();
+        assert!(wait_until(|| !root.exists()), "scratch left: {root:?}");
+        drop(scratch);
+        fs::remove_dir(&parent).unwrap();
+    }
+
+    /// The normal end: `d` first, so the watcher leaves the scratch to the
+    /// code that owns it, and a group that already ended is not signalled.
+    #[test]
+    fn the_watcher_leaves_a_handled_scratch_alone() {
+        let parent = parent("handled");
+        let mut scratch = Scratch::new(&parent).unwrap();
+        let link = scratch.guard().unwrap().unwrap();
+        link.send("g999999\n").unwrap();
+        link.send("e\n").unwrap();
+        link.send("d\n").unwrap();
+        link.close();
+        let (watcher, _) = scratch.guard.as_mut().unwrap();
+        assert!(watcher.wait().unwrap().success());
+        assert!(scratch.root.is_dir());
+        let root = scratch.root.clone();
+        drop(scratch);
+        assert!(!root.exists());
+        fs::remove_dir(&parent).unwrap();
+    }
+
+    /// sec1-1: a later fetch removes the scratch folders of Kinana processes
+    /// that are gone, and nothing else.
+    #[test]
+    fn stale_scratch_of_ended_processes_is_removed_and_nothing_else() {
+        let parent = parent("stale");
+        let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+        let gone = ended.id();
+        ended.wait().unwrap();
+        let own = std::process::id();
+        let keep = [
+            format!("source-{own}-1-2"),
+            "source-0-1-2".to_string(),
+            format!("source-{gone}-1"),
+            format!("source-{gone}-1-2-3"),
+            format!("other-{gone}-1-2"),
+        ];
+        for name in &keep {
+            fs::create_dir(parent.join(name)).unwrap();
+        }
+        let target = parent.join("target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, parent.join(format!("source-{gone}-5-6"))).unwrap();
+        fs::create_dir_all(parent.join(format!("source-{gone}-1-2/checkout/a"))).unwrap();
+        remove_stale_scratch(&parent);
+        assert!(!parent.join(format!("source-{gone}-1-2")).exists());
+        for name in &keep {
+            assert!(parent.join(name).is_dir(), "{name} was removed");
+        }
+        assert!(target.is_dir());
+        assert!(fs::symlink_metadata(parent.join(format!("source-{gone}-5-6"))).is_ok());
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn sizes_are_written_in_mebibytes_when_whole() {
+        assert_eq!(size_text(128 * 1024 * 1024), "128 MiB");
+        assert_eq!(size_text(65_536), "65536 bytes");
     }
 }
 
@@ -796,11 +1637,15 @@ struct GithubSource {
 }
 
 impl GithubSource {
+    /// The link forms of SPEC §5.2 (owner, 0.11 item 3): the repository with
+    /// an optional `.git`, `tree/<ref or commit SHA>[/<path>]`, and
+    /// `blob/<ref or commit SHA>[/<path>]/SKILL.md`, which becomes the skill
+    /// folder. A ref containing `/` cannot be written in a link.
     fn parse(input: &str) -> Result<Self> {
         let invalid = || {
             Error::new(
                 "INVALID_SOURCE_URL",
-                "Use https://github.com/owner/repo or /tree/<single-segment-ref>/<subpath>; credentials, query strings, fragments, encoded paths and traversal are not supported",
+                "Use https://github.com/owner/repo (an optional .git at the end), /tree/<ref or commit SHA>/<path>, or /blob/<ref or commit SHA>/<path>/SKILL.md; credentials, query strings, fragments, encoded paths and traversal are not supported",
             )
         };
         let path = input
@@ -809,7 +1654,7 @@ impl GithubSource {
         if path
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
-            || path.contains(['?', '#', '@', '%', '\\', ':'])
+            || path.contains(['?', '#', '@', '\\', ':'])
         {
             return Err(invalid());
         }
@@ -827,22 +1672,42 @@ impl GithubSource {
         if !valid_name(owner, false) || !valid_name(repo, true) {
             return Err(invalid());
         }
+        let url = format!("https://github.com/{owner}/{repo}");
+        if pieces.len() >= 4
+            && matches!(pieces[2], "tree" | "blob")
+            && (pieces[3].contains("%2F") || pieces[3].contains("%2f"))
+        {
+            return Err(Error::new(
+                "SOURCE_REF_HAS_SLASH",
+                format!(
+                    "A ref containing '/' cannot be written in a GitHub link. Use the full commit SHA instead: {url}/tree/<commit-sha>/<path>"
+                ),
+            ));
+        }
+        if path.contains('%') {
+            return Err(invalid());
+        }
         let (branch, subpath) = if pieces.len() == 2 {
             (None, None)
         } else {
-            if pieces.len() < 4 || pieces[2] != "tree" || !valid_ref(pieces[3]) {
+            if pieces.len() < 4 || !valid_ref(pieces[3]) {
                 return Err(invalid());
             }
-            for part in &pieces[4..] {
+            let folder = match (pieces[2], pieces[4..].split_last()) {
+                ("tree", _) => &pieces[4..],
+                ("blob", Some((&"SKILL.md", folder))) => folder,
+                _ => return Err(invalid()),
+            };
+            for part in folder {
                 if !valid_name(part, true) || part.eq_ignore_ascii_case(".git") {
                     return Err(invalid());
                 }
             }
-            let subpath = (pieces.len() > 4).then(|| pieces[4..].join("/"));
+            let subpath = (!folder.is_empty()).then(|| folder.join("/"));
             (Some(pieces[3].to_string()), subpath)
         };
         Ok(Self {
-            url: format!("https://github.com/{owner}/{repo}"),
+            url,
             label: owner.to_string(),
             branch,
             subpath,
@@ -914,6 +1779,14 @@ fn git_command(executable: &Path, directory: &Path) -> Command {
         }
     }
     crate::executables::set_child_locale(&mut command);
+    // X6 (0.11 review): Git's messages stay untranslated, so the English
+    // ones Kinana reads (for example "not found in upstream") are found.
+    command.env_remove("LANGUAGE").env("LC_ALL", "C");
+    // sec1-5 (0.11 review): no configuration or credentials from the user's
+    // folders. HOME itself is a private empty folder, set per fetch.
+    command
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("CURL_HOME");
     command
         .current_dir(directory)
         .stdin(Stdio::null())
@@ -951,6 +1824,12 @@ fn git_command(executable: &Path, directory: &Path) -> Command {
             "filter.lfs.process=",
             "-c",
             "filter.lfs.required=false",
+            // sec1-5: no background housekeeping that could outlive the
+            // group kill (as the vault side, gitlog.rs).
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
         ]);
     command
 }
@@ -972,23 +1851,28 @@ fn github(
     source: GithubSource,
     state_dir: &Path,
     control: Option<&crate::import::ImportControl>,
+    limits: FetchLimits,
 ) -> Result<PreparedSource> {
+    let uncontrolled = crate::import::ImportControl::default();
+    let fetch = Fetch::new(control.unwrap_or(&uncontrolled), limits);
     if source.branch.as_deref().is_some_and(valid_commit) {
-        let mut prepared = checkout_github_ref(
+        let mut prepared = fetch_github_ref(
+            &fetch,
+            state_dir,
             &source.url,
             source.branch.as_deref().unwrap(),
             "commit",
             None,
-            control,
         )?;
         if let Some(subpath) = &source.subpath {
-            prepared.root = crate::hash::checked_absolute_path(&prepared.root.join(subpath))?;
+            prepared.root = subpath_root(&prepared.root, Some(subpath))?;
         }
         prepared.provenance.subpath = source.subpath;
         return Ok(prepared);
     }
     let executable = git_executable(None)?;
-    let scratch = Scratch::new(state_dir)?;
+    let mut scratch = Scratch::new(state_dir)?;
+    fetch.attach(&mut scratch)?;
     let checkout = scratch.root.join("checkout");
     let mut clone = git_command(&executable, &scratch.root);
     clone.args([
@@ -1003,21 +1887,39 @@ fn github(
     if let Some(branch) = &source.branch {
         clone.args(["--branch", branch]);
     }
+    let cloned = controlled_output(
+        clone
+            .arg("--")
+            .arg(format!("{}.git", source.url))
+            .arg(&checkout),
+        &fetch,
+        Watch::Download(&scratch.root),
+    )?;
+    // «قراءة المنفّذ، تنتظر المالك» (0.11 item 3): the first segment after
+    // tree/ or blob/ is the ref. A ref named `feature/x` reads as the ref
+    // `feature`; when no such branch or tag exists, suggest the commit SHA.
+    if let Some(branch) = &source.branch
+        && !cloned.status.success()
+        && String::from_utf8_lossy(&cloned.stderr).contains("not found in upstream")
+    {
+        return Err(Error::new(
+            "SOURCE_REF_NOT_FOUND",
+            format!(
+                "'{branch}' is not a branch or tag of {url}. If the ref's name contains '/', use the full commit SHA instead: {url}/tree/<commit-sha>/<path>",
+                url = source.url
+            ),
+        ));
+    }
     successful(
-        controlled_output(
-            clone
-                .arg("--")
-                .arg(format!("{}.git", source.url))
-                .arg(&checkout),
-            control,
-        )?,
-        "Could not clone GitHub source (refs containing slashes are unsupported)",
+        cloned,
+        "Could not clone GitHub source (for a ref containing '/', use the commit SHA)",
     )?;
     crate::hash::checked_absolute_path(&checkout)?;
     let output = successful(
         controlled_output(
             git_command(&executable, &checkout).args(["rev-parse", "--verify", "HEAD"]),
-            control,
+            &fetch,
+            Watch::Nothing,
         )?,
         "Could not read source commit",
     )?;
@@ -1030,11 +1932,13 @@ fn github(
     }
     let tracking_kind = if source.branch.is_none() {
         "default"
-    } else if git_command(&executable, &checkout)
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .output()?
-        .status
-        .success()
+    } else if controlled_output(
+        git_command(&executable, &checkout).args(["symbolic-ref", "-q", "HEAD"]),
+        &fetch,
+        Watch::Nothing,
+    )?
+    .status
+    .success()
     {
         "branch"
     } else {
@@ -1043,25 +1947,14 @@ fn github(
     // clone does not copy the source repository's config. With an empty template,
     // no system/global configuration and no injected GIT_* settings, source
     // attributes cannot name a configured executable filter. Hooks are disabled.
-    successful(
-        controlled_output(
-            git_command(&executable, &checkout)
-                .args(["checkout", "--quiet", "--force", "--detach", &commit, "--"]),
-            control,
-        )?,
+    checkout_commit(
+        &executable,
+        &checkout,
+        &commit,
+        &fetch,
         "Could not prepare source files",
     )?;
-    let root = match &source.subpath {
-        Some(subpath) => checkout.join(subpath),
-        None => checkout,
-    };
-    let root = crate::hash::checked_absolute_path(&root)?;
-    if !fs::symlink_metadata(&root)?.is_dir() {
-        return Err(Error::new(
-            "INVALID_SOURCE",
-            "GitHub source subpath must be a directory",
-        ));
-    }
+    let root = subpath_root(&checkout, source.subpath.as_deref())?;
     Ok(PreparedSource {
         root,
         provenance: SourceInfo {
@@ -1078,6 +1971,39 @@ fn github(
     })
 }
 
+/// The folder a GitHub link names inside its checkout. A symbolic link
+/// anywhere on the chosen path is refused with `SYMLINK_PATH`, the code a
+/// local folder chosen through a link gets (X8, 0.11 review; it was
+/// `SYMLINK_REJECTED`). Nothing is followed and no skill is read.
+fn subpath_root(checkout: &Path, subpath: Option<&str>) -> Result<PathBuf> {
+    let mut root = checkout.to_path_buf();
+    let mut chosen = Vec::new();
+    for part in subpath.into_iter().flat_map(|subpath| subpath.split('/')) {
+        if part.is_empty() {
+            continue;
+        }
+        root.push(part);
+        chosen.push(part);
+        if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(Error::new(
+                "SYMLINK_PATH",
+                format!(
+                    "The chosen source path is a symbolic link in the repository and was not followed; choose the real source folder: {}",
+                    crate::names::visible(&chosen.join("/"))
+                ),
+            ));
+        }
+    }
+    let root = crate::hash::checked_absolute_path(&root)?;
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        return Err(Error::new(
+            "INVALID_SOURCE",
+            "GitHub source subpath must be a directory",
+        ));
+    }
+    Ok(root)
+}
+
 /// One network fetch for one repository/ref group. Fetch a pinned preview commit
 /// on confirmation; never resolve a moving branch instead of the reviewed tree.
 pub(crate) fn canonical_github_repository(url: &str) -> Result<String> {
@@ -1091,12 +2017,28 @@ pub(crate) fn canonical_github_repository(url: &str) -> Result<String> {
     Ok(source.url.to_ascii_lowercase())
 }
 
+/// The scratch goes under `state_dir`, the caller's state folder, never the
+/// system temporary folder (sec1-4 and X3, 0.11 reviews).
 pub(crate) fn checkout_github_ref(
     url: &str,
     reference: &str,
     kind: &str,
     pinned: Option<&str>,
     control: Option<&crate::import::ImportControl>,
+    state_dir: &Path,
+) -> Result<PreparedSource> {
+    let uncontrolled = crate::import::ImportControl::default();
+    let fetch = Fetch::new(control.unwrap_or(&uncontrolled), FetchLimits::default());
+    fetch_github_ref(&fetch, state_dir, url, reference, kind, pinned)
+}
+
+fn fetch_github_ref(
+    fetch: &Fetch<'_>,
+    state_dir: &Path,
+    url: &str,
+    reference: &str,
+    kind: &str,
+    pinned: Option<&str>,
 ) -> Result<PreparedSource> {
     let source = GithubSource::parse(url)?;
     if source.branch.is_some() || source.subpath.is_some() {
@@ -1125,14 +2067,16 @@ pub(crate) fn checkout_github_ref(
         ));
     }
     let executable = git_executable(None)?;
-    let scratch = Scratch::new(&std::env::temp_dir().canonicalize()?)?;
+    let mut scratch = Scratch::new(state_dir)?;
+    fetch.attach(&mut scratch)?;
     let checkout = scratch.root.join("checkout");
     successful(
         controlled_output(
             git_command(&executable, &scratch.root)
                 .args(["init", "--quiet", "--template="])
                 .arg(&checkout),
-            control,
+            fetch,
+            Watch::Nothing,
         )?,
         "Could not initialize source scratch",
     )?;
@@ -1155,7 +2099,8 @@ pub(crate) fn checkout_github_ref(
                 ])
                 .arg(format!("{}.git", source.url))
                 .arg(&requested),
-            control,
+            fetch,
+            Watch::Download(&scratch.root),
         )?,
         "Could not fetch source reference",
     )?;
@@ -1166,7 +2111,8 @@ pub(crate) fn checkout_github_ref(
                 "--verify",
                 "FETCH_HEAD^{commit}",
             ]),
-            control,
+            fetch,
+            Watch::Nothing,
         )?,
         "Could not resolve source commit",
     )?;
@@ -1178,12 +2124,11 @@ pub(crate) fn checkout_github_ref(
             "Fetched commit differs from the pinned preview",
         ));
     }
-    successful(
-        controlled_output(
-            git_command(&executable, &checkout)
-                .args(["checkout", "--quiet", "--force", "--detach", &commit, "--"]),
-            control,
-        )?,
+    checkout_commit(
+        &executable,
+        &checkout,
+        &commit,
+        fetch,
         "Could not materialize source commit",
     )?;
     Ok(PreparedSource {

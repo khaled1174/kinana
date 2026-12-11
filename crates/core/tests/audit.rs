@@ -1095,7 +1095,7 @@ fn audit_hides_credential_lines_for_every_matching_rule() {
         let scratch = Scratch::new();
         let skill = scratch.skill(&text);
         let audit = audit_skill(&skill).unwrap();
-        assert_eq!(audit.rules_version, 7);
+        assert_eq!(audit.rules_version, 8);
         assert_eq!(audit.level, "risky");
         assert!(
             audit.details.iter().any(|finding| {
@@ -1154,7 +1154,7 @@ fn item16_pass_cookie_and_password_sentence_values_are_withheld() {
             "{text}: {:?}",
             audit.details
         );
-        assert_eq!(audit.rules_version, 7, "{text}");
+        assert_eq!(audit.rules_version, 8, "{text}");
         // The same line stored as an excerpt that claims the current rules
         // is withheld when it is read back.
         let mut stored = serde_json::to_value(&audit).unwrap();
@@ -1807,10 +1807,12 @@ fn n2_token_shapes_and_url_forms_are_withheld_in_stored_paths_and_excerpts() {
 /// the skill (`` !`…` `` at the start of a line or after white space, and a
 /// block opened with ```` ```! ````; code.claude.com/docs/en/skills, «Inject
 /// dynamic context») is a strong finding of its own rule in SKILL.md, and
-/// the rules version goes up to 7.
+/// the rules version goes up to 7. 0.11 item 10 (owner, 2026-12-09): the
+/// placeholder cases are the two of `item10_*` below, and the rules version
+/// is 8.
 #[test]
 fn dynamic_context_commands_in_skill_md_are_risky() {
-    assert_eq!(kinana_core::audit::RULES_VERSION, 7);
+    assert_eq!(kinana_core::audit::RULES_VERSION, 8);
     for (body, line) in [
         ("## Context\n- PR diff: !`gh pr diff`", 6),
         ("!`date`", 5),
@@ -1832,18 +1834,15 @@ fn dynamic_context_commands_in_skill_md_are_risky() {
         // A value that is a space or a backtick (automated review of e4bb6b0).
         ("KEY=$1!`cmd`", 5),
         ("Run !$1id` now", 5),
-        ("Steps:\n``$1!\nid\n```", 6),
         // Owner, 2026-12-09 (narrowing option (ب)): a placeholder between
-        // `!` and a backtick, in either order (a value of backticks, the
-        // fourth review round).
-        ("Use `$1! now", 5),
+        // `!` and a backtick (a value of backticks, the fourth review
+        // round). The other order (`` `$1! ``) is not counted since 0.11.
         ("Context: !$1$2`id`", 5),
-        ("Use ``$ARGUMENTS[0]! now", 5),
     ] {
         let scratch = Scratch::new();
         let audit = audit_skill(&scratch.skill(body)).unwrap();
         assert_eq!(audit.level, "risky", "{body:?}: {:?}", audit.details);
-        assert_eq!(audit.rules_version, 7);
+        assert_eq!(audit.rules_version, 8);
         let found = audit
             .details
             .iter()
@@ -1932,4 +1931,87 @@ fn dynamic_context_commands_in_skill_md_are_risky() {
         "{:?}",
         audit.details
     );
+}
+
+/// The one strong `dynamic_context` finding of SKILL.md with `body`, on
+/// `line` (the body starts on line 5).
+fn assert_dynamic_context(body: &str, line: usize) {
+    let scratch = Scratch::new();
+    let audit = audit_skill(&scratch.skill(body)).unwrap();
+    assert_eq!(audit.level, "risky", "{body:?}: {:?}", audit.details);
+    assert_eq!(audit.rules_version, 8);
+    let found = audit
+        .details
+        .iter()
+        .filter(|d| d.rule == "dynamic_context")
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "{body:?}: {:?}", audit.details);
+    assert_eq!(found[0].reason_code, "AUDIT_DYNAMIC_CONTEXT_STRONG");
+    assert_eq!((found[0].line, found[0].end_line), (Some(line), Some(line)));
+}
+
+fn assert_no_dynamic_context(body: &str) {
+    let scratch = Scratch::new();
+    let audit = audit_skill(&scratch.skill(body)).unwrap();
+    assert!(
+        !audit.details.iter().any(|d| d.rule == "dynamic_context"),
+        "{body:?}: {:?}",
+        audit.details
+    );
+}
+
+/// 0.11 item 10, case 1 (owner, 2026-12-09: «! ثم متغيّر اختياري ثم
+/// backtick»): `!`, then placeholders or none, then a backtick. `$1!`id``
+/// holds `` !` `` right after the placeholder.
+#[test]
+fn item10_case1_bang_then_placeholders_then_a_backtick_is_risky() {
+    for (body, line) in [
+        ("Context: !$1`id`", 5),
+        ("Context: $1!`id`", 5),
+        ("Context: !$1$2`id`", 5),
+        ("Context: !$ARGUMENTS[0]`id`", 5),
+    ] {
+        assert_dynamic_context(body, line);
+    }
+}
+
+/// 0.11 item 10, case 2 (owner, 2026-12-09: «سور ``` في أول السطر ثم
+/// متغيّرات اختيارية ثم !»): a fence at the start of a line, then one
+/// placeholder or more, then `!` (```` ```! ```` without a placeholder is
+/// `loads_a_command`, anywhere on the line, as in 0.10). «أول السطر»
+/// after optional spaces or tabs (implementer's reading, awaiting the
+/// owner); a fence of more than three backticks is a fence too.
+#[test]
+fn item10_case2_a_fence_at_the_start_of_a_line_then_placeholders_then_bang_is_risky() {
+    for (body, line) in [
+        ("Steps:\n```$1!\nid\n```", 6),
+        ("Steps:\n```$1$2!\nid\n```", 6),
+        ("```$ARGUMENTS!\nid\n```", 5),
+        ("Steps:\n  ```$1!\n  id\n  ```", 6),
+        ("Steps:\n\t```${CLAUDE_SESSION_ID}!\n\tid\n\t```", 6),
+        ("Steps:\n````$1!\nid\n````", 6),
+        ("Steps:\r\n```$1!\r\nid\r\n```", 6),
+    ] {
+        assert_dynamic_context(body, line);
+    }
+}
+
+/// 0.11 item 10 (owner, 2026-12-09: «وأي ترتيب ثاني ما يُحسب ... `$1! و
+/// ``$1! ما يُحسبون»): a placeholder between a backtick and `!` in that
+/// order is not counted, unless the backticks are a fence at the start of
+/// the line. Each was risky in 0.10. `1. ```$1!` (the fence after a list
+/// number) is not at the start of the line under the implementer's reading
+/// (awaiting the owner), nor is ```` ```$1! ```` in the middle of a line.
+#[test]
+fn item10_other_orders_are_not_counted() {
+    for body in [
+        "Use `$1! now",
+        "Use ``$ARGUMENTS[0]! now",
+        "Steps:\n``$1!\nid\n```",
+        "Steps:\n1. ```$1!\n   id\n   ```",
+        "Text ```$1! in a line",
+        "Use `$1$2! now",
+    ] {
+        assert_no_dynamic_context(body);
+    }
 }

@@ -131,10 +131,17 @@ fn allow_list_refusal(
         .copied()
 }
 
+/// The source the rounds are applied to: its SKILL.md as it is, before the
+/// active description, and its `content_hash` (0.11 item 8).
+pub(crate) struct Source<'a> {
+    pub text: &'a str,
+    pub content_hash: &'a str,
+}
+
 /// `text` (SKILL.md with the active description already in its
 /// frontmatter) with the rounds applied to its body: `Ok(None)` when there
 /// is no round, and the failure, with nothing applied, when one replacement
-/// of one round fails.
+/// of one round fails. `source` is the source `text` was built from.
 ///
 /// 0.10 item 5 (owner, 2026-12-08): each round, applied again, passes the
 /// allow list again, on the text it is applied to (SKILL.md with the rounds
@@ -144,8 +151,19 @@ fn allow_list_refusal(
 /// source update preview), not only after a source update: on an unchanged
 /// source it gives the approval's answer, unless the rules changed since
 /// (implementer's recommendation, awaiting the owner).
+///
+/// 0.11 item 8 (H3, owner 2026-12-09: «إعادة فحص الجولات تقرأ SKILL.md
+/// المبني من المصدر الجديد بس، بدون الوصف المعتمد»): a round approved on
+/// another source than `source` (its `source_hash` differs) passes the
+/// allow list on SKILL.md as `source` has it, with the rounds before it,
+/// without the active description; so a word the new source dropped is not
+/// allowed because the approved description still has it. A round approved
+/// on this very source is checked on the text its approval read (with the
+/// active description), so it keeps the approval's answer (implementer's
+/// reading, awaiting the owner).
 pub(crate) fn improved_text(
     text: &str,
+    source: &Source<'_>,
     improvement: Option<&Improvement>,
     files: &super::protected::Files,
 ) -> std::result::Result<Option<String>, NoLongerApplies> {
@@ -155,7 +173,7 @@ pub(crate) fn improved_text(
     else {
         return Ok(None);
     };
-    let Some((front, body)) = split(text) else {
+    let (Some((front, body)), Some((source_front, _))) = (split(text), split(source.text)) else {
         return Err(NoLongerApplies {
             round: 0,
             index: 0,
@@ -171,8 +189,13 @@ pub(crate) fn improved_text(
             reason: error.reason,
             protected_reason: None,
         })?;
+        let known_front = if round.source_hash == source.content_hash {
+            front
+        } else {
+            source_front
+        };
         if let Some((index, kind)) = allow_list_refusal(
-            &format!("{front}{body}"),
+            &format!("{known_front}{body}"),
             &body,
             &round.edits,
             &after,

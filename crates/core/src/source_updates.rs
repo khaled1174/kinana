@@ -123,6 +123,29 @@ pub struct UpdateOptions {
     pub dry_run: bool,
 }
 
+/// Where `outdated` and `update` fetch: the `updates` folder of the state
+/// folder that holds the index, never the system temporary folder (sec1-4
+/// and X3, 0.11 reviews; «قراءة المنفّذ، تنتظر المالك»). The folder is
+/// removed again once empty, so a preview leaves the state as it was.
+struct UpdatesFolder(PathBuf);
+
+impl UpdatesFolder {
+    fn of(vault: &Vault) -> Result<Self> {
+        vault
+            .index_path
+            .parent()
+            .map(|state| Self(state.join("updates")))
+            .ok_or_else(|| Error::new("IO_ERROR", "The index has no state folder"))
+    }
+}
+
+impl Drop for UpdatesFolder {
+    fn drop(&mut self) {
+        // Only an empty folder; another fetch's scratch keeps it.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 fn valid_commit(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -338,12 +361,14 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
         }
         report.items.push(item);
     }
+    let updates = UpdatesFolder::of(vault)?;
     for ((url, reference, kind), members) in groups {
         if let Some(c) = control {
             c.stage("fetching")?;
         }
         report.groups_fetched += 1;
-        let checkout = sources::checkout_github_ref(&url, &reference, &kind, None, control);
+        let checkout =
+            sources::checkout_github_ref(&url, &reference, &kind, None, control, &updates.0);
         for member in members {
             if let Some(c) = control {
                 c.check()?;
@@ -605,7 +630,10 @@ pub fn update(
     if let Some(c) = control {
         c.stage("fetching")?;
     }
-    let checkout = sources::checkout_github_ref(&url, &reference, &kind, pinned, control)?;
+    // Declared before the checkout, so it is dropped after it.
+    let updates = UpdatesFolder::of(vault)?;
+    let checkout =
+        sources::checkout_github_ref(&url, &reference, &kind, pinned, control, &updates.0)?;
     let candidate = skill_path(&checkout, old_meta.source.subpath.as_deref())?;
     let original = vault.root.join("skills").join(&options.id);
     let payload = build::source_payload(&candidate)?;

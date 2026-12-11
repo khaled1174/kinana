@@ -96,8 +96,9 @@ pub fn add_prepared(
     }
     let known = vault.records()?;
     let original_is_directory = !sources::is_remote(input) && Path::new(input).is_dir();
+    let check = || control.map_or(Ok(()), |c| c.check());
     let mut candidates = Vec::new();
-    for path in discover(&prepared.root)? {
+    for path in discover(&prepared.root, &check)? {
         if let Some(c) = control {
             c.check()?;
         }
@@ -117,7 +118,7 @@ pub fn add_prepared(
         if original_is_directory && source.kind == "local" {
             source.found_in = vec![path.clone()];
         }
-        candidates.push(inspect(path, relative, source));
+        candidates.push(inspect(path, relative, source, &check)?);
     }
     execute(
         vault,
@@ -147,6 +148,12 @@ struct ImportProgress {
     stage: &'static str,
     completed: usize,
     total: usize,
+    /// Unit tests only: `check` passes this many times, then cancels.
+    #[cfg(test)]
+    checks_before_cancel: Option<usize>,
+    /// Unit tests only: how many times `check` ran.
+    #[cfg(test)]
+    checks_made: usize,
 }
 impl ImportControl {
     /// A control that pauses after each skill of a per-skill stage. Only the
@@ -170,8 +177,42 @@ impl ImportControl {
     pub fn reset(&self) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ImportProgress::default();
     }
+    /// Unit tests only: a control whose `check` passes `checks` times and
+    /// then reports a cancel, as if the user pressed Cancel right then.
+    #[cfg(test)]
+    pub(crate) fn cancel_after_checks(checks: usize) -> Self {
+        let control = Self::default();
+        control
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checks_before_cancel = Some(checks);
+        control
+    }
+    /// Unit tests only: how many times `check` ran.
+    #[cfg(test)]
+    pub(crate) fn checks_made(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checks_made
+    }
     pub fn check(&self) -> Result<()> {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            s.checks_made += 1;
+        }
+        #[cfg(test)]
+        if let Some(left) = s.checks_before_cancel {
+            if left == 0 {
+                s.cancelled = true;
+                s.checks_before_cancel = None;
+            } else {
+                s.checks_before_cancel = Some(left - 1);
+            }
+        }
         if s.cancelled {
             Err(Error::new(
                 "CANCELLED",
@@ -267,7 +308,9 @@ pub fn import_scan_controlled(
         } else {
             let mut source = entry.source;
             source.kind = "scan".into();
-            candidates.push(inspect(entry.path, relative, source));
+            candidates.push(inspect(entry.path, relative, source, &|| {
+                control.map_or(Ok(()), |c| c.check())
+            })?);
         }
     }
     let mut report = execute(
@@ -365,7 +408,7 @@ fn reject_source_git(vault: &Vault, roots: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn discover(root: &Path) -> Result<Vec<PathBuf>> {
+fn discover(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Vec<PathBuf>> {
     hash::checked_absolute_path(root)?;
     let mut paths = BTreeSet::new();
     let iterator = walkdir::WalkDir::new(root)
@@ -379,6 +422,7 @@ fn discover(root: &Path) -> Result<Vec<PathBuf>> {
                 )
         });
     for entry in iterator {
+        check()?;
         let entry = entry.map_err(|error| Error::new("IO_ERROR", error.to_string()))?;
         if entry.file_name() == "SKILL.md"
             && (entry.file_type().is_file() || entry.file_type().is_symlink())
@@ -396,7 +440,22 @@ fn discover(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths.into_iter().collect())
 }
 
-fn inspect(path: PathBuf, relative: PathBuf, source: SourceInfo) -> Candidate {
+/// Audit, hash and read one skill. The walks call `check` before each entry
+/// (sec1-3, 0.11 review: Cancel works inside one big skill); an error from
+/// `check` is returned, while any other failure makes the skill broken.
+fn inspect(
+    path: PathBuf,
+    relative: PathBuf,
+    source: SourceInfo,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Candidate> {
+    // Tell the control's own error from a failure of the skill's files.
+    let stopped = std::cell::RefCell::new(None);
+    let check = || {
+        check().inspect_err(|error| {
+            *stopped.borrow_mut() = Some(Error::new(&error.code, &error.message));
+        })
+    };
     let mut entry = ScanEntry {
         path: path.clone(),
         name: None,
@@ -407,23 +466,29 @@ fn inspect(path: PathBuf, relative: PathBuf, source: SourceInfo) -> Candidate {
         source,
         error: None,
     };
-    let audit = match audit::audit_skill(&path) {
+    let audit = match audit::audit_skill_checked(&path, &check) {
         Ok(audit) => audit,
         Err(error) => {
+            if let Some(stopped) = stopped.take() {
+                return Err(stopped);
+            }
             entry.error = Some(error.to_string());
-            return Candidate {
+            return Ok(Candidate {
                 entry,
                 relative,
                 audit: Audit::default(),
-            };
+            });
         }
     };
-    let result = hash::hash_payload_directory(&path).and_then(|content_hash| {
+    let result = hash::hash_payload_directory_checked(&path, &check).and_then(|content_hash| {
         // Root .git metadata is excluded. A nested repository must never enter
         // either the payload or an apparently valid dry-run plan.
-        reject_nested_git(&path)?;
+        reject_nested_git(&path, &check)?;
         frontmatter::read_skill(&path.join("SKILL.md")).map(|manifest| (manifest, content_hash))
     });
+    if let Some(stopped) = stopped.take() {
+        return Err(stopped);
+    }
     match result {
         Ok((manifest, content_hash)) => {
             entry.name = Some(manifest.name);
@@ -433,19 +498,20 @@ fn inspect(path: PathBuf, relative: PathBuf, source: SourceInfo) -> Candidate {
         }
         Err(error) => entry.error = Some(error.to_string()),
     }
-    Candidate {
+    Ok(Candidate {
         entry,
         relative,
         audit,
-    }
+    })
 }
 
-fn reject_nested_git(root: &Path) -> Result<()> {
+fn reject_nested_git(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| entry.depth() != 1 || entry.file_name() != ".git")
     {
+        check()?;
         let entry = entry.map_err(|error| Error::new("IO_ERROR", error.to_string()))?;
         if entry.depth() > 1 && entry.file_name() == ".git" {
             return Err(Error::new(
@@ -758,6 +824,7 @@ fn execute(
             audit: candidate.audit.clone(),
             selected,
             error: entry.error.clone(),
+            lfs_pointers: lfs_pointers(&entry.path),
         };
         if entry.status == ScanStatus::Broken {
             if selected {
@@ -888,6 +955,11 @@ fn execute(
     }
     items.sort_by_key(|(position, _)| *position);
     report.items = items.into_iter().map(|(_, item)| item).collect();
+    for item in &report.items {
+        if !item.lfs_pointers.is_empty() {
+            report.warnings.push(lfs_warning(item));
+        }
+    }
     if options.dry_run {
         return Ok(report);
     }
@@ -1250,6 +1322,62 @@ fn metadata_writes(
         }
     }
     Ok(writes)
+}
+
+/// Git LFS pointer files under a skill (0.11 item 6). The GitHub clone sets
+/// the LFS filters empty, so an LFS file arrives as its pointer: a text file
+/// under 1024 bytes that starts with the spec's version line and names the
+/// content by `oid sha256:` and `size`. Links are not followed and the
+/// skill's own `.git` is skipped. Unreadable entries are left to the audit.
+fn lfs_pointers(root: &Path) -> Vec<String> {
+    const VERSIONS: [&[u8]; 2] = [
+        b"version https://git-lfs.github.com/spec/v1\n",
+        b"version https://hawser.github.com/spec/v1\n",
+    ];
+    let mut pointers = Vec::new();
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| !(entry.depth() == 1 && entry.file_name() == ".git"));
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file()
+            || entry
+                .metadata()
+                .map_or(true, |metadata| metadata.len() >= 1024)
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        let lines = bytes.split(|byte| *byte == b'\n').collect::<Vec<_>>();
+        let pointer = VERSIONS.iter().any(|version| bytes.starts_with(version))
+            && lines.iter().any(|line| line.starts_with(b"oid sha256:"))
+            && lines.iter().any(|line| line.starts_with(b"size "));
+        if pointer && let Ok(relative) = entry.path().strip_prefix(root) {
+            pointers.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    pointers.sort();
+    pointers
+}
+
+fn lfs_warning(item: &ImportItem) -> String {
+    let skill = item
+        .name
+        .clone()
+        .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+    let files = item
+        .lfs_pointers
+        .iter()
+        .map(|path| crate::names::visible(path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Git LFS files arrived as text pointers, without their content (Kinana does not fetch Git LFS), in {}: {files}",
+        crate::names::visible(&skill)
+    )
 }
 
 fn empty_report(source: String, dry_run: bool) -> ImportReport {
@@ -1875,6 +2003,109 @@ mod tests {
         }
     }
 
+    /// sec1-3 (0.11 review): Cancel works inside one big skill. A first
+    /// preview counts the control's checks; the walks of the skill check
+    /// before each of its 400 entries. A second preview cancels at the last
+    /// check, which comes after the per-skill check, inside the last walk of
+    /// that skill. Before the fix the walks never checked, so a cancel after
+    /// the per-skill check was ignored and the preview returned its report.
+    #[test]
+    fn each_walk_of_one_skill_stops_at_the_check_that_cancels() -> Result<()> {
+        let root = TestRoot::new()?;
+        let source = root.skill("big", "big", "A big skill.")?;
+        for n in 0..200 {
+            let folder = source.join(format!("part-{n}"));
+            fs::create_dir(&folder)?;
+            fs::write(folder.join("notes.md"), "Notes.\n")?;
+        }
+        // The check passes 100 times, then cancels and counts every later call.
+        let calls = std::cell::Cell::new(0usize);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() > 100 {
+                Err(Error::new("CANCELLED", "test cancel"))
+            } else {
+                Ok(())
+            }
+        };
+        let walks: [(&str, &dyn Fn() -> Result<()>); 3] = [
+            ("audit", &|| {
+                audit::audit_skill_checked(&source, &check).map(|_| ())
+            }),
+            ("hash", &|| {
+                hash::hash_payload_directory_checked(&source, &check).map(|_| ())
+            }),
+            ("nested repository check", &|| {
+                reject_nested_git(&source, &check)
+            }),
+        ];
+        for (walk, run) in walks {
+            calls.set(0);
+            let error = run().expect_err(walk);
+            assert_eq!(error.code, "CANCELLED", "{walk}: {error}");
+            assert_eq!(calls.get(), 101, "{walk} went on after the cancel");
+        }
+        let calls_seen = std::cell::Cell::new(0usize);
+        let stopping = || {
+            calls_seen.set(calls_seen.get() + 1);
+            Err(Error::new("CANCELLED", "test cancel"))
+        };
+        let error = inspect(
+            source.clone(),
+            source.clone(),
+            SourceInfo::default(),
+            &stopping,
+        )
+        .err()
+        .expect("inspect returns the cancel, not a broken skill");
+        assert_eq!(error.code, "CANCELLED");
+        assert_eq!(calls_seen.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_inside_one_skill_stops_its_audit_and_hash() -> Result<()> {
+        let root = TestRoot::new()?;
+        let vault = root.vault()?;
+        let source = root.skill("big", "big", "A big skill.")?;
+        for n in 0..200 {
+            let folder = source.join(format!("part-{n}"));
+            fs::create_dir(&folder)?;
+            fs::write(folder.join("notes.md"), "Notes.\n")?;
+        }
+        let input = source.to_string_lossy().into_owned();
+        let prepared = sources::prepare(&input, &root.0.join("state"))?;
+        let preview = |control: &ImportControl| {
+            add_prepared(
+                &vault,
+                &input,
+                &prepared,
+                &ImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                Some(control),
+            )
+        };
+        let counting = ImportControl::default();
+        preview(&counting)?;
+        let checks = counting.checks_made();
+        assert!(
+            checks > 400,
+            "the walks of one skill do not check the control: {checks} checks"
+        );
+        let control = ImportControl::cancel_after_checks(checks - 1);
+        match preview(&control) {
+            Ok(report) => panic!(
+                "the preview of one skill ignored the cancel: {} items",
+                report.items.len()
+            ),
+            Err(error) => assert_eq!(error.code, "CANCELLED", "{error}"),
+        }
+        assert_eq!(control.progress(), "inspecting");
+        Ok(())
+    }
+
     fn stale_clean_candidate(path: &Path) -> Candidate {
         let mut candidate = inspect(
             path.to_path_buf(),
@@ -1884,7 +2115,9 @@ mod tests {
                 found_in: vec![path.to_path_buf()],
                 ..Default::default()
             },
-        );
+            &|| Ok(()),
+        )
+        .expect("no check can stop this inspection");
         // Model the legitimate race: the first audit saw clean bytes, while
         // later hashing/parsing saw this file's current risky bytes.
         candidate.audit = Audit {

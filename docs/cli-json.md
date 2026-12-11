@@ -95,7 +95,7 @@ Metadata.proposal_source_changed اختياري، ويعلّم اقتراحًا 
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.10.0-beta",
+  "x-development-release": "0.11.0-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
@@ -5162,6 +5162,10 @@ cargo test --locked -p kinana --test json_contract
 
 `Audit.rules_version` يصير `7` للتدقيقات الجديدة. قاعدة جديدة في `AuditFinding.rule`: `dynamic_context`، نتيجة قوية فقط (`strength: "strong"`، `level: "risky"`، `reason_code: "AUDIT_DYNAMIC_CONTEXT_STRONG"`)، لأمر يشغّله Claude Code عند تحميل المهارة (`` !`…` `` و```` ```! ````؛ SPEC §8، «الفحص الثابت عند الاستيراد»). `rule` نص حر في المخطط، فلا يتغير شكل الحقول ولا رقم العقد (توصية المنفّذ، تنتظر المالك). تفاصيل `RISKY_ACTIVATION_REQUIRES_CONFIRMATION` (`activation_preview.risky[].details`) تحمل هذه القاعدة كبقية القواعد القوية. التدقيق المحفوظ بالإصدار 6 أقدم: يعدّه `refresh-audit` في `older`، وإعادة فحصه ترفع مستوى مهارة فيها هذا الأمر إلى `risky`. يقرأ 0.8.0 و0.9.0 المنشوران تدقيقًا بالإصدار 7 فيه هذه القاعدة بلا خطأ ولا كتابة، ويبقى CLI كل منهما يرفض تفعيل المهارة، ومعاينة `refresh-audit` فيهما لا تعدّه أقدم وتعرض خفضه إلى مستوى قواعدهما (`crates/cli/tests/beta_rules_version_7.rs`، متجاهل افتراضيًا).
 
+### البند 10 — قواعد الإصدار 8 (0.11، أمر المالك 2026-12-09)
+
+`Audit.rules_version` يصير `8` للتدقيقات الجديدة. شكل الحقول ورقم العقد ثابتان، وما فيه رمز ولا حقل جديد. القاعدة `dynamic_context` تبقى بنفس `reason_code` و`strength` و`level`؛ اللي تغيّر متى يُحسب المتغيّر (SPEC §8، صف `dynamic_context`): `` `$1! `` و```` ``$1! ```` ما يُحسبون. التدقيق المحفوظ بالإصدار 7 أقدم: يعدّه `refresh-audit` في `older`، وإعادة فحصه قد تنزّل مستوى مهارة إلى `clean` (تظهر في `lowered` قبل التأكيد). تقرأ 0.8.0 و0.9.0 و0.10.0 المنشورة تدقيقًا بالإصدار 8 بلا خطأ ولا كتابة، ويبقى CLI كل منها يرفض تفعيل المهارة اللي تدقيقها المحفوظ risky، ومعاينة `refresh-audit` فيها لا تعدّه أقدم وتعرض مستويات قواعدها (`crates/cli/tests/beta_rules_version_8.rs`، متجاهل افتراضيًا، ويحل محل `beta_rules_version_7.rs`).
+
 ### R03 — استئناف التراجع (معتمد 2026-11-26)
 
 يبقى تقرير الترحيل في الإصدار 1 وشكل JSON ثابتًا. يميّز حقل الحالة الموجود بين restore وrestored في معاينة التراجع. يعيد المؤشر الموجود MIGRATION_INCOMPLETE للأوامر العادية. يصبح رمز المعاينة السابق غير صالح بعد تقدم الاستعادة. مؤشرات السجل داخلية.
@@ -5347,3 +5351,24 @@ cargo test --locked -p kinana --test json_contract
 - **`review <id> --keep`:** قرار `keep`. شكله شكل `Review` نفسه، مع `decision: "keep"`.
   - بلا وصف محسّن معتمد يُرفض بـ`NO_APPROVED_DESCRIPTION` (رمز خروج 2).
   - يكتب، فيلزمه مخزن نظيف كبقية القرارات.
+
+### KIN-29 — التثبيت من رابط GitHub (0.11، المرحلة 1)
+
+بأمر المالك في 2026-12-09 (البنود 1 و2 و3 و6 و7). لا يتغير أي حقل ولا شكل، ولا يتغير `x-development-contract` (توصية المنفّذ، تنتظر المالك). أخطاء الجلب كلها Error برمز خروج 1، ولا يُكتب شي في المخزن، ويُحذف المجلد المؤقت.
+
+- **حدود الجلب (البند 1):** نفس أرقام ZIP، وتنطبق على `add <رابط>` وعلى معاينة التطبيق، وعلى جلب `outdated` و`update` لأنه نفس الجلب.
+  - `SOURCE_DOWNLOAD_TOO_LARGE`: اللي كتبه git في المجلد المؤقت أثناء الـclone أو الـfetch (الحزمة وبيانات `.git`) تعدّى 128 MiB. يُقاس أثناء التنزيل كل 100 ms ومرة بعده، ويوقف مجموعة عمليات git كلها.
+  - `SOURCE_CHECKOUT_TOO_LARGE`: ملفات الـcheckout (بدون `.git`) تتعدى 256 MiB. يُفحص قبل الكتابة من أحجام الـblobs (`git ls-tree`)، وأثناء الـcheckout، ومرة بعده. من 0.11 (المراجعة sec1-2) يكتب Kinana قبل الـcheckout ملف `.git/info/attributes` فيه `* -text -ident -filter !eol !working-tree-encoding`، فسمات `.gitattributes` اللي في المستودع (`eol` و`ident` و`working-tree-encoding` وغيرها) ما تغيّر الملفات، والمكتوب هو الـblobs نفسها بايت ببايت. الفحص بعد الـcheckout باقٍ. (قراءة المنفّذ، تنتظر المالك.)
+  - `SOURCE_TOO_MANY_FILES`: أكثر من 10,000 مدخل بعد الـcheckout. من 0.11 (المراجعة sec1-3) المدخل هو الملف (الـblob والرابط الرمزي) والمجلد ومدخل الـsubmodule (gitlink، ينحسب ولو ما ينجلب). قبل الكتابة من `git ls-tree -r -t`، وأثناء الـcheckout وبعده بعدّ الملفات والمجلدات. (قراءة المنفّذ، تنتظر المالك.)
+  - `SOURCE_PATH_TOO_DEEP` (جديد في 0.11، المراجعة sec1-3): مسار في شجرة الـcommit أعمق من 64 جزءًا أو أطول من 1024 بايت، وهما حدّا ZIP (`MAX_MEMBER_DEPTH` و`MAX_MEMBER_PATH_BYTES`). يُفحص من `git ls-tree` قبل كتابة أي ملف، فما ينكتب شي ويُحذف المجلد المؤقت. ZIP يرفض نفس المسار بـ`INVALID_ARCHIVE` العام، وما له رمز خاص، فهذا رمز جديد. (قراءة المنفّذ، تنتظر المالك.)
+  - `SOURCE_FETCH_TIMEOUT`: الجلب كامل (clone أو fetch، والقراءة، والـcheckout) تعدّى 120 ثانية.
+  - `CANCELLED` كما هو: الإلغاء من الواجهة يوقف مجموعة عمليات git ويحذف المجلد المؤقت.
+  - انتهاء Kinana بدون إلغاء (Ctrl-C على `kinana add <رابط>`، أو إغلاق التطبيق، أو SIGKILL) من 0.11 (المراجعة sec1-1): لكل مجلد مؤقت من GitHub مراقب (`/bin/sh` في مجموعة عمليات خاصة) يقرأ من أنبوب ما يكتب فيه إلا Kinana. إذا انقفل الأنبوب بدون إشارة الانتهاء العادي، يوقف المراقب مجموعة git اللي Kinana شغّلها وسمّاها له (STOP ثم KILL، وينتظرها 5 ثواني بالكثير) ويحذف المجلد المؤقت. وأي جلب لاحق يحذف مجلدات `source-<pid>-*` اللي عمليتها انتهت (مو مجلد العملية نفسها، ومو الروابط الرمزية). ما في رمز ولا حقل جديد. (قراءة المنفّذ، تنتظر المالك: الـCLI ما يركّب معالج Ctrl-C؛ المراقب يغطيه.)
+- **صيغ الرابط (البند 3):** الجدول في SPEC §5.2. صيغ `blob/<ref أو sha>/<مسار>/SKILL.md` الجديدة تعطي نفس الناتج اللي يعطيه `tree/<ref أو sha>/<مسار>`: `source.subpath` هو مجلد المهارة، و`tracking_ref` و`tracking_kind` من الـref.
+  - `SOURCE_REF_HAS_SLASH`: ref فيه `/` مرمّز (`%2F` أو `%2f`) بعد `tree/` أو `blob/`. كان `INVALID_SOURCE_URL` قبل 0.11. يُرفض قبل أي تنزيل، ومع `add --dry-run` كذلك، والرسالة تقترح `tree/<commit-sha>/<path>`.
+  - `SOURCE_REF_NOT_FOUND`: الجزء الأول بعد `tree/` أو `blob/` ما هو فرع ولا tag في المستودع (رسالة git «not found in upstream»). كان `SOURCE_GIT_ERROR`. الرسالة تقترح الـcommit sha. (قراءة المنفّذ، تنتظر المالك.)
+  - `INVALID_SOURCE_URL` كما هو لباقي الصيغ المرفوضة، ومنها `blob/` لملف غير `SKILL.md`.
+  - `SYMLINK_PATH`: المسار اللي يسمّيه الرابط (`tree/…/<مسار>` أو `blob/…/<مسار>/SKILL.md`) أو جزء منه رابط رمزي في المستودع. يُرفض بعد الـcheckout وقبل قراءة أي مهارة، والرسالة تسمّي المسار حتى الرابط. نفس رمز المجلد المحلي اللي يمر برابط. كان `SYMLINK_REJECTED` قبل 0.11 (المراجعة xr1، X8).
+- **مؤشرات Git LFS (البند 6):** الـclone يطفي فلاتر LFS، فملف LFS يوصل كمؤشر نصي (أقل من 1024 بايت، أوله `version https://git-lfs.github.com/spec/v1`، وفيه سطر `oid sha256:` وسطر `size `). قبل 0.11 كان يظهر في المعاينة كملف عادي: المهارة `new`، والفحص `review` بسبب «external network access string» (الرابط في السطر الأول)، ولملفات `.bin` في الاختبار كمان «executable or script file requires review»، وبلا تنبيه ولا رمز.
+  - في 0.11: لكل مهارة فيها مؤشرات، `warnings` في Import فيه سطر واحد يبدأ بـ`Git LFS files arrived as text pointers` ويسمّي المهارة وملفاتها (مسارات نسبية للمهارة، مرتبة، بصيغة الهروب الموحّدة). لا حقل جديد في عقد CLI، ولا يتغير مستوى الفحص ولا حالة المهارة.
+  - تقرير التطبيق (ليس جزءًا من عقد CLI): رمز `SOURCE_LFS_POINTER` في `diagnostic_codes`، وحقل اختياري `lfs_pointers` في عنصر المهارة بنفس المسارات. `SOURCE_INSPECTION_NOTICE` يظهر بس إذا فيه تحذير ثاني غير تحذيرات LFS. (أسماء الرمز والحقل توصية المنفّذ، تنتظر المالك.)

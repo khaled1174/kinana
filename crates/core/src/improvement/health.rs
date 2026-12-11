@@ -120,7 +120,9 @@ pub fn for_health(vault: &Vault, id: &str, now: u64) -> Result<Option<HealthImpr
     })?;
     // The rounds are applied as a build applies them (0.10 item 5): to the
     // source with the active description, each passing the allow list
-    // again. A description a build would refuse leaves the source's.
+    // again (0.11 item 8: a round of another source on the source's
+    // SKILL.md, without the active description). A description a build
+    // would refuse leaves the source's.
     let described = crate::build::described_text(&detail.raw_skill_md, &detail.metadata, id)
         .unwrap_or_else(|_| detail.raw_skill_md.clone());
     // The skill's files as a build reads them (0.10 items 2 and 5); a skill
@@ -129,16 +131,23 @@ pub fn for_health(vault: &Vault, id: &str, now: u64) -> Result<Option<HealthImpr
         crate::build::built_source_payload(&vault.root.join("skills").join(id), &detail.metadata)
             .map(|(payload, _)| super::protected::files_of(&payload.entries))
             .unwrap_or_default();
-    let no_longer_applies =
-        super::apply::improved_text(&described, detail.metadata.improvement.as_ref(), &files)
-            .err()
-            .map(|failure| NoLongerApplies {
-                code: NO_LONGER_APPLIES,
-                round: failure.round,
-                edit: failure.index,
-                reason: failure.reason,
-                protected_reason: failure.protected_reason,
-            });
+    let no_longer_applies = super::apply::improved_text(
+        &described,
+        &super::apply::Source {
+            text: &detail.raw_skill_md,
+            content_hash: &detail.metadata.content_hash,
+        },
+        detail.metadata.improvement.as_ref(),
+        &files,
+    )
+    .err()
+    .map(|failure| NoLongerApplies {
+        code: NO_LONGER_APPLIES,
+        round: failure.round,
+        edit: failure.index,
+        reason: failure.reason,
+        protected_reason: failure.protected_reason,
+    });
     let follow_up = follow::follow(vault, id, now)?.ok_or_else(|| {
         Error::new(
             "INVALID_METADATA",

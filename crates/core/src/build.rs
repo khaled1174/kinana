@@ -671,10 +671,11 @@ fn plan_skipping(
                 format!("Original skill hash differs from metadata: {id}"),
             ));
         }
-        apply_description(&mut payload, &metadata, id)?;
         // 0.9: the approved rounds, all or none; dist is built without them
         // when one no longer applies, and the report says so.
-        if let Some(failure) = apply_improvement(&mut payload, &metadata) {
+        if let Some(failure) =
+            apply_description_and_rounds(&mut payload, &metadata, id, &metadata.content_hash)?
+        {
             report
                 .warnings
                 .push(crate::improvement::apply::no_longer_applies_warning(
@@ -801,10 +802,40 @@ pub(crate) fn built_payload(
     ActivationPayload,
     Option<crate::improvement::apply::NoLongerApplies>,
 )> {
-    apply_description(&mut payload.entries, meta, &meta.id)?;
-    let failure = apply_improvement(&mut payload.entries, meta);
+    let source_hash = payload.content_hash.clone();
+    let failure = apply_description_and_rounds(&mut payload.entries, meta, &meta.id, &source_hash)?;
     payload.content_hash = payload_hash(&payload.entries);
     Ok((payload, failure))
+}
+
+/// The active description, then the approved rounds ([`apply_improvement`]),
+/// on `payload`, the files of a source whose content hash is `source_hash`.
+/// SKILL.md as that source has it is kept for the rounds' allow list (0.11
+/// item 8).
+fn apply_description_and_rounds(
+    payload: &mut [PayloadEntry],
+    metadata: &SkillMetadata,
+    id: &str,
+    source_hash: &str,
+) -> Result<Option<crate::improvement::apply::NoLongerApplies>> {
+    let source = payload
+        .iter()
+        .find(|entry| entry.relative == Path::new("SKILL.md"))
+        .and_then(|entry| entry.bytes.as_deref())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(str::to_owned);
+    apply_description(payload, metadata, id)?;
+    // apply_description has refused a SKILL.md that is missing or not UTF-8.
+    Ok(source.and_then(|text| {
+        apply_improvement(
+            payload,
+            metadata,
+            &crate::improvement::apply::Source {
+                text: &text,
+                content_hash: source_hash,
+            },
+        )
+    }))
 }
 
 /// 0.9 (SPEC «0.9 — اقترح تحسينًا», «وقت البناء»): the rounds of
@@ -812,10 +843,12 @@ pub(crate) fn built_payload(
 /// active description. When one replacement of one round fails, none is
 /// applied and the failure is returned; SKILL.md stays as the source and
 /// the active description made it. Call after [`apply_description`], which
-/// has checked that SKILL.md is UTF-8 with readable frontmatter.
+/// has checked that SKILL.md is UTF-8 with readable frontmatter. `source`
+/// is SKILL.md before the active description (0.11 item 8).
 fn apply_improvement(
     payload: &mut [PayloadEntry],
     metadata: &SkillMetadata,
+    source: &crate::improvement::apply::Source<'_>,
 ) -> Option<crate::improvement::apply::NoLongerApplies> {
     // The skill's files, so a round's path to one of them passes the allow
     // list again as it did at the approval (0.10 items 2 and 5).
@@ -825,7 +858,12 @@ fn apply_improvement(
         .find(|entry| entry.relative == Path::new("SKILL.md"))
         .and_then(|entry| entry.bytes.as_mut())?;
     let text = std::str::from_utf8(skill).ok()?;
-    match crate::improvement::apply::improved_text(text, metadata.improvement.as_ref(), &files) {
+    match crate::improvement::apply::improved_text(
+        text,
+        source,
+        metadata.improvement.as_ref(),
+        &files,
+    ) {
         Ok(Some(improved)) => {
             *skill = improved.into_bytes();
             None

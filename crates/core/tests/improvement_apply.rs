@@ -876,3 +876,60 @@ fn item5_a_stored_round_the_allow_list_refuses_now_is_left_out_and_kept() {
     let stored = edit::read_metadata(&f.vault, ID).unwrap();
     assert_eq!(stored.improvement.unwrap().rounds.len(), 1);
 }
+
+/// 0.11 item 8 (H3, owner 2026-12-09): the allow list of a round applied
+/// again reads the approved description only when the round was approved on
+/// this very source (its `source_hash`), as its approval read it. A round of
+/// another source is checked on SKILL.md as this source has it, so a word
+/// only the approved description has is a new word (implementer's reading
+/// of «المصدر الجديد», awaiting the owner).
+#[test]
+fn item8_the_approved_description_counts_only_for_a_round_of_this_source() {
+    let f = Fixture::new();
+    let round = [("Keep it short.", "Keep it short for docs.example.com")];
+    // `store` writes a source_hash of another source.
+    f.store(&[&round], Some("Write drafts for docs.example.com"));
+    let report = build::build(&f.vault, &[], false).unwrap();
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("new_word"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(
+        apply::status(&f.vault, ID).unwrap(),
+        ImprovementStatus::NoLongerApplies {
+            round: 0,
+            index: 0,
+            reason: EditFailure::ProtectedLine,
+            protected_reason: Some("new_word"),
+        }
+    );
+    let health = kinana_core::improvement::health::for_health(&f.vault, ID, 1_800_000_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.applies, Some(false));
+    assert!(!f.dist_skill().contains("short for docs.example.com"));
+
+    // The same round, approved on this source: its approval read the
+    // approved description, and so does the check now.
+    let path = f.meta_path();
+    let mut value: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let hash = value["content_hash"].as_str().unwrap().to_owned();
+    value["improvement"]["rounds"][0]
+        .as_table_mut()
+        .unwrap()
+        .insert("source_hash".into(), toml::Value::String(hash));
+    fs::write(&path, toml::to_string_pretty(&value).unwrap()).unwrap();
+    git(&f.vault.root, &["commit", "-qam", "Round of this source"]);
+    let report = build::build(&f.vault, &[], false).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(
+        apply::status(&f.vault, ID).unwrap(),
+        ImprovementStatus::Applies
+    );
+    assert!(
+        f.dist_skill()
+            .contains("Keep it short for docs.example.com")
+    );
+}

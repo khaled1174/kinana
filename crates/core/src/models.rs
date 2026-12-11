@@ -825,6 +825,11 @@ pub struct ImportItem {
     pub audit: Audit,
     pub selected: bool,
     pub error: Option<String>,
+    /// Files of this skill that are Git LFS pointers (0.11 item 6), relative
+    /// to the skill. The desktop preview carries them; the CLI reads them in
+    /// `warnings`, so its JSON shape is unchanged.
+    #[serde(skip)]
+    pub lfs_pointers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

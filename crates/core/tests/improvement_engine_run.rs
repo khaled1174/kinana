@@ -1664,16 +1664,12 @@ fn sec3_end_to_end_marks_that_pass() {
             approvable.push((*name, approved.is_ok() && dist.contains(line)));
         }
     }
-    // U+02D1 between Latin letters passes since the owner's decision of
-    // 2026-12-09 (a modifier letter inside a word, between two letters of
-    // one writing system): a known issue, like Lisu.
-    assert_eq!(
-        approvable,
-        vec![
-            ("U+02D1 half triangular colon", true),
-            ("lisu dots between digits", true)
-        ]
-    );
+    // U+02D1 between Latin letters passed from the owner's decision of
+    // 2026-12-09 to 0.11; 0.11 item 9 (the patch alt-lm-own-script): the
+    // modifier letter must belong to the writing system of the letters
+    // around it, and U+02D1 belongs to none, so it is refused again. Lisu
+    // stays a known issue.
+    assert_eq!(approvable, vec![("lisu dots between digits", true)]);
 }
 
 /// The owner's decision of 2026-12-09 («ينتظر المالك» item 7), the example

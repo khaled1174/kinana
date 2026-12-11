@@ -92,8 +92,18 @@ pub fn import(report: &crate::ImportReport) -> Result<Value> {
     if report.requires_preparation {
         codes.push("SOURCE_PREPARATION_REQUIRED");
     }
-    if !report.warnings.is_empty() {
+    // Each skill with Git LFS pointers adds one warning (0.11 item 6); those
+    // have their own code, the other warnings keep the general notice.
+    let lfs = report
+        .items
+        .iter()
+        .filter(|item| !item.lfs_pointers.is_empty())
+        .count();
+    if report.warnings.len() > lfs {
         codes.push("SOURCE_INSPECTION_NOTICE");
+    }
+    if lfs > 0 {
+        codes.push("SOURCE_LFS_POINTER");
     }
     let mut value = encoded(report, codes)?;
     for (item, source) in value["items"]
@@ -112,6 +122,10 @@ pub fn import(report: &crate::ImportReport) -> Result<Value> {
         item.as_object_mut()
             .unwrap()
             .insert("reason_code".into(), code.into());
+        if !source.lfs_pointers.is_empty() {
+            item["lfs_pointers"] = serde_json::to_value(&source.lfs_pointers)
+                .map_err(|e| Error::new("JSON_ERROR", e.to_string()))?;
+        }
     }
     Ok(value)
 }

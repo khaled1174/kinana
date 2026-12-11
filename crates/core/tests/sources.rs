@@ -86,7 +86,8 @@ fn malformed_remote_urls_are_rejected_before_creating_scratch() -> Result<()> {
         "https://github.com/acme/skills/../outside",
         "https://github.com/acme/skills/tree/main/../../outside",
         "https://github.com/acme/skills/tree/main/%2e%2e/outside",
-        "https://github.com/acme/skills/tree/feature%2Fbranch/skill",
+        // A ref with an encoded slash is still refused, with its own code
+        // since 0.11 item 3: github_source.rs, SOURCE_REF_HAS_SLASH.
         "https://github.com/acme/skills/tree/main/.git",
         "https://github.com/acme/skills/tree/-branch/skill",
         "https://github.com/acme/skills/tree/main.lock/skill",

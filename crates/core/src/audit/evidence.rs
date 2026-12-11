@@ -112,22 +112,37 @@ fn weak_download(text: &str) -> bool {
 /// (implementer's reading, awaiting the owner).
 ///
 /// Or a placeholder Claude Code fills (`$ARGUMENTS`, `$ARGUMENTS[0]`, `$1`,
-/// `${CLAUDE_SESSION_ID}`) could make one of the text around it. Owner,
-/// 2026-12-09, narrowing option (ب) of 2026-12-08: the risk is only a `!`
-/// right next to a backtick, or a placeholder between them. So placeholders
-/// (one, or several in a row) right before `` !` `` (a value ending in
-/// white space makes the command), or between `!` and a backtick in either
-/// order (`` !$1` ``, ```` ```$1! ````). A placeholder next to a backtick
+/// `${CLAUDE_SESSION_ID}`) could make one of the text around it. 0.11 item
+/// 10 (owner, 2026-12-09): the risk is in two cases only, with placeholders
+/// one or several in a row:
+/// 1. `!`, then placeholders or none, then a backtick: `` !$1` ``, and
+///    `` $1!` `` (`` !` `` right after them: a value ending in white space
+///    makes the command).
+/// 2. A fence of backticks at the start of a line, then placeholders, then
+///    `!`: ```` ```$1! ````. «The start of a line» is after optional spaces
+///    or tabs, and a fence is three backticks or more (implementer's
+///    reading, awaiting the owner); ```` ```! ```` without a placeholder is
+///    [`loads_a_command`], anywhere.
+///
+/// Any other order is not counted: `` `$1! `` and `` ``$1! `` (risky in
+/// 0.10), `1. ```$1!` after a list number. A placeholder next to a backtick
 /// alone (`` `$ARGUMENTS` `` in inline code) or next to `!` alone
-/// (`Pay $5!`) is not. One pass over the text.
+/// (`Pay $5!`) is not either. One pass over the text.
 fn runs_at_load(text: &str) -> bool {
     loads_a_command(text)
         || placeholder_runs(text).into_iter().any(|(start, end)| {
             let (before, after) = (&text[..start], &text[end..]);
             after.starts_with("!`")
                 || (before.ends_with('!') && after.starts_with('`'))
-                || (before.ends_with('`') && after.starts_with('!'))
+                || (after.starts_with('!') && fence_opens_line(before))
         })
+}
+/// Whether `before` ends with a line that holds only a fence of three
+/// backticks or more after optional spaces or tabs (0.11 item 10, case 2).
+fn fence_opens_line(before: &str) -> bool {
+    let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
+    let fence = line.trim_start_matches([' ', '\t']);
+    fence.len() >= 3 && fence.bytes().all(|byte| byte == b'`')
 }
 /// [`placeholders`] with the ones that follow each other joined into one
 /// range (`$1$2`).

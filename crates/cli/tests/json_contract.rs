@@ -1350,7 +1350,7 @@ fn audit_json_withholds_secrets_in_previews_and_stored_reports() {
     assert!(!preview.to_string().contains(&secret));
     checked(&sandbox, "add", &["add", path, "--allow-risky"], 0);
     let current = checked(&sandbox, "show", &["show", "sample"], 0);
-    assert_eq!(current["metadata"]["audit"]["rules_version"], 7);
+    assert_eq!(current["metadata"]["audit"]["rules_version"], 8);
     assert!(
         current["metadata"]["audit"]["details"]
             .as_array()
@@ -1423,7 +1423,7 @@ fn item16_audit_json_withholds_pass_cookie_and_password_values_end_to_end() {
     let shown = checked(&sandbox, "show", &["show", "sample16"], 0);
     let audit = &shown["metadata"]["audit"];
     assert_eq!(audit["rules_version"], kinana_core::audit::RULES_VERSION);
-    assert_eq!(audit["rules_version"], 7);
+    assert_eq!(audit["rules_version"], 8);
     for line in 5..=9 {
         assert!(
             audit["details"]
@@ -1472,7 +1472,7 @@ fn item16_audit_json_withholds_pass_cookie_and_password_values_end_to_end() {
     );
     assert_eq!(done["committed"], true);
     let redone = fs::read_to_string(&meta).unwrap();
-    assert!(redone.contains("rules_version = 7"), "{redone}");
+    assert!(redone.contains("rules_version = 8"), "{redone}");
     assert!(!redone.contains(&secret));
 }
 

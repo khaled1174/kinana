@@ -4,10 +4,10 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.10.0 beta](https://img.shields.io/badge/version-0.10.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.10.0-beta)
+[![Version 0.11.0 beta](https://img.shields.io/badge/version-0.11.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.10.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.11.0-beta.md)
 
 ## What is Kinana?
 
@@ -92,7 +92,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.10.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.10.0-beta), download `Kinana-0.10.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.11.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta), download `Kinana-0.11.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -133,17 +133,43 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 
 ## Known issues
 
+### Install from a GitHub link (new in 0.11)
+
+- **A skill installed from a commit link never shows an update in the app.** Links to one commit (`tree/<commit>`, and GitHub's "Copy permalink" form) are saved as pinned to that commit, so a source update check always finds the skill unchanged. Only the CLI (`kinana update <id> --ref <ref>`) can change what the skill follows.
+- **The limits count the whole repository**, even for a link to one folder. A small skill in a very large repository is refused.
+- **Git LFS content is never downloaded.** The preview only warns, and a pointer file of 1,024 bytes or more is not named.
+- **A branch or tag name containing `/` cannot be used.** Write the commit SHA instead.
+- **The preview of a very large skill has no time limit after the download.** **Cancel** works during it.
+- **A temporary folder left by a crash is removed at the next GitHub fetch**, not when Kinana starts.
+- **Kinana needs Git 2.36 or later** for GitHub links. With an older Git the fetch fails with a general error that does not name the version.
+
+### Import preview and security check
+
+- **The import preview is crowded.** It shows the path and every check result of each skill, but not the skill's description. There is no **Select all**.
+- **The security check can rate a skill too high.** It reads binary font files as text, so it wrongly rates skills such as canvas-design as **risky**. It also counts links in license files as network access.
+
+### Carried and updated
+
 - **Review the coloured words before you approve.** The protected-line check does not read plain prose. An instruction written as ordinary words (for example, one telling the agent to install a package) is not refused. It shows as coloured words in the review.
 - **Ordinary words can be refused.** Some common words are refused when they are not already in the skill: ones with `.` or `:` between letters or digits (`e.g.`, `10:30`, `Node.js`, `README.md`), ones with punctuation or symbols outside ASCII (`Don’t`, `—`, `→`, `°C`), and a Japanese word that ends with `ー` (サーバー). The review says why.
 - **A mark already in the skill lets a link through.** If the skill already has a mark outside ASCII, such as the Japanese full stop `。`, a new link written with that mark in place of the dot is not refused.
-- **Modifier letters that look like a dot pass between Latin letters.** A modifier letter between two letters of one writing system passes, which is what lets الـمهارة and データ through. Some of these look like punctuation, such as `ˑ` and `ː` (dots), `ꜘ` (a slash) and `ꜝ` (an exclamation mark). So `evilˑcom` is not refused. The review colours it as a new word.
+- **Ten modifier letters still pass between Latin letters:** `ʼ` `ˇ` `ˉ` `ˊ` `ˋ` `ˍ` `ᴯ` `ᴻ` `ᵎ` `𐞀`. Their writing systems include Latin. A chain of them also passes, for example `evilˊˋcom`. The review colours it as a new word.
 - **Some other characters that look like a dot are not refused.** This covers some letters and digits of other writing systems placed between digits, such as Lisu, Canadian syllabics, and the Arabic-Indic or Persian zero. It also covers `ꞏ`.
 - **A link written with percent encoding is not refused**, for example `evil%2ecom`.
 - **A tatweel before a Latin word is refused**, as in `الـAPI`, because it is not between two letters of one writing system.
 - **Unusual line breaks.** A form feed, vertical tab or next-line character already in the body of `SKILL.md` splits a word before the check.
-- **The approved description counts as text of the skill.** When Kinana checks approved edits again after a source update, the approved description is read as part of the current `SKILL.md`. A word that the new source removed can then still pass. The fix is planned for 0.11.
-- **dynamic_context: open questions.** Whether some other placeholder forms can start a command at load has not been tested with a live model. This includes a placeholder that is not next to `!` or a backtick but whose value holds both, a value of `$ARGUMENTS` that ends in a space, and a placeholder after a `!` with no backtick next to it (`!$1`) whose value starts with a backtick.
-- **0.8 and 0.9 with a vault from 0.10.** Their `refresh-audit` offers to lower a skill flagged by the new rule from **risky** to **clean**, because they do not know the rule. If you accept there, 0.10 checks the skill again.
+- **dynamic_context: open questions.** These have not been tested with a live model:
+  - A placeholder that is not next to `!` or a backtick, but whose value holds both.
+  - A value of `$ARGUMENTS` that ends in a space.
+  - A placeholder after a `!` with no backtick next to it (`!$1`) whose value starts with a backtick.
+  - A fence followed by placeholders and `!` in the middle of a line (```` text ```$1! ````) is not flagged, while ```` text ```! ```` is.
+  - ```` ``$1! ```` at the start of a line becomes ```` ```! ```` when `$1` is a backtick.
+  - A `~~~` fence followed by placeholders and `!` is not flagged.
+- **Older versions with a vault from 0.11:**
+  - 0.8 and 0.9 do not know dynamic_context. Their `refresh-audit` offers to lower a skill it flags from **risky** to **clean**.
+  - 0.10 uses the rules of version 7. Its `refresh-audit` offers to raise a skill with `` `$1! `` back to **risky**.
+
+  If you accept in an older version, 0.11 checks the skill again.
 - **Suggest an improvement was tested with a live model on three synthetic skills only**, in 0.9 and again in 0.10. The size estimate is preliminary. It is calibrated on the three calls of 0.9, which did not include the list of file names that 0.10 sends.
 - 0.7 and 0.8 ignore approved improvements. If either rebuilds the vault, the skill is built without the edit until 0.9 or later builds it again.
 - A vault on a network disk is not supported.
@@ -151,9 +177,9 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 - The skill health line for Claude Code is experimental, and its live acceptance test has not run yet.
 - If Claude replies that an input is too long, Kinana can show it as a used-up usage limit, which stops the batch. A fix needs real Claude Code error messages.
 - The quote check reads only the copied sentence. A restriction or a condition in another sentence of the skill, for example "Only when the user asks." just above it, does not stop the automatic approval and gives no hint. This is one reason automatic approval is off by default. Use the **Approved automatically, not reviewed** filter if you turn it on.
-- Windows is not part of this release. Kinana 0.10 is for Apple Silicon Macs only.
+- Windows is not part of this release. Kinana 0.11 is for Apple Silicon Macs only.
 
-[Full 0.10.0 beta release notes](RELEASE_NOTES_0.10.0-beta.md)
+[Full 0.11.0 beta release notes](RELEASE_NOTES_0.11.0-beta.md)
 
 ## Roadmap
 

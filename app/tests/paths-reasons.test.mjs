@@ -114,3 +114,32 @@ test('X3 (0.8): the refused-remote reason suggests %40 for an @ in the path, in 
  for(const locale of ['ar','en']){const text=reasonText('REMOTE_CREDENTIALS_REJECTED',locale);assert.match(text,/%40/);assert.match(text,/@/);}
  assert.match(reasonText('REMOTE_CREDENTIALS_REJECTED','ar'),/[\u0600-\u06ff]/);
 });
+
+test("GitHub fetch limits have their own texts naming the owner's numbers (0.11 item 1)",()=>{
+ const numbers={SOURCE_DOWNLOAD_TOO_LARGE:/128 MiB/,SOURCE_CHECKOUT_TOO_LARGE:/256 MiB/,SOURCE_TOO_MANY_FILES:/10,000/,SOURCE_FETCH_TIMEOUT:/120/};
+ for(const [code,number] of Object.entries(numbers)){
+  assert.match(reasonText(code,'ar'),/[؀-ۿ]/);assert.match(reasonText(code,'ar'),number);
+  assert.match(reasonText(code,'en'),number);assert.doesNotMatch(reasonText(code,'en'),/unknown notice/);
+ }
+});
+
+test("sec1-3 (0.11): a too-deep path has its own text naming 64 and 1024, and the entry limit counts folders",()=>{
+ for(const locale of ['ar','en']){const text=reasonText('SOURCE_PATH_TOO_DEEP',locale);assert.match(text,/64/);assert.match(text,/1024/);assert.doesNotMatch(text,/unknown notice/);}
+ assert.match(reasonText('SOURCE_PATH_TOO_DEEP','ar'),/[؀-ۿ]/);
+ assert.match(reasonText('SOURCE_TOO_MANY_FILES','ar'),/مجلد/);assert.match(reasonText('SOURCE_TOO_MANY_FILES','en'),/folders/);
+});
+
+test("GitHub link refusals have their own texts, and a ref with a slash suggests the commit SHA (0.11 item 3)",()=>{
+ for(const code of ['INVALID_SOURCE_URL','SOURCE_REF_HAS_SLASH','SOURCE_REF_NOT_FOUND']){
+  assert.match(reasonText(code,'ar'),/[؀-ۿ]/);assert.doesNotMatch(reasonText(code,'en'),/unknown notice/);
+ }
+ for(const code of ['SOURCE_REF_HAS_SLASH','SOURCE_REF_NOT_FOUND']){
+  assert.match(reasonText(code,'ar'),/SHA/);assert.match(reasonText(code,'en'),/commit SHA/);
+ }
+ assert.match(reasonText('INVALID_SOURCE_URL','en'),/blob\/.*SKILL\.md/);
+});
+
+test("a Git LFS pointer in the preview has its own notice (0.11 item 6)",()=>{
+ assert.match(reasonText('SOURCE_LFS_POINTER','ar'),/LFS/);assert.match(reasonText('SOURCE_LFS_POINTER','ar'),/[؀-ۿ]/);
+ assert.match(reasonText('SOURCE_LFS_POINTER','en'),/Git LFS/);assert.notEqual(reasonText('SOURCE_LFS_POINTER','en'),reasonText('SOURCE_INSPECTION_NOTICE','en'));
+});

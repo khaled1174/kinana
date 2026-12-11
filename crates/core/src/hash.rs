@@ -20,7 +20,7 @@ struct Entry {
 /// A link anywhere in the supplied path or directory tree is an explicit error,
 /// including dangling links. Special files are rejected rather than opened.
 pub fn hash_directory(path: &Path) -> Result<String> {
-    hash_with_repository_metadata(path, false, None)
+    hash_with_repository_metadata(path, false, None, &|| Ok(()))
 }
 
 #[cfg(test)]
@@ -32,22 +32,32 @@ thread_local! {
 
 /// Git's private database is not part of a root-level skill's source payload.
 pub(crate) fn hash_payload_directory(path: &Path) -> Result<String> {
+    hash_payload_directory_checked(path, &|| Ok(()))
+}
+
+/// `hash_payload_directory` that calls `check` before each entry, so a cancel
+/// stops the walk of one big skill (sec1-3, 0.11 review).
+pub(crate) fn hash_payload_directory_checked(
+    path: &Path,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<String> {
     #[cfg(test)]
     PAYLOAD_HASHES.with(|count| count.set(count.get() + 1));
-    hash_with_repository_metadata(path, true, None)
+    hash_with_repository_metadata(path, true, None, check)
 }
 
 /// What the directory hashes to with the named files left out, under the same
 /// definition. Used only to ask whether those files are a skill's only
 /// difference from its recorded hash.
 pub(crate) fn hash_directory_without(path: &Path, leave_out: &BTreeSet<PathBuf>) -> Result<String> {
-    hash_with_repository_metadata(path, false, Some(leave_out))
+    hash_with_repository_metadata(path, false, Some(leave_out), &|| Ok(()))
 }
 
 fn hash_with_repository_metadata(
     path: &Path,
     skip_git: bool,
     leave_out: Option<&BTreeSet<PathBuf>>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<String> {
     let root = checked_absolute_path(path)?;
     if !checked_metadata(&root)?.is_dir() {
@@ -58,7 +68,7 @@ fn hash_with_repository_metadata(
     }
 
     let mut entries = Vec::new();
-    collect_entries(&root, Path::new(""), &mut entries, skip_git)?;
+    collect_entries(&root, Path::new(""), &mut entries, skip_git, check)?;
     if let Some(leave_out) = leave_out {
         entries.retain(|entry| entry.is_directory || !leave_out.contains(&entry.relative));
     }
@@ -67,6 +77,7 @@ fn hash_with_repository_metadata(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"skillsbox-directory-v1\0");
     for entry in entries {
+        check()?;
         let absolute = root.join(&entry.relative);
         checked_absolute_path(&absolute)?;
         let metadata = checked_metadata(&absolute)?;
@@ -113,12 +124,14 @@ fn collect_entries(
     relative: &Path,
     entries: &mut Vec<Entry>,
     skip_git: bool,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let directory = root.join(relative);
     // Recheck directory components before opening a directory reached earlier.
     checked_absolute_path(&directory)?;
     let children = fs::read_dir(&directory).map_err(|error| io_error(&directory, error))?;
     for child in children {
+        check()?;
         let child = child.map_err(|error| io_error(&directory, error))?;
         if skip_git && relative.as_os_str().is_empty() && child.file_name() == ".git" {
             continue;
@@ -135,7 +148,7 @@ fn collect_entries(
             is_directory,
         });
         if is_directory {
-            collect_entries(root, &child_relative, entries, skip_git)?;
+            collect_entries(root, &child_relative, entries, skip_git, check)?;
         }
     }
     Ok(())

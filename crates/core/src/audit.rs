@@ -119,7 +119,11 @@ impl Findings {
 /// 7: a command Claude Code runs when it loads the skill (`` !`…` `` and
 /// ```` ```! ```` in SKILL.md) is a strong finding, `dynamic_context` (0.10
 /// item 7; owner 2026-12-08).
-pub const RULES_VERSION: u32 = 7;
+/// 8: a placeholder makes `dynamic_context` in two cases only: `!`, then
+/// placeholders or none, then a backtick; or a fence at the start of a
+/// line, then placeholders, then `!` (0.11 item 10; owner 2026-12-09).
+/// `` `$1! `` and `` ``$1! `` are no longer counted.
+pub const RULES_VERSION: u32 = 8;
 /// Stored excerpts of an audit below this version are withheld on read (SPEC
 /// §8: an audit by older rules shows no excerpt until it is re-audited).
 pub(crate) const REDACTED_EXCERPTS_VERSION: u32 = 6;
@@ -219,6 +223,12 @@ pub fn rules_upgrade(vault: &crate::vault::Vault) -> Result<RulesUpgrade> {
 /// finding based only on their stored target; even dangling targets are not read.
 /// Repository `.git` metadata at the skill root is excluded from the payload.
 pub fn audit_skill(path: &Path) -> Result<Audit> {
+    audit_skill_checked(path, &|| Ok(()))
+}
+
+/// `audit_skill` that calls `check` before each entry, so a cancel stops the
+/// walk of one big skill (sec1-3, 0.11 review).
+pub(crate) fn audit_skill_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<Audit> {
     let root = hash::checked_absolute_path(path)?;
     if !hash::checked_metadata(&root)?.is_dir() {
         return Err(Error::new(
@@ -227,7 +237,7 @@ pub fn audit_skill(path: &Path) -> Result<Audit> {
         ));
     }
     let mut findings = empty_findings();
-    inspect_directory(&root, Path::new(""), &mut findings)?;
+    inspect_directory(&root, Path::new(""), &mut findings, check)?;
     Ok(finish(findings))
 }
 
@@ -294,7 +304,13 @@ fn finish(mut findings: Findings) -> Audit {
     }
 }
 
-fn inspect_directory(root: &Path, relative: &Path, findings: &mut Findings) -> Result<()> {
+fn inspect_directory(
+    root: &Path,
+    relative: &Path,
+    findings: &mut Findings,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let directory = root.join(relative);
     hash::checked_absolute_path(&directory)?;
     let mut children = fs::read_dir(&directory)
@@ -303,6 +319,7 @@ fn inspect_directory(root: &Path, relative: &Path, findings: &mut Findings) -> R
         .map_err(|error| io_error(&directory, error))?;
     children.sort_by_key(|child| child.file_name());
     for child in children {
+        check()?;
         let child_relative = relative.join(child.file_name());
         let path = root.join(&child_relative);
         let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
@@ -319,7 +336,7 @@ fn inspect_directory(root: &Path, relative: &Path, findings: &mut Findings) -> R
             continue;
         }
         if metadata.is_dir() {
-            inspect_directory(root, &child_relative, findings)?;
+            inspect_directory(root, &child_relative, findings, check)?;
         } else if metadata.is_file() {
             inspect_file(root, &child_relative, &metadata, findings)?;
         } else {

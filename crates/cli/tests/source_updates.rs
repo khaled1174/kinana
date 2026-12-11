@@ -50,7 +50,7 @@ if 'commit' in args and os.path.exists(control):
 for op in ['clone','fetch']:
  if op in args:
   if os.environ.get('SOURCE_FAIL_FETCH')=='1': sys.exit(78)
-  with open(os.environ['SOURCE_FETCH_LOG'],'a') as log:log.write(json.dumps({'operation':op,'args':args})+'\n')
+  with open(os.environ['SOURCE_FETCH_LOG'],'a') as log:log.write(json.dumps({'operation':op,'args':args,'cwd':os.getcwd()})+'\n')
   args=[os.environ['SOURCE_FIXTURE_REPO'] if x=='https://github.com/fixture/skills.git' else x for x in args]
   pos=args.index(op);args[pos:pos]=['-c','protocol.file.allow=always']
 os.execv('/usr/bin/git',['git']+args)
@@ -224,6 +224,41 @@ fn outdated_fetches_one_group_once_for_three_skills_and_does_not_write_permanent
     assert_eq!(report["items"][1]["status"], "source_advanced");
     assert_eq!(snapshot(&f.s.vault), before);
     assert_eq!(snapshot(&f.s.home), state);
+}
+/// sec1-4 / X3 (0.11 reviews): `outdated` and `update` fetch under the
+/// `updates` folder of the state folder, not the system temporary folder,
+/// and leave no folder behind.
+#[test]
+fn update_fetches_run_under_the_state_updates_folder() {
+    let f = Fixture::new();
+    prepare_approval(&f);
+    f.advance("Read new spacing guidance.");
+    fs::write(&f.log, "").unwrap();
+    f.run(&["outdated"], 0);
+    let preview = f.run(&["update", "alpha"], 2);
+    let token = preview["preview_token"].as_str().unwrap().to_string();
+    f.run(&["update", "alpha", "--confirm", &token], 0);
+    let updates =
+        f.s.home
+            .join(".kinana/updates")
+            .canonicalize()
+            .unwrap_or_else(|_| f.s.home.canonicalize().unwrap().join(".kinana/updates"));
+    let operations: Vec<Value> = fs::read_to_string(&f.log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(operations.len(), 3, "{operations:?}");
+    for operation in &operations {
+        let cwd = PathBuf::from(operation["cwd"].as_str().unwrap());
+        assert!(
+            cwd.starts_with(&updates),
+            "fetch ran in {}, outside {}",
+            cwd.display(),
+            updates.display()
+        );
+    }
+    assert!(!f.s.home.join(".kinana/updates").exists());
 }
 #[test]
 fn update_preserves_user_layer_projects_and_undo_restores_source_meta_and_dist() {

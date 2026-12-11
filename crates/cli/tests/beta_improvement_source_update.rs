@@ -69,9 +69,13 @@ impl Fixture {
     }
 
     fn upstream(&self, body: &str) {
+        self.upstream_described("Lay out pages", body);
+    }
+
+    fn upstream_described(&self, description: &str, body: &str) {
         fs::write(
             self.repo.join("skills/alpha/SKILL.md"),
-            format!("---\nname: alpha\ndescription: Lay out pages\n---\n{body}"),
+            format!("---\nname: alpha\ndescription: {description}\n---\n{body}"),
         )
         .unwrap();
         git(&self.repo, &["add", "--all"]);
@@ -345,4 +349,103 @@ fn item5_a_source_update_that_leaves_the_line_alone_keeps_the_round() {
     );
     let health = f.run(&["health", "alpha"], 0);
     assert_eq!(health["improvement"]["applies"], true, "{health}");
+}
+
+/// 0.11 item 8 (H3, owner 2026-12-09): a round applied again to a new
+/// source passes the allow list on SKILL.md as the new source builds it,
+/// without the approved description. The round wrote `docs.example.com`,
+/// a word the source's description had then; the new source drops it, and
+/// only the approved description still has it: the round no longer applies
+/// (`new_word`), in the preview, `health`, `status` and the build.
+#[test]
+fn item8_a_word_only_the_approved_description_keeps_no_longer_applies() {
+    let f = Fixture::new();
+    let vault = f.vault();
+    f.upstream_described(
+        "Lay out pages like docs.example.com",
+        "Read spacing guidance.\nKeep margins even.\n",
+    );
+    let preview = f.run(&["update", "alpha", "--dry-run"], 0);
+    let token = preview["preview_token"].as_str().unwrap().to_owned();
+    f.run(&["update", "alpha", "--confirm", &token], 0);
+
+    // The round and the description use the word the source has now.
+    let input = RoundInput {
+        edits: vec![Edit {
+            old: "Keep margins even.".into(),
+            new: "Keep margins even as on docs.example.com".into(),
+        }],
+        description: Some("Lay out even pages like docs.example.com".into()),
+        evidence: vec!["rule:ST-2".into()],
+    };
+    let expected = apply::expected(&vault, "alpha").unwrap();
+    apply::commit_round(&vault, "alpha", &input, &expected).unwrap();
+    assert_eq!(
+        f.dist_skill(),
+        "---\nname: alpha\ndescription: Lay out even pages like docs.example.com\n---\nRead spacing guidance.\nKeep margins even as on docs.example.com\n"
+    );
+    assert_eq!(
+        apply::status(&vault, "alpha").unwrap(),
+        ImprovementStatus::Applies
+    );
+
+    // The new source drops the word; the replaced line is still there.
+    f.upstream_described(
+        "Lay out pages",
+        "Read spacing guidance.\nKeep margins even.\n",
+    );
+    let preview = f.run(&["update", "alpha", "--dry-run"], 0);
+    let expected_warning = json!({
+        "reason_code": "IMPROVEMENT_NO_LONGER_APPLIES",
+        "old_description": null,
+        "new_description": null,
+        "improvement": {
+            "round": 0,
+            "index": 0,
+            "reason": "protected_line",
+            "protected_reason": "new_word"
+        },
+    });
+    assert_eq!(
+        improvement_warnings(&preview),
+        vec![expected_warning.clone()],
+        "{preview}"
+    );
+    let token = preview["preview_token"].as_str().unwrap().to_owned();
+    let updated = f.run(&["update", "alpha", "--confirm", &token], 0);
+    assert_eq!(updated["committed"], true);
+    assert_eq!(improvement_warnings(&updated), vec![expected_warning]);
+
+    // dist: the new source with the approved description, without the round.
+    assert_eq!(
+        f.dist_skill(),
+        "---\nname: alpha\ndescription: Lay out even pages like docs.example.com\n---\nRead spacing guidance.\nKeep margins even.\n"
+    );
+    let stored = edit::read_metadata(&vault, "alpha").unwrap();
+    assert_eq!(stored.improvement.unwrap().rounds.len(), 1);
+    assert_eq!(
+        serde_json::to_value(apply::status(&vault, "alpha").unwrap()).unwrap(),
+        json!({
+            "state": "no_longer_applies",
+            "round": 0,
+            "index": 0,
+            "reason": "protected_line",
+            "protected_reason": "new_word"
+        })
+    );
+    let health = f.run(&["health", "alpha"], 0);
+    assert_eq!(health["improvement"]["applies"], false, "{health}");
+    assert_eq!(
+        health["improvement"]["no_longer_applies"]["protected_reason"], "new_word",
+        "{health}"
+    );
+    let built = f.run(&["build"], 0);
+    assert!(
+        built["warnings"].as_array().unwrap().iter().any(|w| {
+            let w = w.as_str().unwrap();
+            w.starts_with("IMPROVEMENT_NO_LONGER_APPLIES: alpha: round 1, replacement 1")
+                && w.contains("new_word")
+        }),
+        "{built}"
+    );
 }
