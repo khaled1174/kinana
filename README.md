@@ -9,9 +9,17 @@
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
 [![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.11.0-beta.md)
 
+[Download 0.11 beta](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta) · [Quick start](#quick-start) · [Documentation](#documentation) · [Known issues](#known-issues)
+
 ## What is Kinana?
 
 Skills tend to pile up across agent folders and project repositories. Kinana brings the ones you choose into a personal vault on your Mac. Scan and audit them in one place, classify them for easier browsing, and activate only the skills a project needs. The name *Kinana* means “quiver.”
+
+## Latest updates
+
+**Kinana 0.11 beta:** Install skills from a GitHub repository, folder, or `SKILL.md` link. Preview the contents, review the security findings, and choose what to import into your vault. [Read the release notes](RELEASE_NOTES_0.11.0-beta.md).
+
+**English documentation:** The installation and migration guides, product specification, and CLI JSON contract are now available in English. [Browse the documentation](#documentation).
 
 ## Features
 
@@ -115,6 +123,16 @@ Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The sig
 | Pi | Unavailable | Experimental, off by default. Requires reviewed Pi **1.5.2**, **1.6.1** or **1.7.0**. Another version runs in a macOS sandbox after you confirm it. | Unavailable |
 
 Codex and the Cursor editor share the project’s `.agents/skills/` directory. Both can see skills activated there.
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Installation](docs/installation.md) | Download verification, macOS setup, and first launch. |
+| [Migration](docs/migration.md) | Moving from Skills Box to Kinana, recovery, and index compatibility. |
+| [Product specification](docs/SPEC.md) | Workflows, security rules, and product behavior. |
+| [CLI JSON contract](docs/cli-json.md) | Commands, output schemas, and error codes. |
+| [0.11 beta release notes](RELEASE_NOTES_0.11.0-beta.md) | Changes in this release and cumulative known issues. |
 
 ## CLI
 
