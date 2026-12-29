@@ -127,16 +127,16 @@ pub(crate) fn inspect(
 }
 
 pub fn status(vault: &Vault, project: Option<&Path>) -> Result<StatusReport> {
-    let normalized = Vault::new(index::validate_path(&vault.root)?, vault.index_path.clone());
+    let mut normalized = vault.clone();
+    normalized.root = index::validate_path(&vault.root)?;
     let vault = &normalized;
-    let root = index::validate_path(&vault.root)?;
     let mut projects = if let Some(project) = project {
         vec![project.to_path_buf()]
     } else {
         project_registry::read(vault)?
             .projects
             .into_iter()
-            .filter(|entry| entry.vault == root)
+            .filter(|entry| project_registry::belongs_to(vault, &vault.root, entry))
             .map(|entry| entry.path)
             .collect()
     };
@@ -163,7 +163,7 @@ pub fn status(vault: &Vault, project: Option<&Path>) -> Result<StatusReport> {
                     report.state = "no_lock".into();
                     return Ok(());
                 };
-                lockfile::validate_for_vault(&project, &root, &lock)?;
+                lockfile::validate_for_connected_vault(&project, vault, &lock)?;
                 // One item that cannot be inspected does not hide the others.
                 let mut failure = None;
                 for skill in &lock.active {

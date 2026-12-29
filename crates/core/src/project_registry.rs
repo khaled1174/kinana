@@ -53,7 +53,7 @@ pub fn containing(vault: &Vault, path: &Path) -> Result<Option<ProjectRegistrati
         .projects
         .into_iter()
         .filter(|registration| {
-            absolute_lexical(&registration.vault).is_ok_and(|root| root == vault_root)
+            belongs_to(vault, &vault_root, registration)
                 && absolute_lexical(&registration.path)
                     .is_ok_and(|project| path.starts_with(project))
         })
@@ -75,7 +75,7 @@ pub fn record(vault: &Vault, project: &Path, dry_run: bool) -> Result<RegistryWr
         )
     })?;
     let lock = lockfile::read(&project)?.ok_or_else(|| changed("Project lock disappeared"))?;
-    lockfile::validate_for_vault(&project, &vault_root, &lock)?;
+    lockfile::validate_for_connected_vault(&project, vault, &lock)?;
     if !matches_snapshot(&lock_path, Some(&lock_snapshot))? {
         return Err(changed(
             "Project lock changed during registration validation",
@@ -93,32 +93,17 @@ pub fn record(vault: &Vault, project: &Path, dry_run: bool) -> Result<RegistryWr
         Some(saved) => parse(&saved.bytes)?,
         None => ProjectRegistry::default(),
     };
-    let registration = ProjectRegistration {
-        path: project,
-        vault: vault_root,
-    };
+    let (registration, registry_changed) = register(&mut registry, vault, &vault_root, &project)?;
     let mut report = RegistryWriteReport {
         path: target.clone(),
-        registration: registration.clone(),
+        registration,
         dry_run,
-        changed: true,
+        changed: registry_changed,
         warnings: Vec::new(),
     };
-    if let Some(existing) = registry
-        .projects
-        .iter()
-        .find(|entry| entry.path == registration.path)
-    {
-        if existing.vault != registration.vault {
-            return Err(Error::decision(
-                "PROJECT_VAULT_CONFLICT",
-                "The project is already registered to another vault; its existing registration was preserved",
-            ));
-        }
-        report.changed = false;
+    if !registry_changed {
         return Ok(report);
     }
-    registry.projects.push(registration);
     validate(&registry)?;
     if dry_run {
         return Ok(report);
@@ -149,6 +134,48 @@ pub fn record(vault: &Vault, project: &Path, dry_run: bool) -> Result<RegistryWr
     Ok(report)
 }
 
+pub(crate) fn belongs_to(vault: &Vault, root: &Path, registration: &ProjectRegistration) -> bool {
+    match &registration.vault_volume_uuid {
+        Some(recorded) => vault
+            .volume_uuid()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(recorded)),
+        None => absolute_lexical(&registration.vault).is_ok_and(|recorded| recorded == root),
+    }
+}
+
+pub(crate) fn register(
+    registry: &mut ProjectRegistry,
+    vault: &Vault,
+    root: &Path,
+    project: &Path,
+) -> Result<(ProjectRegistration, bool)> {
+    let uuid = vault.volume_uuid().map(str::to_owned);
+    if let Some(existing) = registry
+        .projects
+        .iter_mut()
+        .find(|entry| entry.path == project)
+    {
+        if !belongs_to(vault, root, existing) {
+            return Err(Error::decision(
+                "PROJECT_VAULT_CONFLICT",
+                "The project is already registered to another vault; its existing registration was preserved",
+            ));
+        }
+        let changed = existing.vault_volume_uuid.is_none() && uuid.is_some();
+        if changed {
+            existing.vault_volume_uuid = uuid;
+        }
+        return Ok((existing.clone(), changed));
+    }
+    let registration = ProjectRegistration {
+        path: project.to_path_buf(),
+        vault: root.to_path_buf(),
+        vault_volume_uuid: uuid,
+    };
+    registry.projects.push(registration.clone());
+    Ok((registration, true))
+}
+
 /// Inspect only registered locations for the selected vault, with no scanning.
 pub fn inspect(vault: &Vault) -> Result<RegistryInspectReport> {
     let selected_vault = absolute_lexical(&if vault.root.is_absolute() {
@@ -159,12 +186,12 @@ pub fn inspect(vault: &Vault) -> Result<RegistryInspectReport> {
     let mut registrations: Vec<_> = read(vault)?
         .projects
         .into_iter()
-        .filter(|registration| registration.vault == selected_vault)
+        .filter(|registration| belongs_to(vault, &selected_vault, registration))
         .collect();
     registrations.sort_by(|left, right| left.path.cmp(&right.path));
     let projects = registrations
         .into_iter()
-        .map(|registration| inspect_project(&registration.path, &selected_vault))
+        .map(|registration| inspect_project(&registration.path, vault))
         .collect();
     Ok(RegistryInspectReport {
         projects,
@@ -172,7 +199,7 @@ pub fn inspect(vault: &Vault) -> Result<RegistryInspectReport> {
     })
 }
 
-fn inspect_project(project: &Path, vault: &Path) -> RegistryObservation {
+fn inspect_project(project: &Path, vault: &Vault) -> RegistryObservation {
     let observation = |status: &str, message: String, lock| RegistryObservation {
         project: project.to_path_buf(),
         status: status.into(),
@@ -218,7 +245,7 @@ fn inspect_project(project: &Path, vault: &Path) -> RegistryObservation {
             return observation(status, error.to_string(), None);
         }
     };
-    if let Err(error) = lockfile::validate_for_vault(project, vault, &lock) {
+    if let Err(error) = lockfile::validate_for_connected_vault(project, vault, &lock) {
         let status = match error.code.as_str() {
             "FOREIGN_PROJECT_LOCK" => "foreign_lock",
             "SYMLINK_PATH" | "INVALID_PATH" => "invalid_path",
@@ -267,6 +294,13 @@ fn validate(registry: &ProjectRegistry) -> Result<()> {
     for registration in &registry.projects {
         let project = absolute_lexical(&registration.path)?;
         absolute_lexical(&registration.vault)?;
+        if registration
+            .vault_volume_uuid
+            .as_deref()
+            .is_some_and(|uuid| !crate::network_vault::valid_volume_uuid(uuid))
+        {
+            return Err(conflict("Invalid APFS volume UUID in project registry"));
+        }
         if !paths.insert(project) {
             return Err(conflict(
                 "A project path occurs more than once in the registry",
@@ -289,7 +323,7 @@ fn parse(bytes: &[u8]) -> Result<ProjectRegistry> {
     {
         for item in items {
             if let Some(table) = item.as_table_mut() {
-                table.retain(|key, _| matches!(key, "path" | "vault"));
+                table.retain(|key, _| matches!(key, "path" | "vault" | "vault_volume_uuid"));
             }
         }
     }
@@ -327,7 +361,7 @@ fn serialize_preserving(registry: &ProjectRegistry, original: Option<&[u8]>) -> 
                 && let Some(table) = old.as_table()
             {
                 for (key, value) in table {
-                    if !matches!(key.as_str(), "path" | "vault") {
+                    if !matches!(key.as_str(), "path" | "vault" | "vault_volume_uuid") {
                         item.as_table_mut()
                             .expect("registration table")
                             .insert(key.clone(), value.clone());

@@ -24,7 +24,7 @@ import { SkillSpread } from "./SkillSpread";
 import { ProjectHealth } from "./ProjectHealth";
 import { healthText, ruleText } from "../health-i18n";
 import { previewWarning, type LoadRow } from "../lib/skill-health";
-import { defaultMode, linkWarning, needsConsent, type NetworkProject } from "../lib/network-project";
+import { activationMode, followProjectJob, linkWarning, needsConsent, projectCloseAction, type NetworkProject, type ProjectPhase } from "../lib/network-project";
 
 type Operation = {action:"use"|"unuse"|"adopt";bundle?:boolean;id?:string;ids?:string[];agent?:string};
 function within(path:string, parent:string) {
@@ -144,37 +144,93 @@ export function ProjectsScreen({t,home,onImported}:{t:Text;home:string;onImporte
 function ProjectDialog({t,project,operation,onClose,onSaved}:{t:Text;project:string;operation:Operation;onClose:()=>void;onSaved:()=>Promise<void>}) {
  const p=projectMessages[t.locale as "ar"|"en"];
  const [skills,setSkills]=useState<Skill[]>([]),[bundles,setBundles]=useState<Bundle[]>([]),[ids,setIds]=useState<string[]>(operation.id?[operation.id]:(operation.ids||[]));
- const [bundle,setBundle]=useState(""),[agent,setAgent]=useState(operation.agent||"claude"),[mode,setMode]=useState("link"),[secondary,setSecondary]=useState<string[]>([]);
- // 0.8 phase 1: a project on a network volume. Copy is the default there
- // until the user picks a mode; the consent panel comes before the preview.
+ const [bundle,setBundle]=useState(""),[agent,setAgent]=useState(operation.agent||"claude"),[selectedMode,setSelectedMode]=useState<string|null>(null),[secondary,setSecondary]=useState<string[]>([]);
  const [network,setNetwork]=useState<NetworkProject|null>(null);
- const modeChosen=useRef(false);
- function chooseMode(value:string){modeChosen.current=true;setMode(value);}
+ const networkRevision=useRef(0);
+ const mode=activationMode(network,selectedMode);
  const contentRef=useRef<HTMLDivElement>(null);
- const [preview,setPreview]=useState<ProjectPreview|null>(null),[error,setError]=useState<CoreError|null>(null),[busy,setBusy]=useState(false),[running,setRunning]=useState(false),[committing,setCommitting]=useState(false);
- const mounted=useRef(true),cancelled=useRef(false);
+ const [preview,setPreview]=useState<ProjectPreview|null>(null),[error,setError]=useState<CoreError|null>(null),[busy,setBusy]=useState(false);
+ const [phase,setPhase]=useState<ProjectPhase>("idle");
+ const phaseRef=useRef(phase);
+ function updatePhase(next:typeof phase){phaseRef.current=next;setPhase(next);}
+ const running=phase==="running"||phase==="committing",committing=phase==="committing";
+ const mounted=useRef(true),cancelRequested=useRef(false);
  const [acknowledgeRisk,setAcknowledgeRisk]=useState(false);
  const ar=t.locale==="ar";
  const selectedBundle=bundles.find(item=>item.name===bundle);
- useEffect(()=>{let active=true;void projectApi.network(project).then(status=>{if(!active)return;setNetwork(status);if(!modeChosen.current)setMode(defaultMode(status));}).catch(()=>{});return()=>{active=false;};},[project]);
+ useEffect(()=>{
+  let active=true;
+  const revision=++networkRevision.current;
+  void projectApi.network(project).then(status=>{
+   if(active&&revision===networkRevision.current)setNetwork(status);
+  }).catch(()=>{}); // The preview still checks consent and allows recovery from a failed lookup.
+  return()=>{active=false;};
+ },[project]);
  useEffect(()=>{mounted.current=true;void Promise.all([api.catalog({query:"",category:null,audit:null,agent:null,state:null,pinned:false}),api.bundles()]).then(([catalog,b])=>{if(mounted.current){setSkills(catalog.items.map(i=>i.skill));setBundles(b);}}).catch(e=>setError(asError(e)));return()=>{mounted.current=false;};},[]);
- const request:ProjectRequest=operation.action==="use"?{action:"use",project,selections:operation.bundle?[bundle]:ids,agent,mode,include_secondary:secondary}:operation.action==="unuse"?{action:"unuse",project,ids,agent:operation.agent||"all"}:{action:"adopt",project,agent};
+ function request(status:NetworkProject|null):ProjectRequest {
+  return operation.action==="use"?{action:"use",project,selections:operation.bundle?[bundle]:ids,agent,mode:activationMode(status,selectedMode),include_secondary:secondary}:operation.action==="unuse"?{action:"unuse",project,ids,agent:operation.agent||"all"}:{action:"adopt",project,agent};
+ }
  const title=operation.action==="unuse"?p.unuseTitle:operation.action==="adopt"?p.adoptTitle:operation.bundle?p.bundleTitle:p.activateTitle;
- async function inspect(){setAcknowledgeRisk(false);setBusy(true);setError(null);cancelled.current=false;try{const plan=await projectApi.preview(request);if(!cancelled.current&&mounted.current)setPreview(plan);}catch(e){if(mounted.current)setError(asError(e));}finally{if(mounted.current)setBusy(false);}}
+ async function inspect(status:NetworkProject|null){
+  setAcknowledgeRisk(false);setBusy(true);setError(null);
+  try{const plan=await projectApi.preview(request(status));if(mounted.current)setPreview(plan);}
+  catch(e){if(mounted.current)setError(asError(e));}
+  finally{if(mounted.current)setBusy(false);}
+ }
  const consent=needsConsent(network,error)&&!preview&&!running;
- async function acceptNetwork(){setBusy(true);setError(null);try{const status=await projectApi.acceptNetwork(project);if(mounted.current)setNetwork(status);}catch(e){if(mounted.current){setError(asError(e));setBusy(false);}return;}await inspect();}
- async function cancel(){if(running){if(await projectApi.cancel())cancelled.current=true;return;}cancelled.current=true;onClose();}
- async function apply(){if(!preview)return;setBusy(true);setError(null);cancelled.current=false;try{await projectApi.start(preview.request,preview.token,acknowledgeRisk);setRunning(true);while(mounted.current){const status=await projectApi.status();setCommitting(status.committing);if(status.done){await projectApi.cancel();if(cancelled.current){onClose();return;}if(status.error)throw status.error;await onSaved();onClose();return;}await new Promise(resolve=>setTimeout(resolve,100));}}catch(e){if(mounted.current){setError(asError(e));setPreview(null);}}finally{if(mounted.current){setBusy(false);setRunning(false);setCommitting(false);}}}
+ async function acceptNetwork(){
+  setBusy(true);setError(null);
+  try{
+   const status=await projectApi.acceptNetwork(project);
+   if(!mounted.current)return;
+   ++networkRevision.current;
+   setNetwork(status);
+   await inspect(status);
+  }catch(e){if(mounted.current){setError(asError(e));setBusy(false);}}
+ }
+ function cancel(){
+  const action=projectCloseAction(phaseRef.current);
+  if(action==="cancel"){cancelRequested.current=true;setError(null);}
+  if(action==="close")onClose();
+ }
+ async function apply(){
+  if(!preview||phaseRef.current!=="idle")return;
+  updatePhase("starting");setBusy(true);setError(null);cancelRequested.current=false;
+  try{
+   await projectApi.start(preview.request,preview.token,acknowledgeRisk);
+   if(!mounted.current)return;
+   updatePhase("running");
+   const status=await followProjectJob(projectApi,{
+    active:()=>mounted.current,
+    cancelRequested:()=>cancelRequested.current,
+    onCommitting:value=>updatePhase(value?"committing":"running"),
+    onCancelError:e=>{
+     // Retry only on another user request, never on every status poll.
+     cancelRequested.current=false;
+     if(mounted.current)setError(asError(e));
+    },
+    wait:()=>new Promise<void>(resolve=>setTimeout(resolve,100)),
+   });
+   if(!status||!mounted.current)return;
+   if(status.error){
+    if(cancelRequested.current&&status.error.code==="PROJECT_CANCELLED"){onClose();return;}
+    throw status.error;
+   }
+   await onSaved();
+   onClose();
+  }catch(e){if(mounted.current){setError(asError(e));setPreview(null);}}
+  finally{if(mounted.current){setBusy(false);updatePhase("idle");}}
+ }
  // When the preview or an error replaces the button that asked for it, focus
  // moves to the dialog: otherwise it landed on the page, the dialog or the
  // reused Confirm button depending on timing (Mac gallery review, 2026-11-27).
  useEffect(()=>{if(preview||error)contentRef.current?.focus({preventScroll:true});},[preview,error]);
- return <Dialog open onOpenChange={open=>{if(!open&&!committing)void cancel();}}><DialogContent ref={contentRef} className="project-dialog" closeLabel={t.close} showCloseButton={!busy}><DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{p.external}</DialogDescription></DialogHeader><p className="project-path project-confirm-path"><PathView path={project}/></p>
+ return <Dialog open onOpenChange={open=>{if(!open)cancel();}}><DialogContent ref={contentRef} className="project-dialog" closeLabel={t.close} showCloseButton={!busy}><DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{p.external}</DialogDescription></DialogHeader><p className="project-path project-confirm-path"><PathView path={project}/></p>
   {error&&<ErrorNotice error={error} t={t}/>}
   {consent&&<section className="notice network-consent" role="region" aria-label={p.networkTitle} data-testid="network-consent"><h3>{p.networkTitle}</h3><p dir="auto">{p.networkBody.replace("{volume}",network?.volume??p.networkVolume)}</p></section>}
   {!preview&&!running&&<div className="project-form">
    {operation.action!=="unuse"&&<label>{t.agent}<Choice testId="project-agent" label={t.agent} value={agent} onChange={setAgent} options={[{value:"claude",label:t.claude},{value:"codex",label:t.codex},{value:"cursor",label:t.cursor},{value:"all",label:p.all}]}/></label>}
-   {(agent==="cursor"||agent==="all")&&<p className="project-help" data-testid="cursor-editor-support">{p.cursorSupport}</p>}{(agent==="cursor"||agent==="codex"||agent==="all")&&<p className="project-help" data-testid="shared-agent-path"><bdi dir="ltr">.agents/skills</bdi>{" "}<UiMark/>{" "}{p.sharedPath}</p>}{operation.action==="use"&&<><label>{p.mode}<Choice testId="project-mode" label={p.mode} value={mode} onChange={chooseMode} options={[{value:"link",label:p.link},{value:"copy",label:p.copy}]}/></label>{linkWarning(network,mode)&&<p className="notice" role="status" data-testid="network-link-warning">{p.networkLinkWarning}</p>}{operation.bundle?<><label>{p.bundle}<Choice testId="project-bundle" label={p.bundle} value={bundle} onChange={value=>{setBundle(value);setSecondary([]);}} options={bundles.map(b=>({value:b.name,label:b.title}))}/></label>{selectedBundle&&<div data-testid="bundle-risk-summary">
+   {(agent==="cursor"||agent==="all")&&<p className="project-help" data-testid="cursor-editor-support">{p.cursorSupport}</p>}{(agent==="cursor"||agent==="codex"||agent==="all")&&<p className="project-help" data-testid="shared-agent-path"><bdi dir="ltr">.agents/skills</bdi>{" "}<UiMark/>{" "}{p.sharedPath}</p>}{operation.action==="use"&&<><label>{p.mode}<Choice testId="project-mode" label={p.mode} value={mode} onChange={setSelectedMode} options={[{value:"link",label:p.link,disabled:network?.vault_copy_only},{value:"copy",label:p.copy}]}/></label>{linkWarning(network,mode)&&<p className="notice" role="status" data-testid="network-link-warning">{p.networkLinkWarning}</p>}{operation.bundle?<><label>{p.bundle}<Choice testId="project-bundle" label={p.bundle} value={bundle} onChange={value=>{setBundle(value);setSecondary([]);}} options={bundles.map(b=>({value:b.name,label:b.title}))}/></label>{selectedBundle&&<div data-testid="bundle-risk-summary">
      {!!selectedBundle.risky_members&&<p>{ar?"عدد المهارات مرتفعة المخاطر":"Risky skills"}{" "}<UiMark/>{" "}{selectedBundle.risky_members}</p>}
      {selectedBundle.skills.filter(member=>member.role==="primary").map(member=><p key={member.id}><bdi>{member.id}</bdi> {member.audit_level==="risky"&&<Badge variant="outline">{t.risky}</Badge>}</p>)}
     </div>}<p className="project-help">{p.secondaryHint}</p>{bundles.find(b=>b.name===bundle)?.skills.filter(s=>s.role==="secondary").map(s=><label className="project-check" key={s.id}><Checkbox data-testid={`secondary-${s.id}`} checked={secondary.includes(s.id)} onCheckedChange={checked=>setSecondary(old=>checked?[...old,s.id]:old.filter(id=>id!==s.id))}/><span><bdi>{s.id}</bdi>{" "}<UiMark/>{" "}{p.manual} {s.audit_level==="risky"&&<Badge variant="outline">{t.risky}</Badge>}</span></label>)}</>:<fieldset><legend>{p.selection}</legend><div className="project-skill-options">{skills.map(s=><label className="project-check" key={s.id}><Checkbox data-testid={`select-${s.id}`} checked={ids.includes(s.id)} onCheckedChange={checked=>setIds(old=>checked?[...old,s.id]:old.filter(id=>id!==s.id))}/><span dir="auto">{visibleName(s.name)}</span><Badge variant="outline">{s.audit_level in t?t[s.audit_level as keyof Text]:s.audit_level}</Badge></label>)}</div></fieldset>}</>}
@@ -189,7 +245,7 @@ function ProjectDialog({t,project,operation,onClose,onSaved}:{t:Text;project:str
    <label className="project-check"><Checkbox data-testid="acknowledge-project-risk" checked={acknowledgeRisk} onCheckedChange={value=>setAcknowledgeRisk(value===true)}/><span>{ar?"راجعت أسباب الخطر وأوافق على تفعيل المهارات المحددة.":"I reviewed the risks and approve activating these skills."}</span></label>
    </section>}<h3>{p.destinations}</h3>{linkWarning(network,preview.changes.some(change=>change.mode==="link")?"link":"copy")&&<p className="notice" role="status" data-testid="network-link-warning-preview">{p.networkLinkWarning}</p>}{!preview.changed&&<p>{p.noChanges}</p>}{preview.changes.map((change,i)=><article key={i} className="plan-change"><div><bdi>{change.id}</bdi>{change.agent&&<Badge variant="outline">{change.agent}</Badge>}{change.mode&&<Badge variant="secondary">{change.mode==="link"?p.link:p.copy}{" "}<UiMark/>{" "}{change.invocation==="manual"?p.manual:p.auto}</Badge>}{!change.changed&&<span>{p.unchanged}</span>}</div>{change.changed&&change.id&&change.agent&&<LoadLine id={change.id} agent={change.agent} t={t}/>}<PathView path={change.target} project={project}/>{change.source&&<p>{p.from}: <PathView path={change.source}/></p>}</article>)}{preview.candidates.map(c=><article className="plan-candidate" key={c.target}><strong>{c.eligible?p.eligible:p.preserved}</strong><p><PathView path={c.target} project={project}/></p><p dir="auto">{reasonText(c.reason_code,t.locale)}</p>{c.content_hash&&<p dir="ltr">{c.content_hash}</p>}{c.link_to&&<p><UiMark symbol="→"/> <PathView path={c.link_to}/></p>}</article>)}{preview.gitignore_suggestions.length>0&&<div className="gitignore-note" data-testid="gitignore-suggestions"><h3>{p.gitignore}</h3><p>{p.gitignoreNote}</p>{preview.gitignore_suggestions.map(pattern=><PathView key={pattern} path={pattern}/>)}</div>}<CodeNotices codes={preview.diagnostic_codes} locale={t.locale}/><p className="reload-note" data-testid="reload-skills">{p.reload}</p></div>}
   {busy&&<div role="status"><p>{committing?p.committing:p.planning}</p><Progress aria-label={t.progress}/></div>}
-  <DialogFooter><Button variant="outline" data-testid="cancel-project" disabled={committing||(busy&&!running&&!!preview)} onClick={()=>void cancel()}>{t.cancel}</Button>{consent?<Button data-testid="accept-network-project" disabled={busy} onClick={()=>void acceptNetwork()}>{p.networkAccept}</Button>:preview?<Button data-testid="confirm-project" disabled={busy||!preview.changed||(preview.risky.length>0&&!acknowledgeRisk)} onClick={()=>void apply()}>{p.confirm}</Button>:<Button data-testid="preview-project" disabled={busy||(operation.action==="use"&&(operation.bundle?!bundle:!ids.length))} onClick={()=>void inspect()}>{p.preview}</Button>}</DialogFooter>
+  <DialogFooter><Button variant="outline" data-testid="cancel-project" disabled={projectCloseAction(phase)==="blocked"} onClick={cancel}>{t.cancel}</Button>{consent?<Button data-testid="accept-network-project" disabled={busy} onClick={()=>void acceptNetwork()}>{p.networkAccept}</Button>:preview?<Button data-testid="confirm-project" disabled={busy||!preview.changed||(preview.risky.length>0&&!acknowledgeRisk)} onClick={()=>void apply()}>{p.confirm}</Button>:<Button data-testid="preview-project" disabled={busy||(operation.action==="use"&&(operation.bundle?!bundle:!ids.length))} onClick={()=>void inspect(network)}>{p.preview}</Button>}</DialogFooter>
  </DialogContent></Dialog>;
 }
 

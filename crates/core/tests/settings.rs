@@ -24,6 +24,127 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn vault_location_controls_pi_save_and_import_preview() -> Result<()> {
+    let f = Fixture::new();
+    f.vault.init(false)?;
+    let source = f.root.join("exported-skills");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: vault-location-fixture\ndescription: Review a sample document.\n---\n\nRead the sample document.\n",
+    )?;
+    let test = "vault_location_controls_pi_save_and_import_preview_child";
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env("KINANA_VAULT_LOCATION_TEST", &f.root)
+        .env(
+            "KINANA_TEST_NETWORK_VOLUME",
+            std::env::join_paths([&f.vault.root, &source]).unwrap(),
+        )
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn vault_location_controls_pi_save_and_import_preview_child() -> Result<()> {
+    let Some(root) = std::env::var_os("KINANA_VAULT_LOCATION_TEST").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let home = root.join("home");
+    let index = home.join(".kinana/index.db");
+    let network = Vault::new(home.join("KinanaVault"), index.clone());
+    let local = Vault::new(home.join("LocalVault"), index);
+    let source = root.join("exported-skills");
+    let roots = [source];
+    let options = kinana_core::ImportOptions {
+        dry_run: true,
+        ..Default::default()
+    };
+    let config = network.config()?;
+    let pi = kinana_core::PiSettings {
+        enabled: true,
+        provider: "openai-codex".into(),
+        model: "gpt-5.6-terra".into(),
+        account: "subscription".into(),
+        ..Default::default()
+    };
+    let save_pi = |pi: kinana_core::PiSettings| Action::Save {
+        classification_agent: "pi".into(),
+        categories: config.categories.clone(),
+        stacks: None,
+        stages: None,
+        scan_paths: vec![],
+        record_found_in: config.record_found_in,
+        definitions: None,
+        pi: Some(pi),
+        claude: None,
+        auto_approve_descriptions: None,
+    };
+    let before = fs::read(network.root.join("box.toml"))?;
+    let head = kinana_core::gitlog::head(&network.root)?;
+    let blocked = settings::preview(&network, &home, &save_pi(pi.clone())).unwrap_err();
+    assert_eq!(blocked.code, "NETWORK_VOLUME_UNSUPPORTED");
+    assert!(blocked.message.contains("smbfs"));
+    assert_eq!(
+        kinana_core::import::import_scan(&network, &roots, &options)
+            .unwrap_err()
+            .code,
+        "NETWORK_VOLUME_UNSUPPORTED"
+    );
+    assert_eq!(kinana_core::scan::scan(&roots, &[])?.counts.new, 1);
+    let select = Action::SelectVault {
+        path: network.root.clone(),
+    };
+    let initialize = Action::Initialize {
+        path: network.root.join("new-vault"),
+    };
+    for action in [select, initialize] {
+        assert_eq!(
+            settings::preview(&network, &home, &action)
+                .unwrap_err()
+                .code,
+            "NETWORK_VOLUME_UNSUPPORTED"
+        );
+    }
+    assert!(!network.root.join("new-vault").exists());
+    assert_eq!(fs::read(network.root.join("box.toml"))?, before);
+    assert_eq!(kinana_core::gitlog::head(&network.root)?, head);
+
+    // Recovery from an already-selected network vault uses the normal local
+    // initializer and leaves the old vault untouched.
+    let initialize = Action::Initialize {
+        path: local.root.clone(),
+    };
+    let plan = settings::preview(&network, &home, &initialize)?;
+    settings::apply(&network, &home, &initialize, &plan.token)?;
+    assert_eq!(settings::preferred_vault(&home)?, local.root);
+    let save = save_pi(pi.clone());
+    let plan = settings::preview(&local, &home, &save)?;
+    assert!(settings::apply_controlled(&local, &home, &save, &plan.token, None)?.committed);
+    assert_eq!(local.config()?.classification_pi, pi);
+    assert_eq!(local.config()?.classification_agent, "pi");
+    let report = kinana_core::import::import_scan(&local, &roots, &options)?;
+    assert_eq!(report.items.len(), 1);
+    assert!(!report.committed);
+    let commit = kinana_core::ImportOptions {
+        dry_run: false,
+        ..options
+    };
+    assert!(kinana_core::import::import_scan(&local, &roots, &commit)?.committed);
+    assert_eq!(local.records()?.len(), 1);
+
+    Ok(())
+}
 #[test]
 fn initialization_and_selection_require_preview_without_first_read_writes() -> Result<()> {
     let f = Fixture::new();
@@ -551,18 +672,20 @@ fn pi_settings_are_validated_written_only_when_changed_and_required_for_the_agen
     );
     // Enabled Pi needs an explicit provider (owner, 2026-11-18); the model
     // is optional only where Pi has a default for the provider (2026-11-24).
-    for (provider, model) in [("", ""), ("test-provider", ""), ("", "gpt-5.5")] {
+    for (provider, model, reason) in [
+        ("", "", "PI_PROVIDER_REQUIRED"),
+        ("test-provider", "", "PI_MODEL_REQUIRED"),
+        ("", "gpt-5.5", "PI_PROVIDER_REQUIRED"),
+    ] {
         let partial = kinana_core::PiSettings {
             enabled: true,
             provider: provider.into(),
             model: model.into(),
             ..Default::default()
         };
-        assert_eq!(
-            save("auto", Some(partial)).unwrap_err().code,
-            "INVALID_PI_SETTINGS",
-            "{provider:?} {model:?}"
-        );
+        let invalid = save("auto", Some(partial)).unwrap_err();
+        assert_eq!(invalid.code, "INVALID_PI_SETTINGS");
+        assert_eq!(invalid.reason_code, reason, "{provider:?} {model:?}");
     }
     assert!(!fs::read_to_string(&path)?.contains("classification_pi"));
     let pi = kinana_core::PiSettings {

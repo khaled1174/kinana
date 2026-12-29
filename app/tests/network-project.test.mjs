@@ -4,7 +4,7 @@
 // read in both languages.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultMode, needsConsent, linkWarning} from '../src/lib/network-project.ts';
+import {activationMode, followProjectJob, needsConsent, linkWarning, projectCloseAction} from '../src/lib/network-project.ts';
 import {reasonText, errorDetail} from '../src/reasons.ts';
 import {projectMessages} from '../src/project-i18n.ts';
 
@@ -12,11 +12,11 @@ const local={project:'/Users/owner/p',network:false,volume:null,consented:false,
 const share={project:'/Volumes/share/p',network:true,volume:'smbfs',consented:false,changed:false,dry_run:false};
 const consented={...share,consented:true};
 
-test('copy is the default mode on a network project, link elsewhere and before the status loads', () => {
-  assert.equal(defaultMode(null), 'link');
-  assert.equal(defaultMode(local), 'link');
-  assert.equal(defaultMode(share), 'copy');
-  assert.equal(defaultMode(consented), 'copy');
+test('link is the default only after a local project and vault are confirmed', () => {
+  assert.equal(activationMode(local), 'link');
+  assert.equal(activationMode(share), 'copy');
+  assert.equal(activationMode(consented), 'copy');
+  assert.equal(activationMode({...local, vault_copy_only:true}), 'copy');
 });
 
 test('the consent panel shows for a network project without consent, or when the engine asks for it', () => {
@@ -61,4 +61,93 @@ test('every network text exists in Arabic and English', () => {
     assert.ok(projectMessages.en[key], `en ${key}`);
     assert.match(projectMessages.ar[key], /[؀-ۿ]/, `ar ${key}`);
   }
+});
+
+test('a delayed network check cannot switch a copy preview to link after consent', () => {
+  assert.equal(activationMode(null), 'copy');
+  assert.equal(activationMode(consented), 'copy');
+});
+
+test('an explicit mode survives lookup and consent unless the vault requires copying', () => {
+  assert.equal(activationMode(null, 'link'), 'link');
+  assert.equal(activationMode(consented, 'link'), 'link');
+  assert.equal(activationMode(local, 'copy'), 'copy');
+  assert.equal(activationMode({...consented, vault_copy_only:true}, 'link'), 'copy');
+});
+
+test('closing is blocked until start responds and while the project is committing', () => {
+  assert.equal(projectCloseAction('idle'), 'close');
+  assert.equal(projectCloseAction('starting'), 'blocked');
+  assert.equal(projectCloseAction('running'), 'cancel');
+  assert.equal(projectCloseAction('committing'), 'blocked');
+});
+
+const planning = {done:false, committing:false, error:null};
+const committed = {done:true, committing:true, error:null};
+const cancelled = {done:true, committing:false, error:{code:'PROJECT_CANCELLED'}};
+const failed = {done:true, committing:false, error:{code:'IO_ERROR'}};
+
+for (const outcome of [committed, cancelled, failed]) {
+  test(`a cancel racing the project result follows the actual outcome ${outcome.error?.code??'success'}`, async () => {
+    let status = planning;
+    const calls = [];
+    const result = await followProjectJob({
+      status: async () => { calls.push('status'); return status; },
+      cancel: async (clearFinished = true) => {
+        calls.push(clearFinished?'clear':'cancel');
+        if (!clearFinished) status = outcome;
+        return outcome===cancelled || clearFinished;
+      },
+    }, {
+      active: () => true,
+      cancelRequested: () => true,
+      onCommitting: () => {},
+      onCancelError: assert.fail,
+      wait: async () => {},
+    });
+    assert.equal(result, outcome);
+    assert.deepEqual(calls, ['status', 'cancel', 'status', 'clear']);
+  });
+}
+
+test('a request to close during publication still follows the job to its result', async () => {
+  let status = {...planning, committing:true};
+  const calls = [];
+  const result = await followProjectJob({
+    status: async () => status,
+    cancel: async (clearFinished = true) => {calls.push(clearFinished); return true;},
+  }, {
+    active: () => true,
+    cancelRequested: () => true,
+    onCommitting: committing => assert.equal(committing, true),
+    onCancelError: assert.fail,
+    wait: async () => {status = committed;},
+  });
+  assert.equal(result, committed);
+  assert.deepEqual(calls, [true]);
+});
+
+test('a failed cancel waits for a new user request and the second attempt can succeed', async () => {
+  const calls = [];
+  let requested = true;
+  let polls = 0;
+  const result = await followProjectJob({
+    status: async () => ++polls === 5 ? cancelled : planning,
+    cancel: async (clearFinished = true) => {
+      calls.push([polls, clearFinished]);
+      if (polls === 1) throw new Error('busy');
+      return true;
+    },
+  }, {
+    active: () => true,
+    cancelRequested: () => requested,
+    onCommitting: () => {},
+    onCancelError: error => {
+      assert.equal(error.message, 'busy');
+      requested = false;
+    },
+    wait: async () => { if (polls === 2) requested = true; },
+  });
+  assert.equal(result, cancelled);
+  assert.deepEqual(calls, [[1, false], [3, false], [5, true]]);
 });

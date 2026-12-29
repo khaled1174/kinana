@@ -4,20 +4,20 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.11.0 beta](https://img.shields.io/badge/version-0.11.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta)
+[![Version 0.12.0 beta](https://img.shields.io/badge/version-0.12.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.11.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.12.0-beta.md)
 
-[Download 0.11 beta](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta) · [Quick start](#quick-start) · [Documentation](#documentation) · [Known issues](#known-issues)
+[Download 0.12 beta](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta) · [Quick start](#quick-start) · [Documentation](#documentation) · [Known issues](#known-issues)
 
 ## What is Kinana?
 
-Skills tend to pile up across agent folders and project repositories. Kinana brings the ones you choose into a personal vault on your Mac. Scan and audit them in one place, classify them for easier browsing, and activate only the skills a project needs. The name *Kinana* means “quiver.”
+Skills tend to pile up across agent folders and project repositories. Kinana brings the ones you choose into a personal vault on your Mac or an SMB share you choose. Scan and audit them in one place, classify them for easier browsing, and activate only the skills a project needs. The name *Kinana* means “quiver.”
 
 ## Latest updates
 
-**Kinana 0.11 beta:** Install skills from a GitHub repository, folder, or `SKILL.md` link. Preview the contents, review the security findings, and choose what to import into your vault. [Read the release notes](RELEASE_NOTES_0.11.0-beta.md).
+**Kinana 0.12 beta** adds vaults on SMB shares. Keep your skills and Git history on the share, activate copies in projects, and continue using those copies when the vault is disconnected. [Read the release notes](RELEASE_NOTES_0.12.0-beta.md).
 
 **English documentation:** The installation and migration guides, product specification, and CLI JSON contract are now available in English. [Browse the documentation](#documentation).
 
@@ -29,7 +29,8 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 - **Classify with your local agent.** Use Claude Code or opt in to experimental Pi support. Review the model and estimated input before confirming a run. Offline keyword classification is also available.
 - **Approve descriptions.** Every suggested description waits for your review by default. If you turn automatic approval on in **Settings**, a description is approved only when every new sentence is copied word for word from the skill. High-risk proposals wait for you. You can approve selected proposals together.
 - **Activate by project.** Link skills to the vault or copy them into a project. Save sets as bundles and reuse them across projects. Approve high-risk activations in the app.
-- **Projects on network disks.** Activate, update and remove skills in a project on a network disk (SMB, NFS, AFP or WebDAV) after you consent for that project. **Copy** is the default there. The vault stays on your Mac.
+- **Projects on network disks.** Activate, update and remove skills in a project on a network disk (SMB, NFS, AFP or WebDAV) after you consent for that project. **Copy** is the default there. Project consent is separate from your choice of vault.
+- **Use an SMB vault.** Select an empty folder on a mounted SMB share. Kinana keeps the skills and Git history in an APFS disk image and the search index on your Mac. One Mac can open the vault at a time.
 - **Use the optional router.** Ask Claude Code or Codex for suggestions from the vault and approve activation when you need it.
 - **Check skill health.** See which agents can load each skill, its `evals.json` tests (listed, never run), and failure reports an agent sent with `kinana report` after you turned skill health on for a project (experimental, off by default).
 - **Suggest an improvement.** From a skill's health section, ask your local agent for a small edit of `SKILL.md` or its description, backed by your failure reports or by rules that fire on the skill. Kinana checks the evidence and runs the security audit before and after the edit. Nothing is written until you approve it, and you can revert it later.
@@ -70,7 +71,7 @@ flowchart LR
         direction TB
         Content["Untrusted skill content"] --> Audit["Inspect without executing"]
         Audit --> Levels["Clean / Needs review / High risk"]
-        Levels --> Offline["No network or telemetry"]
+        Levels --> Offline["Local processing, no telemetry"]
     end
     subgraph Agent["Optional agent classification"]
         direction TB
@@ -101,7 +102,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.11.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.11.0-beta), download `Kinana-0.11.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.12.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta), download `Kinana-0.12.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -132,7 +133,7 @@ Codex and the Cursor editor share the project’s `.agents/skills/` directory. B
 | [Migration](docs/migration.md) | Moving from Skills Box to Kinana, recovery, and index compatibility. |
 | [Product specification](docs/SPEC.md) | Workflows, security rules, and product behavior. |
 | [CLI JSON contract](docs/cli-json.md) | Commands, output schemas, and error codes. |
-| [0.11 beta release notes](RELEASE_NOTES_0.11.0-beta.md) | Changes in this release and cumulative known issues. |
+| [0.12 beta release notes](RELEASE_NOTES_0.12.0-beta.md) | Changes in this release and cumulative known issues. |
 
 ## CLI
 
@@ -148,11 +149,20 @@ KINANA=/Applications/Kinana.app/Contents/MacOS/kinana
 
 ## Privacy
 
-Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` by default. The audit, search, and keyword classifier run without a network connection. If you approve agent classification, the locally installed Claude Code or Pi uses your existing account or provider subscription and may send skill text and classification context to that provider. Remote imports, source update checks, and Git remote operations use the destinations you choose.
+Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` by default. If you choose an SMB vault, its contents and Git history reside on that share. Audit, search and keyword classification run locally. Accessing a vault on a share requires a connection to that share. If you approve agent classification, the locally installed Claude Code or Pi uses your existing account or provider subscription and may send skill text and classification context to that provider. Remote imports, source update checks, and Git remote operations use the destinations you choose.
 
 ## Known issues
 
-### Install from a GitHub link (new in 0.11)
+### Network vaults and projects
+
+- Only one Mac can open an SMB vault at a time. Close Kinana and finish any CLI previews before switching Macs. A failed detach can leave the vault locked. Reconnect from the original Mac first.
+- Use an empty folder for a new SMB vault. Kinana cannot use a plain vault directory on a network drive directly. You can import its skills into a new vault.
+- Skills from SMB vaults use copy mode. Linking and adopting existing project copies are unavailable for these vaults.
+- An exact clone of a disk image retains its volume ID. Kinana can treat that clone as the original vault. Keep backup images separate from active vaults.
+- Testing of the latest lock and mount changes used local simulations. The two-account workflow on a live SMB share remains unverified.
+- While Kinana is checking a project's location, the activation dialog defaults to copying. Check the preview if you prefer a link to a local vault.
+
+### Install from a GitHub link
 
 - **A skill installed from a commit link never shows an update in the app.** Links to one commit (`tree/<commit>`, and GitHub's "Copy permalink" form) are saved as pinned to that commit, so a source update check always finds the skill unchanged. Only the CLI (`kinana update <id> --ref <ref>`) can change what the skill follows.
 - **The limits count the whole repository**, even for a link to one folder. A small skill in a very large repository is refused.
@@ -184,21 +194,20 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
   - A fence followed by placeholders and `!` in the middle of a line (```` text ```$1! ````) is not flagged, while ```` text ```! ```` is.
   - ```` ``$1! ```` at the start of a line becomes ```` ```! ```` when `$1` is a backtick.
   - A `~~~` fence followed by placeholders and `!` is not flagged.
-- **Older versions with a vault from 0.11:**
+- **Older versions with a vault from 0.11 or 0.12**
   - 0.8 and 0.9 do not know dynamic_context. Their `refresh-audit` offers to lower a skill it flags from **risky** to **clean**.
   - 0.10 uses the rules of version 7. Its `refresh-audit` offers to raise a skill with `` `$1! `` back to **risky**.
 
-  If you accept in an older version, 0.11 checks the skill again.
+  If you accept in an older version, Kinana 0.11 and 0.12 check the skill again.
 - **Suggest an improvement was tested with a live model on three synthetic skills only**, in 0.9 and again in 0.10. The size estimate is preliminary. It is calibrated on the three calls of 0.9, which did not include the list of file names that 0.10 sends.
 - 0.7 and 0.8 ignore approved improvements. If either rebuilds the vault, the skill is built without the edit until 0.9 or later builds it again.
-- A vault on a network disk is not supported.
 - On a network disk, a lost connection in the middle of a write was simulated, not tested on a real disk.
 - The skill health line for Claude Code is experimental, and its live acceptance test has not run yet.
 - If Claude replies that an input is too long, Kinana can show it as a used-up usage limit, which stops the batch. A fix needs real Claude Code error messages.
 - The quote check reads only the copied sentence. A restriction or a condition in another sentence of the skill, for example "Only when the user asks." just above it, does not stop the automatic approval and gives no hint. This is one reason automatic approval is off by default. Use the **Approved automatically, not reviewed** filter if you turn it on.
-- Windows is not part of this release. Kinana 0.11 is for Apple Silicon Macs only.
+- Windows is not part of this release. Kinana 0.12 is for Apple Silicon Macs only.
 
-[Full 0.11.0 beta release notes](RELEASE_NOTES_0.11.0-beta.md)
+[Full 0.12.0 beta release notes](RELEASE_NOTES_0.12.0-beta.md)
 
 ## Roadmap
 

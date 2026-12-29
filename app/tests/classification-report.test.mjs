@@ -149,10 +149,10 @@ test('xr hole 63: a run that cleared a skip record reloads the open panel', asyn
 // through Pi at once. The window names Pi from then on, never the `auto`
 // order of its preview, and starts by itself once that preview is loaded.
 test('a resume approved for Pi names Pi and starts without a second confirmation', () => {
- assert.equal(windowAgent('auto','pc3.x'),'pi');
- assert.equal(windowAgent('auto',undefined),'auto');
- assert.equal(windowAgent('claude',undefined),'claude');
- assert.equal(windowAgent(undefined,'pc3.x'),undefined);
+ assert.equal(windowAgent('auto',true),'pi');
+ assert.equal(windowAgent('auto',false),'auto');
+ assert.equal(windowAgent('claude',false),'claude');
+ assert.equal(windowAgent(undefined,true),'pi');
  const ready={approved:true,preview:true,loading:false,running:false};
  assert.equal(piResumeStarts(ready),true);
  for(const not of [{approved:false},{preview:false},{loading:true},{running:true}])

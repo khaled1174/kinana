@@ -158,7 +158,9 @@ fn stale_copies(vault: &Vault, id: &str, registered: &[PathBuf]) -> Vec<StaleCop
     let Ok(root) = index::validate_path(&vault.root) else {
         return Vec::new();
     };
-    let vault = Vault::new(root.clone(), vault.index_path.clone());
+    let mut normalized = vault.clone();
+    normalized.root = root;
+    let vault = &normalized;
     let mut stale = Vec::new();
     for project in registered {
         let Ok(project) = index::validate_path(project) else {
@@ -167,7 +169,7 @@ fn stale_copies(vault: &Vault, id: &str, registered: &[PathBuf]) -> Vec<StaleCop
         let Ok(Some(lock)) = lockfile::read(&project) else {
             continue;
         };
-        if lockfile::validate_for_vault(&project, &root, &lock).is_err() {
+        if lockfile::validate_for_connected_vault(&project, vault, &lock).is_err() {
             continue;
         }
         for skill in lock
@@ -175,7 +177,7 @@ fn stale_copies(vault: &Vault, id: &str, registered: &[PathBuf]) -> Vec<StaleCop
             .iter()
             .filter(|skill| skill.id == id && skill.mode == "copy")
         {
-            let observed = crate::status::inspect(&vault, &project, skill);
+            let observed = crate::status::inspect(vault, &project, skill);
             if observed.is_ok_and(|item| item.state == "stale") {
                 stale.push(StaleCopy {
                     project: project.clone(),

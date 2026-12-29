@@ -35,7 +35,13 @@ pub fn write_path(project: &Path) -> Result<PathBuf> {
     }
     Ok(selected)
 }
-const TOP: &[&str] = &["vault", "restoration", "bundle", "active"];
+const TOP: &[&str] = &[
+    "vault",
+    "vault_volume_uuid",
+    "restoration",
+    "bundle",
+    "active",
+];
 const MEMBER: &[&str] = &[
     "id",
     "agent",
@@ -136,7 +142,32 @@ pub fn read(project: &Path) -> Result<Option<ProjectLock>> {
 }
 
 pub fn validate(lock: &ProjectLock) -> Result<()> {
-    vault_path(&lock.vault)?;
+    validate_with_path_reference(lock, false)
+}
+
+fn validate_with_path_reference(lock: &ProjectLock, path_is_reference: bool) -> Result<()> {
+    if let Some(uuid) = &lock.vault_volume_uuid
+        && !crate::network_vault::valid_volume_uuid(uuid)
+    {
+        return Err(invalid("Invalid APFS volume UUID in project lock"));
+    }
+    let path_is_reference = path_is_reference || lock.vault_volume_uuid.is_some();
+    if path_is_reference {
+        // A portable lock retains its original path for display and exact
+        // restoration. The other account's directory need not be accessible.
+        if !lock.vault.is_absolute()
+            || lock
+                .vault
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(invalid(
+                "Project lock vault must be an absolute path without parent components",
+            ));
+        }
+    } else {
+        vault_path(&lock.vault)?;
+    }
     if let Some(bundle) = &lock.bundle {
         crate::vault::validate_id(bundle)
             .map_err(|_| invalid("Unsafe bundle name in project lock"))?;
@@ -168,6 +199,11 @@ pub fn validate(lock: &ProjectLock) -> Result<()> {
                 parse(original.as_bytes()).map_err(|_| invalid("Invalid original empty lock"))?;
             if restoration.created_lock
                 || original.vault != lock.vault
+                || original.vault_volume_uuid.as_deref().is_some_and(|uuid| {
+                    lock.vault_volume_uuid
+                        .as_deref()
+                        .is_none_or(|parent| !parent.eq_ignore_ascii_case(uuid))
+                })
                 || !original.active.is_empty()
                 || original.restoration.is_some()
             {
@@ -175,7 +211,7 @@ pub fn validate(lock: &ProjectLock) -> Result<()> {
                     "Original lock must be empty and belong to the same vault",
                 ));
             }
-            validate(&original)?;
+            validate_with_path_reference(&original, path_is_reference)?;
         }
     }
     let mut targets: BTreeMap<(&str, &str), &LockedSkill> = BTreeMap::new();
@@ -205,18 +241,52 @@ pub fn validate(lock: &ProjectLock) -> Result<()> {
 }
 
 pub fn validate_for_vault(project: &Path, expected_vault: &Path, lock: &ProjectLock) -> Result<()> {
-    project_directory(project)?;
+    validate_owner_and_targets(project, expected_vault, None, lock)
+}
+
+pub(crate) fn validate_for_connected_vault(
+    project: &Path,
+    vault: &crate::vault::Vault,
+    lock: &ProjectLock,
+) -> Result<()> {
+    let root = index::validate_path(&vault.root)?;
+    validate_owner_and_targets(project, &root, vault.volume_uuid(), lock)
+}
+
+fn validate_owner_and_targets(
+    project: &Path,
+    root: &Path,
+    volume_uuid: Option<&str>,
+    lock: &ProjectLock,
+) -> Result<()> {
     validate(lock)?;
-    if vault_path(expected_vault)? != vault_path(&lock.vault)? {
+    let belongs = match &lock.vault_volume_uuid {
+        Some(recorded) => volume_uuid.is_some_and(|uuid| uuid.eq_ignore_ascii_case(recorded)),
+        None => vault_path(root)? == vault_path(&lock.vault)?,
+    };
+    if !belongs {
         return Err(Error::decision(
             "FOREIGN_PROJECT_LOCK",
             "Project lock belongs to a different vault",
         ));
     }
+    validate_project_targets(project, lock)
+}
+
+pub(crate) fn validate_project_targets(project: &Path, lock: &ProjectLock) -> Result<()> {
+    project_directory(project)?;
     for skill in &lock.active {
         target_path(project, skill)?;
     }
     Ok(())
+}
+
+/// Called only after validating the lock for this vault. Keep the recorded
+/// path so the legacy original lock, if present, can be restored byte for byte.
+pub(crate) fn bind_to_volume(vault: &crate::vault::Vault, lock: &mut ProjectLock) {
+    if lock.vault_volume_uuid.is_none() {
+        lock.vault_volume_uuid = vault.volume_uuid().map(str::to_owned);
+    }
 }
 
 /// Compute the fixed agent/name destination. Existing parent links are refused;

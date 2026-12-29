@@ -58,6 +58,7 @@ impl Health {
                 .map(|path| ProjectRegistration {
                     path: path.clone(),
                     vault: self.s.vault.clone(),
+                    vault_volume_uuid: None,
                 })
                 .collect(),
         };

@@ -332,6 +332,7 @@ fn global_codex_names_foreign_locks_and_foreign_registry_are_preserved() {
         toml::to_string(&kinana_core::ProjectLock {
             restoration: None,
             vault: foreign.clone(),
+            vault_volume_uuid: None,
             bundle: None,
             active: vec![],
         })
@@ -352,6 +353,7 @@ fn global_codex_names_foreign_locks_and_foreign_registry_are_preserved() {
         projects: vec![kinana_core::ProjectRegistration {
             path: p2.clone(),
             vault: foreign,
+            vault_volume_uuid: None,
         }],
     };
     fs::write(

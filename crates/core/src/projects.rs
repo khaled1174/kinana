@@ -78,7 +78,7 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
     let registered = project_registry::read(vault)?
         .projects
         .into_iter()
-        .filter(|p| p.vault == root)
+        .filter(|p| project_registry::belongs_to(vault, &root, p))
         .map(|p| p.path)
         .collect::<BTreeSet<_>>();
     let mut paths = registered.clone();

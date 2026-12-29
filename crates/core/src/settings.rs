@@ -108,6 +108,9 @@ pub fn vault_location_warning_codes(home: &Path, path: &Path) -> Result<Vec<Stri
             codes.push(code.into());
         }
     }
+    if index::validate_path(&normalized).is_ok() && crate::network_vault::supported(&normalized) {
+        codes.push("NETWORK_VAULT_STORAGE".into());
+    }
     if [
         "Library/Mobile Documents",
         "Library/CloudStorage/iCloud Drive",
@@ -181,8 +184,8 @@ pub fn read(vault: &Vault, home: &Path) -> Result<Snapshot> {
     backups.sort();
     Ok(Snapshot {
         migration_required: crate::state::directory(home)? == crate::state::legacy(home),
-        vault_location_codes: vault_location_warning_codes(home, &vault.root)?,
-        vault: vault.root.clone(),
+        vault_location_codes: vault_location_warning_codes(home, vault.location())?,
+        vault: vault.location().to_path_buf(),
         index: vault.index_path.clone(),
         home: home.into(),
         preferences: crate::state::directory(home)?.join("desktop.toml"),
@@ -686,9 +689,16 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
         }
         _ => vault.clone(),
     };
-    let change = |path: PathBuf, reason: &str| Change {
-        path,
-        reason_code: reason.into(),
+    let change = |path: PathBuf, reason: &str| {
+        let path = if target.location() != target.root && path.starts_with(&target.root) {
+            crate::network_vault::image(target.location())
+        } else {
+            path
+        };
+        Change {
+            path,
+            reason_code: reason.into(),
+        }
     };
     if matches!(
         action,
@@ -708,7 +718,12 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
                 .push(change(preferences_path(home), "SELECT_DEFAULT_VAULT"));
         }
         Action::SelectVault { .. } => {
-            crate::catalog::list(&target, &Default::default())?;
+            if crate::network_vault::supported(&target.root) {
+                crate::network_vault::inspect(&target.root, false)?;
+            } else {
+                crate::volumes::refuse_network(&target.root)?;
+                crate::catalog::list(&target, &Default::default())?;
+            }
             plan.changes
                 .push(change(preferences_path(home), "SELECT_DEFAULT_VAULT"));
         }
@@ -802,7 +817,8 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
                 != Some(preferences_bytes(home, &target.root)?.as_slice())
         }
         Action::Initialize { .. } => {
-            !target.root.join("box.toml").exists()
+            (crate::network_vault::supported(&target.root)
+                || !target.root.join("box.toml").exists())
                 || !target.index_path.exists()
                 || fs::read(preferences_path(home)).ok().as_deref()
                     != Some(preferences_bytes(home, &target.root)?.as_slice())
@@ -839,7 +855,10 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
             Err(e) => return Err(e.into()),
         }
     }
-    if matches!(action, Action::Initialize { .. }) {
+    if matches!(
+        action,
+        Action::Initialize { .. } | Action::SelectVault { .. }
+    ) {
         // Bind the volume the vault would be created on: the identity of
         // the nearest existing ancestor. A replaced or unmounted target
         // directory changes it even when the same files are missing.
@@ -858,6 +877,16 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => break,
                 Err(e) => return Err(e.into()),
             }
+        }
+        if crate::network_vault::supported(&target.root) {
+            let info = index::validate_path(
+                &crate::network_vault::image(&target.root).join("Info.plist"),
+            )?;
+            match fs::read(info) {
+                Ok(bytes) => hash.update(&bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => &mut hash,
+                Err(error) => return Err(error.into()),
+            };
         }
     }
     if matches!(action, Action::RefreshAudit) {
@@ -1056,7 +1085,7 @@ pub fn apply_controlled(
     };
     if !plan.changed {
         return Ok(Applied {
-            vault: target.root,
+            vault: target.location().to_path_buf(),
             committed: false,
             changed: false,
         });
@@ -1066,6 +1095,9 @@ pub fn apply_controlled(
         Action::Initialize { .. } | Action::SelectVault { .. } => {
             if matches!(action, Action::Initialize { .. }) {
                 target.init(false)?;
+            } else if crate::network_vault::supported(&target.root) {
+                let connected = target.connected()?;
+                crate::catalog::list(&connected, &Default::default())?;
             }
             let mut write = SettingsWrite::publish(
                 preferences_path(home),
@@ -1105,7 +1137,7 @@ pub fn apply_controlled(
     let committed = matches!(action, Action::Save { .. } | Action::RefreshAudit)
         && gitlog::head(&target.root).ok() != head_before;
     Ok(Applied {
-        vault: target.root,
+        vault: target.location().to_path_buf(),
         committed,
         changed: true,
     })

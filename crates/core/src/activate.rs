@@ -3,9 +3,9 @@ use crate::activation_transaction::{
     self as transaction, ActivationTransaction, Data, PlannedWrite, Snapshot,
 };
 use crate::{
-    ActivateOptions, ActivationItem, ActivationReport, Error, LockedSkill, ProjectLock,
-    ProjectRegistration, Result, activation_risk, agents, build, bundles, edit, frontmatter, index,
-    lockfile, project_registry, vault::Vault,
+    ActivateOptions, ActivationItem, ActivationReport, Error, LockedSkill, ProjectLock, Result,
+    activation_risk, agents, build, bundles, edit, frontmatter, index, lockfile, project_registry,
+    vault::Vault,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +44,13 @@ pub fn default_mode(project: &Path) -> &'static str {
 
 /// The warning of a link in a project on a network volume.
 pub const NETWORK_LINK_WARNING: &str = "This project is on a network volume: a linked skill points to the vault on this Mac, so it is broken from any other machine and from the server itself. Use --mode copy to keep a copy in the project.";
+
+pub(crate) fn network_vault_copy_required() -> Error {
+    Error::decision(
+        "NETWORK_VAULT_COPY_REQUIRED",
+        "Choose copy mode for a network vault so the project can still use its skills when the vault is disconnected.",
+    )
+}
 
 pub fn activate(vault: &Vault, options: &ActivateOptions) -> Result<ActivationReport> {
     activate_cli(vault, options, None, false)
@@ -86,6 +93,9 @@ pub fn activate_cli(
 /// reads it), so a risky activation is refused before any write. Any other
 /// problem is left to the activation itself, which reports it as before.
 pub fn refuse_risk_before_index(vault: &Vault, options: &ActivateOptions) -> Result<()> {
+    if vault.is_network_vault() && options.mode == "link" {
+        return Err(network_vault_copy_required());
+    }
     match plan(
         vault,
         options,
@@ -177,7 +187,12 @@ pub(crate) fn execute(vault: &Vault, mut plan: Plan, dry_run: bool) -> Result<Ac
         })
         .transpose()?;
     if let Some(database) = &database {
-        index::write_project_cache(database, &plan.report.project, &plan.report.lock)?;
+        index::write_project_cache(
+            database,
+            &index::validate_path(&vault.root)?,
+            &plan.report.project,
+            &plan.report.lock,
+        )?;
     }
     let check_private_stage = |target: &Path, stage: &Path| {
         if plan.risky_project_targets.contains(target)
@@ -229,6 +244,9 @@ fn plan(
     pairs: Option<&BTreeSet<(String, String)>>,
     read: index::IndexRead,
 ) -> Result<Plan> {
+    if vault.is_network_vault() && options.mode == "link" {
+        return Err(network_vault_copy_required());
+    }
     if options.selections.is_empty()
         || !matches!(options.mode.as_str(), "link" | "copy")
         || !matches!(
@@ -261,8 +279,8 @@ fn plan(
             "Choose a project outside the vault and global skill directories",
         ));
     }
-    // 0.8 phase 1: the vault stays on this Mac's disk; a project on a
-    // network volume needs the user's consent (`network_projects`).
+    // The effective vault filesystem needs local filesystem semantics.
+    // A project on a network volume separately needs its user's consent.
     crate::volumes::refuse_network(&root)?;
     let network = crate::network_projects::gate(vault, &project, options.accept_network)?;
     vault.config()?;
@@ -278,7 +296,7 @@ fn plan(
     let lock_before = Snapshot::read(&lock_path)?;
     let old_lock = lockfile::read(&project)?;
     if let Some(lock) = &old_lock {
-        lockfile::validate_for_vault(&project, &root, lock)?;
+        lockfile::validate_for_connected_vault(&project, vault, lock)?;
     }
     if !transaction::matches(&lock_path, lock_before.as_ref())? {
         return Err(conflict("Project lock changed during preflight"));
@@ -286,9 +304,11 @@ fn plan(
     let mut lock = old_lock.clone().unwrap_or_else(|| ProjectLock {
         restoration: None,
         vault: root.clone(),
+        vault_volume_uuid: None,
         bundle: None,
         active: Vec::new(),
     });
+    lockfile::bind_to_volume(vault, &mut lock);
     if lock.restoration.is_none() {
         lock.restoration = Some(crate::ProjectRestoration {
             created_lock: old_lock.is_none(),
@@ -795,7 +815,7 @@ fn plan(
     }
     lock.active
         .sort_by(|left, right| (&left.id, &left.agent).cmp(&(&right.id, &right.agent)));
-    lockfile::validate_for_vault(&project, &root, &lock)?;
+    lockfile::validate_for_connected_vault(&project, vault, &lock)?;
     let stage_parent =
         project.join(agents::project_skills(&items[0].agent).expect("selected agent"));
     let missing_parent = items
@@ -817,35 +837,25 @@ fn plan(
     if !transaction::matches(&registry_path, registry_before.as_ref())? {
         return Err(conflict("Project registry changed during preflight"));
     }
-    match registry.projects.iter().find(|entry| entry.path == project) {
-        Some(entry) if entry.vault != root => {
-            return Err(Error::decision(
-                "PROJECT_VAULT_CONFLICT",
-                "Project registry belongs to another vault",
-            ));
-        }
-        Some(_) => observations.push((registry_path, registry_before)),
-        None => {
-            registry.projects.push(ProjectRegistration {
-                path: project.clone(),
-                vault: root.clone(),
-            });
-            let data = project_registry::encode_added(
-                &registry,
-                registry_before.as_ref().and_then(Snapshot::bytes),
-            )?;
-            writes.push(PlannedWrite {
-                stage_parent: registry_path.parent().expect("registry parent").into(),
-                target: registry_path,
-                before: registry_before,
-                data: Data::File(data),
-            });
-        }
+    let (_, registry_changed) = project_registry::register(&mut registry, vault, &root, &project)?;
+    if registry_changed {
+        let data = project_registry::encode_added(
+            &registry,
+            registry_before.as_ref().and_then(Snapshot::bytes),
+        )?;
+        writes.push(PlannedWrite {
+            stage_parent: registry_path.parent().expect("registry parent").into(),
+            target: registry_path,
+            before: registry_before,
+            data: Data::File(data),
+        });
+    } else {
+        observations.push((registry_path, registry_before));
     }
     // `use` reads the file on disk (`IndexRead::Disk`); only an unconfirmed
     // `adopt` preview, which used to build the index first, reads it as built.
     let connection = index::activation_reader(vault, read)?;
-    let index_changed = !index::project_cache_matches(&connection, &project, &lock)?;
+    let index_changed = !index::project_cache_matches(&connection, &root, &project, &lock)?;
     let mut anchors = BTreeMap::new();
     for path in [&project, &root, &dist, &vault.index_path] {
         if let Ok(metadata) = fs::symlink_metadata(path) {

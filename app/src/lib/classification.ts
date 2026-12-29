@@ -36,11 +36,11 @@ export function itemReason(item: ReportItem, outcome: Outcome): string | undefin
 /**
  * 02 (owner, 2026-12-02): «وافق وصنّف عبر Pi» after PI_CONFIRMATION_REQUIRED
  * resumes the remaining skills through Pi alone (core `pi_resume`; the
- * window sends a Pi confirmation only from that box). From then on the
- * window names Pi, not the `auto` order of the preview it reloads.
+ * window sends a Pi confirmation only from that box). The window names
+ * Pi throughout the resume, including while renewing consent.
  */
-export function windowAgent(previewAgent: string | undefined, piToken: string | undefined): string | undefined {
-  return previewAgent === "auto" && piToken ? "pi" : previewAgent;
+export function windowAgent(previewAgent: string | undefined, piResume: boolean): string | undefined {
+  return piResume ? "pi" : previewAgent;
 }
 
 /** The approved resume starts by itself once its preview is loaded: the

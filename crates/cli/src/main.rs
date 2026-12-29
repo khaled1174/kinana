@@ -48,9 +48,14 @@ fn main() -> ExitCode {
 }
 
 /// `use --mode`, or without it the default for the project (0.8 phase 1).
-fn use_mode(mode: &Option<String>, project: &std::path::Path) -> String {
-    mode.clone()
-        .unwrap_or_else(|| kinana_core::activate::default_mode(project).into())
+fn use_mode(vault: &Vault, mode: &Option<String>, project: &std::path::Path) -> String {
+    mode.clone().unwrap_or_else(|| {
+        if vault.is_network_vault() {
+            "copy".into()
+        } else {
+            kinana_core::activate::default_mode(project).into()
+        }
+    })
 }
 
 /// `--accept-network-project` on a command that writes records the consent
@@ -63,11 +68,15 @@ fn accept_network(
     project: &std::path::Path,
     accept: bool,
     preview: bool,
-) -> Result<()> {
-    if accept && !preview {
-        kinana_core::network_projects::set(vault, project, true, false)?;
+) -> Option<String> {
+    if !accept || preview {
+        return None;
     }
-    Ok(())
+    kinana_core::network_projects::set(vault, project, true, false)
+        .err()
+        .map(|error| {
+            format!("Project command completed, but network consent could not be saved: {error}")
+        })
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -219,7 +228,14 @@ fn run(args: &Args) -> Result<u8> {
         .or(init_path)
         .map(Ok)
         .unwrap_or_else(|| kinana_core::settings::preferred_vault(&home))?;
-    let vault = Vault::new(root, kinana_core::state::index_path(&home)?);
+    let index = kinana_core::state::index_path(&home)?;
+    let vault = if matches!(args.command, Commands::Init { .. }) {
+        Vault::new(root, index)
+    } else if args.dry_run {
+        Vault::connect_preview(root, index)?
+    } else {
+        Vault::connect(root, index)?
+    };
     let read_only = match &args.command {
         Commands::List { .. }
         | Commands::Show { .. }
@@ -262,6 +278,31 @@ fn run(args: &Args) -> Result<u8> {
     if !read_only && !args.dry_run {
         kinana_core::state::require_writable(&vault.index_path)?;
     }
+    // Validate the consent record before any writes. The command may use
+    // this one-time consent, but only saves it after the operation succeeds.
+    if !args.dry_run {
+        match &args.command {
+            Commands::Use {
+                project,
+                accept_network_project: true,
+                ..
+            }
+            | Commands::Unuse {
+                project,
+                accept_network_project: true,
+                ..
+            }
+            | Commands::Adopt {
+                project,
+                accept_network_project: true,
+                yes: true,
+                ..
+            } => {
+                kinana_core::network_projects::status(&vault, project)?;
+            }
+            _ => {}
+        }
+    }
     // After an upgrade from the 0.1.0 beta this version's index does not exist
     // yet; that version's file is left as it is. Only a command that writes
     // builds it first (`builds_index`); `--dry-run` writes nothing, so it
@@ -287,7 +328,7 @@ fn run(args: &Args) -> Result<u8> {
                     project: project.clone(),
                     home: home.clone(),
                     agent: agent.clone(),
-                    mode: use_mode(mode, project),
+                    mode: use_mode(&vault, mode, project),
                     include_secondary: include_secondary.clone(),
                     dry_run: false,
                     accept_network: *accept_network_project,
@@ -499,14 +540,14 @@ fn run(args: &Args) -> Result<u8> {
             confirm,
             accept_network_project,
         } => {
-            let report = kinana_core::activate::activate_cli(
+            let mut report = kinana_core::activate::activate_cli(
                 &vault,
                 &kinana_core::ActivateOptions {
                     selections: selections.clone(),
                     project: project.clone(),
                     home,
                     agent: agent.clone(),
-                    mode: use_mode(mode, project),
+                    mode: use_mode(&vault, mode, project),
                     include_secondary: include_secondary.clone(),
                     dry_run: args.dry_run,
                     accept_network: *accept_network_project,
@@ -514,7 +555,12 @@ fn run(args: &Args) -> Result<u8> {
                 confirm.as_deref(),
                 args.dry_run,
             )?;
-            accept_network(&vault, project, *accept_network_project, args.dry_run)?;
+            report.warnings.extend(accept_network(
+                &vault,
+                &report.project,
+                *accept_network_project,
+                args.dry_run,
+            ));
             let mut text = format!(
                 "{} {} activation(s) in {}",
                 if report.dry_run {
@@ -597,7 +643,7 @@ fn run(args: &Args) -> Result<u8> {
             agent,
             accept_network_project,
         } => {
-            let report = kinana_core::unuse::unuse(
+            let mut report = kinana_core::unuse::unuse(
                 &vault,
                 &kinana_core::UnuseOptions {
                     project: project.clone(),
@@ -607,7 +653,12 @@ fn run(args: &Args) -> Result<u8> {
                     accept_network: *accept_network_project,
                 },
             )?;
-            accept_network(&vault, project, *accept_network_project, args.dry_run)?;
+            report.warnings.extend(accept_network(
+                &vault,
+                &report.project,
+                *accept_network_project,
+                args.dry_run,
+            ));
             let mut text = format!(
                 "{} {} activation(s) in {}",
                 if report.dry_run {
@@ -634,7 +685,7 @@ fn run(args: &Args) -> Result<u8> {
         } => {
             // The unconfirmed preview answers as after the build it no
             // longer runs; `--dry-run` and `--yes` read the file on disk.
-            let report = kinana_core::adopt::adopt_with(
+            let mut report = kinana_core::adopt::adopt_with(
                 &vault,
                 &kinana_core::AdoptOptions {
                     project: project.clone(),
@@ -646,12 +697,19 @@ fn run(args: &Args) -> Result<u8> {
                 },
                 kinana_core::index::IndexRead::AsBuilt,
             )?;
-            accept_network(
+            let consent_warning = accept_network(
                 &vault,
                 project,
                 *accept_network_project,
                 args.dry_run || !*yes,
-            )?;
+            );
+            if let Some(warning) = &consent_warning {
+                if let Some(activation) = &mut report.activation {
+                    activation.warnings.push(warning.clone());
+                } else if args.json {
+                    let _ = output::warning(warning);
+                }
+            }
             let mut text = String::new();
             for candidate in &report.candidates {
                 text.push_str(&format!(
@@ -668,6 +726,9 @@ fn run(args: &Args) -> Result<u8> {
                 if let Some(target) = &candidate.link_to {
                     text.push_str(&format!("  Link to: {}\n", target.display()));
                 }
+            }
+            if let Some(warning) = consent_warning {
+                text.push_str(&format!("Warning: {warning}\n"));
             }
             output::emit(&report, args.json, text.trim_end())?;
         }

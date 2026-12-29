@@ -32,6 +32,7 @@ impl Temp {
         ProjectLock {
             restoration: None,
             vault: self.vault.clone(),
+            vault_volume_uuid: None,
             bundle: Some("web-app".into()),
             active: vec![
                 skill("api", "claude", "API Review"),
@@ -284,6 +285,7 @@ fn manifest_names_and_agent_prefixes_are_used_exactly_without_id_slug_substituti
     let lock = ProjectLock {
         restoration: None,
         vault: temp.vault.clone(),
+        vault_volume_uuid: None,
         bundle: None,
         active: vec![entry, second],
     };

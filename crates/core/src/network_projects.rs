@@ -108,8 +108,15 @@ pub fn set(
 ) -> Result<NetworkProjectReport> {
     let mut report = status(vault, project)?;
     report.dry_run = dry_run;
-    let recorded = consented(vault, &report.project)?;
-    if recorded == accept || (accept && !report.network) {
+    if accept && !report.network {
+        return Ok(report);
+    }
+    let recorded = if report.network {
+        report.consented
+    } else {
+        consented(vault, &report.project)?
+    };
+    if recorded == accept {
         return Ok(report);
     }
     report.changed = true;

@@ -57,7 +57,8 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const [showApproved, setShowApproved] = useState(false);
   const [approvalUndo, setApprovalUndo] = useState<"idle" | "confirming" | "busy" | "done">("idle");
   const [approvalError, setApprovalError] = useState<CoreError>();
-  // The Pi confirmation the user accepted after a PI_CONFIRMATION_REQUIRED stop.
+  // Keep the resume mode and its remaining IDs even when consent expires.
+  const [piResume, setPiResume] = useState(false);
   const [piToken, setPiToken] = useState<string>();
   // 02: set by «وافق وصنّف عبر Pi»; the resume starts once its preview loads.
   const [piApproved, setPiApproved] = useState(false);
@@ -118,7 +119,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     if (batchChoice && !agent) return;
     let active = true;
     setLoading(true);
-    void api.previewClassify(id, selectAll, agent, remaining, pending, batchChoice, piUnreviewed).then(value => {
+    void api.previewClassify(id, selectAll, piResume ? "auto" : agent, remaining, pending, batchChoice, piUnreviewed, piResume).then(value => {
       if (active) setPreview(value);
     }).catch(e => {
       if (active) setError(asError(e));
@@ -126,7 +127,22 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [id, selectAll, pending, agent, remaining, previewNonce, batchChoice, piUnreviewed]);
+  }, [id, selectAll, pending, agent, remaining, previewNonce, batchChoice, piUnreviewed, piResume]);
+
+  // Keep the resume scope, but only a fresh approval may start the new preview.
+  function refreshForConfirmation() {
+    setPiToken(undefined);
+    setPiApproved(false);
+    setPreview(undefined);
+    setPreviewNonce(n => n + 1);
+  }
+
+  function handleStartError(failure: CoreError) {
+    setError(failure);
+    if (failure.code === "PI_CONFIRMATION_CHANGED" || failure.code === "CLASSIFY_ESTIMATE_CHANGED") {
+      refreshForConfirmation();
+    }
+  }
 
   useEffect(() => {
     const id = progress?.current_id;
@@ -154,7 +170,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
           setRunning(false);
           setStopping(false);
           await api.cancelClassify();
-          if (status.error) setError(status.error);
+          if (status.error) handleStartError(status.error);
           if (status.report) {
             const finished = status.report;
             const resolved = new Set(finished.items.map(item => item.id));
@@ -185,21 +201,20 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     } catch (e) { setError(asError(e)); }
   }
   async function start() {
-    if (!preview) return;
+    if (!preview || (piResume && !piToken)) return;
     setError(undefined);
     setLoading(true);
     try {
       // The agent the preview used, so a settings change since is refused.
       await api.startClassify(id, preview.estimated_tokens, selectAll, preview.agent ?? agent, remaining, piToken, pending, batchChoice, piUnreviewed);
       setRunning(true);
-    } catch (e) { setError(asError(e)); }
+    } catch (e) { handleStartError(asError(e)); }
     finally { setLoading(false); }
   }
 
   const estimate = preview?.estimated_tokens;
   // 02 (owner, 2026-12-02): after «وافق وصنّف عبر Pi» the run is Pi's alone.
-  const shownAgent = windowAgent(preview?.agent, piToken);
-  const piResume = shownAgent === "pi" && preview?.agent === "auto";
+  const shownAgent = windowAgent(preview?.agent, piResume);
   const piDestination = preview?.agent === "pi" ? estimate?.direct_pi : preview?.pi_confirmation;
   const number = new Intl.NumberFormat(t.locale);
   const outcome = classificationOutcome(report?.items || []);
@@ -213,7 +228,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   const resets = report?.stopped?.message.match(/\(resets (.*)\)\. /)?.[1];
   // No silent keyword fallback (0.3): the user picks the next step. A named
   // agent that stopped (Claude from this button too) never becomes keywords.
-  const askAgent = error?.code === "AGENT_CODEX_UNSUPPORTED" || error?.code === "AGENT_PI_DISABLED" || error?.code === "PI_CONFIRMATION_CHANGED" || STOPS_THAT_ASK.includes(report?.stopped?.reason_code || "");
+  const askAgent = (piResume && !!error) || error?.code === "AGENT_CODEX_UNSUPPORTED" || error?.code === "AGENT_PI_DISABLED" || error?.code === "PI_CONFIRMATION_CHANGED" || STOPS_THAT_ASK.includes(report?.stopped?.reason_code || "");
   const left = report?.stopped?.remaining;
   function choose(next: BatchAgent, one?: string) {
     if (one) {
@@ -222,6 +237,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
     } else if (left?.length) {
       setRemaining(left);
     }
+    setPiResume(false);
     setPiToken(undefined);
     setPiApproved(false);
     setPiUnreviewed(undefined);
@@ -235,18 +251,22 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   // Owner, 2026-11-18: Pi runs under `auto` only after this explicit approval.
   // A stale approval (settings changed since) is dropped and asked again
   // from the current preview (review of 8d7a5a4, L4).
-  const piAsk = report?.stopped?.reason_code === "PI_CONFIRMATION_REQUIRED" ? report.pi_confirmation : error?.code === "PI_CONFIRMATION_CHANGED" ? preview?.pi_confirmation : undefined;
-  // The approval box then shows the reloaded preview's settings, never the
-  // stale ones (re-review of 40c6474, L-b).
-  useEffect(() => {
-    if (error?.code === "PI_CONFIRMATION_CHANGED" || error?.code === "CLASSIFY_ESTIMATE_CHANGED") {
-      setPiToken(undefined);
-      setPiApproved(false);
+  const piAsk = report?.stopped?.reason_code === "PI_CONFIRMATION_REQUIRED"
+    ? report.pi_confirmation
+    : piResume && !piToken && !report ? preview?.pi_confirmation : undefined;
+  function continueWithPi() {
+    if (!piAsk || loading) return;
+    if (left?.length) {
+      setRemaining(left);
       setPreview(undefined);
-      setPreviewNonce(n => n + 1);
     }
-  }, [error?.code]);
-  function continueWithPi() { if (!piAsk) return; if (left?.length) setRemaining(left); setPiToken(piAsk.token); setPiApproved(true); setError(undefined); setReport(undefined); if (left?.length) setPreview(undefined); setProgress(undefined); }
+    setPiResume(true);
+    setPiToken(piAsk.token);
+    setPiApproved(true);
+    setError(undefined);
+    setReport(undefined);
+    setProgress(undefined);
+  }
   // 02 (owner, 2026-12-02): the approval box named Pi, its provider and
   // model; approving it resumes the remaining skills through Pi at once, with
   // no second confirmation. Core refuses a confirmation that no longer
@@ -292,11 +312,11 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   function runIsolated() {
     if (!isolatedAsk) return;
     if (left?.length) setRemaining(left);
+    // Permission to run this version isolated does not approve the new Pi request.
     setPiUnreviewed(isolatedAsk.version);
-    setPreviewNonce(n => n + 1);
+    refreshForConfirmation();
     setError(undefined);
     setReport(undefined);
-    setPreview(undefined);
     setProgress(undefined);
   }
   const hasStoppedProviders = !!stoppedProviders?.length;
@@ -426,7 +446,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
       </div>}
       <DialogFooter>
         <Button variant="outline" data-testid="cancel-classify" disabled={(loading && !batchChoice) || (running && (committing || stopping))} onClick={() => void close()}>{report ? t.close : batchChoice&&!running ? (ar?"تخطَّ التصنيف":"Skip classification") : t.cancel}</Button>
-        {preview && !report && <Button data-testid="confirm-classify" disabled={loading || running || piApproved || !preview.selected} onClick={() => void start()}>{t.confirmClassify}</Button>}
+        {preview && !report && !piResume && <Button data-testid="confirm-classify" disabled={loading || running || !preview.selected} onClick={() => void start()}>{t.confirmClassify}</Button>}
       </DialogFooter>
     </DialogContent>
   </Dialog>;

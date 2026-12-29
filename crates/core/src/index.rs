@@ -632,7 +632,12 @@ impl Unbuilt {
                     .filter(|observation| observation.status == "ok")
                 {
                     if let Some(lock) = &observation.lock {
-                        write_project_cache(transaction, &observation.project, lock)?;
+                        write_project_cache(
+                            transaction,
+                            Path::new(scope),
+                            &observation.project,
+                            lock,
+                        )?;
                     }
                 }
                 Ok(())
@@ -879,12 +884,12 @@ pub(crate) fn activation_connection(path: &Path, writable: bool) -> Result<Conne
 
 pub(crate) fn project_cache_matches(
     connection: &Connection,
+    vault: &Path,
     project: &Path,
     lock: &crate::ProjectLock,
 ) -> Result<bool> {
     use rusqlite::OptionalExtension;
-    let vault = lock
-        .vault
+    let vault = vault
         .to_str()
         .ok_or_else(|| Error::new("INVALID_PATH", "Vault must be Unicode"))?;
     let project = project
@@ -921,11 +926,11 @@ pub(crate) fn project_cache_matches(
 
 pub(crate) fn write_project_cache(
     transaction: &rusqlite::Transaction<'_>,
+    vault: &Path,
     project: &Path,
     lock: &crate::ProjectLock,
 ) -> Result<()> {
-    let vault = lock
-        .vault
+    let vault = vault
         .to_str()
         .ok_or_else(|| Error::new("INVALID_PATH", "Vault must be Unicode"))?;
     let project = project
@@ -1061,7 +1066,7 @@ pub(crate) fn registered_projects_match(
     for observation in expected {
         if let Some(lock) = &observation.lock {
             expected_activations += lock.active.len();
-            if !project_cache_matches(&connection, &observation.project, lock)? {
+            if !project_cache_matches(&connection, Path::new(scope), &observation.project, lock)? {
                 return Ok(false);
             }
         }

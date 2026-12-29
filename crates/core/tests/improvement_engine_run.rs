@@ -91,6 +91,7 @@ impl Temp {
             projects: vec![ProjectRegistration {
                 path: project.clone(),
                 vault: vault.root.clone(),
+                vault_volume_uuid: None,
             }],
         };
         fs::write(

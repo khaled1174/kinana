@@ -198,6 +198,7 @@ fn improvement_live_acceptance() {
         projects: vec![ProjectRegistration {
             path: project.clone(),
             vault: vault.root.clone(),
+            vault_volume_uuid: None,
         }],
     };
     fs::write(

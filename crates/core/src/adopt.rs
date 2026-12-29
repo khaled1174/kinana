@@ -65,6 +65,9 @@ fn prepare_with(
     options: &AdoptOptions,
     read: IndexRead,
 ) -> Result<(AdoptReport, Option<activate::Plan>)> {
+    if vault.is_network_vault() {
+        return Err(activate::network_vault_copy_required());
+    }
     let normalized = Vault::new(
         crate::index::validate_path(&vault.root)?,
         crate::index::validate_path(&vault.index_path)?,

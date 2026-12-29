@@ -1778,8 +1778,42 @@ fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
         assert_eq!(code, Some(2), "{report}");
         assert_eq!(report["stopped"]["reason_code"], "PI_CONFIRMATION_REQUIRED");
         assert_eq!(report["stopped"]["remaining"], json!(["ui", "zz"]));
-        let token = report["pi_confirmation"]["token"].as_str().unwrap();
+        let confirmation = &report["pi_confirmation"];
+        assert_eq!(confirmation["model"], "test-model");
+        let token = confirmation["token"].as_str().unwrap();
         assert!(f.calls().is_empty());
+        let source = f.s.root.join("source-added-later");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: added-later\ndescription: Added after the stop\n---\n# Body\n",
+        )
+        .unwrap();
+        assert!(
+            f.s.run(&["add", source.to_str().unwrap(), "--json"])
+                .status
+                .success()
+        );
+        let box_path = f.s.vault.join("box.toml");
+        let box_config = fs::read_to_string(&box_path).unwrap();
+        fs::write(&box_path, box_config.replace("test-model", "other-model")).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&f.s.vault)
+                .args([
+                    "-c",
+                    "user.name=Kinana Test",
+                    "-c",
+                    "user.email=kinana-test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "Change the Pi model before resuming",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
         // From here on every start of Claude is recorded.
         let started = f.s.root.join("claude-started");
         write_script(
@@ -1810,6 +1844,13 @@ fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
         );
         assert!(result.success());
         assert_eq!(f.prompts(), 2, "Pi classifies each remaining skill once");
+        for call in f.calls().iter().filter(|call| call.get("stdin").is_some()) {
+            let args = call["argv"].as_array().unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--model", "other-model"])
+            );
+        }
         return;
     };
     let root = PathBuf::from(root);
@@ -1826,24 +1867,46 @@ fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
         pi_resume: true,
         ..Default::default()
     };
-    // The window's preview of the remaining skills, as before the start.
+    // The window refreshes consent for exactly the remaining skills.
+    let resume_preview = ClassifyOptions {
+        dry_run: true,
+        pi_confirmation: None,
+        ..options.clone()
+    };
+    let preview = classify::classify(&vault, &resume_preview).unwrap();
+    assert_eq!(preview.selected, 2);
+    assert_eq!(preview.agent_calls, 0);
+    assert_eq!(preview.providers.len(), 1);
+    assert_eq!(preview.providers[0].agent, "pi");
+    let estimate = preview.estimated_tokens;
+    let renewed = preview.pi_confirmation.unwrap();
+    assert!(renewed.token.starts_with("pc3.pi."));
+    assert_eq!(renewed.provider, "test-provider");
+    assert_eq!(renewed.model, "other-model");
+    assert_eq!(renewed.skills, 2);
+    assert_eq!(renewed.max_calls, 4);
     let preview = classify::classify(
         &vault,
         &ClassifyOptions {
-            dry_run: true,
-            pi_confirmation: None,
             pi_resume: false,
-            ..options.clone()
+            ..resume_preview
         },
     )
     .unwrap();
-    let estimate = preview.estimated_tokens;
+    let auto = preview.pi_confirmation.unwrap().token;
+    assert!(auto.starts_with("pc3.auto."));
+    assert_eq!(preview.estimated_tokens, estimate);
     let start = |options: &ClassifyOptions| {
         classify::classify_confirmed(&vault, options, &estimate, &Default::default())
     };
     // A resume is only for `auto` with its own Pi confirmation.
     for (agent, confirmation, code) in [
-        ("auto", Some("pc3.0"), "PI_CONFIRMATION_CHANGED"),
+        (
+            "auto",
+            options.pi_confirmation.as_deref(),
+            "PI_CONFIRMATION_CHANGED",
+        ),
+        ("auto", Some(auto.as_str()), "PI_CONFIRMATION_CHANGED"),
         ("auto", None, "INVALID_ARGUMENTS"),
         ("claude", None, "INVALID_ARGUMENTS"),
     ] {
@@ -1855,7 +1918,12 @@ fn a_resume_approved_for_pi_goes_to_pi_without_starting_claude() {
         .unwrap_err();
         assert_eq!(refused.code, code, "{agent} {confirmation:?}");
     }
-    let report = start(&options).unwrap();
+    assert!(!root.join("pi-trace.jsonl").exists());
+    let report = start(&ClassifyOptions {
+        pi_confirmation: Some(renewed.token),
+        ..options
+    })
+    .unwrap();
     assert!(
         report.stopped.is_none(),
         "{:?}",

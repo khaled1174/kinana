@@ -915,6 +915,7 @@ pub struct ClassifyOptions {
     /// remaining skills of a stopped `auto` run («وافق وصنّف عبر Pi»). With
     /// the matching [`ClassifyOptions::pi_confirmation`] those skills go to
     /// Pi directly: Claude is not started in this run. The CLI never sets it.
+    /// A dry run with explicit remaining IDs can refresh that confirmation.
     pub pi_resume: bool,
 }
 impl Default for ClassifyOptions {
@@ -1225,6 +1226,8 @@ pub struct GroupsReport {
 pub struct ProjectLock {
     pub vault: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_volume_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restoration: Option<ProjectRestoration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
@@ -1374,6 +1377,30 @@ pub struct ActivationItem {
     pub changed: bool,
 }
 
+// The volume UUID belongs to the on-disk lock. The public JSON Lock
+// contract is closed, including in adopt and doctor --rebuild-index.
+fn serialize_report_lock<S: serde::Serializer>(
+    lock: &ProjectLock,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if lock.vault_volume_uuid.is_none() {
+        return lock.serialize(serializer);
+    }
+    let mut report = lock.clone();
+    report.vault_volume_uuid = None;
+    report.serialize(serializer)
+}
+
+fn serialize_observed_lock<S: serde::Serializer>(
+    lock: &Option<ProjectLock>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match lock {
+        Some(lock) => serialize_report_lock(lock, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivationReport {
     pub project: PathBuf,
@@ -1381,6 +1408,7 @@ pub struct ActivationReport {
     pub changed: bool,
     pub index_changed: bool,
     pub items: Vec<ActivationItem>,
+    #[serde(serialize_with = "serialize_report_lock")]
     pub lock: ProjectLock,
     pub gitignore_suggestions: Vec<String>,
     pub warnings: Vec<String>,
@@ -1408,6 +1436,7 @@ fn automatic_invocation() -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct LockfileWriteReport {
     pub path: PathBuf,
+    #[serde(serialize_with = "serialize_report_lock")]
     pub lock: ProjectLock,
     pub dry_run: bool,
     pub changed: bool,
@@ -1435,6 +1464,8 @@ impl Default for ProjectRegistry {
 pub struct ProjectRegistration {
     pub path: PathBuf,
     pub vault: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_volume_uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1451,6 +1482,7 @@ pub struct RegistryObservation {
     pub project: PathBuf,
     pub status: String,
     pub message: String,
+    #[serde(serialize_with = "serialize_observed_lock")]
     pub lock: Option<ProjectLock>,
 }
 

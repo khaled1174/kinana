@@ -182,10 +182,7 @@ fn rebuild_with(
     dry_run: bool,
     before_publish: impl FnOnce() -> Result<()>,
 ) -> Result<IndexRebuildReport> {
-    let normalized = Vault::new(
-        validate_path(&vault.root)?,
-        validate_path(&vault.index_path)?,
-    );
+    let normalized = vault.normalized()?;
     let vault = &normalized;
     reject_sidecars(&vault.index_path)?;
     let before = file(&vault.index_path)?;
@@ -305,7 +302,7 @@ fn rebuild_with(
             database.execute("DELETE FROM activations WHERE vault=?1", [scope])?;
             database.execute("DELETE FROM projects WHERE vault=?1", [scope])?;
             for (project, lock) in &locks {
-                write_project_cache(&database, project, lock)?;
+                write_project_cache(&database, &vault.root, project, lock)?;
             }
             if let Some(before) = foreign_before
                 && foreign_rows(&database, scope)? != before

@@ -27,6 +27,7 @@ fn example(vault: &Vault) -> ProjectLock {
     ProjectLock {
         restoration: None,
         vault: vault.root.clone(),
+        vault_volume_uuid: None,
         bundle: None,
         active: vec![LockedSkill {
             target_root: None,

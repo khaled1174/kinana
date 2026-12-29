@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use tauri::Manager;
 mod bridge;
 #[cfg(feature = "parity-picker")]
 mod parity_picker;
@@ -103,6 +104,11 @@ fn main() {
     let app = app
         .plugin(tauri_plugin_wdio::init())
         .plugin(tauri_plugin_wdio_webdriver::init());
-    app.run(tauri::generate_context!())
-        .expect("could not run Kinana");
+    app.build(tauri::generate_context!())
+        .expect("could not build Kinana")
+        .run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                handle.state::<bridge::Desktop>().close_vault();
+            }
+        });
 }

@@ -601,7 +601,7 @@ command_contracts! {
             kinana_core::project_registry::path(&v).unwrap(),
             toml::to_string_pretty(&kinana_core::ProjectRegistry {
                 version: 1,
-                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone() }],
+                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone(), vault_volume_uuid: None }],
             })
             .unwrap(),
         )
@@ -675,7 +675,7 @@ command_contracts! {
             kinana_core::project_registry::path(&v).unwrap(),
             toml::to_string_pretty(&kinana_core::ProjectRegistry {
                 version: 1,
-                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone() }],
+                projects: vec![kinana_core::ProjectRegistration { path: p.clone(), vault: s.vault.clone(), vault_volume_uuid: None }],
             })
             .unwrap(),
         )
@@ -942,12 +942,55 @@ fn a_network_volume_refusal_is_a_documented_error() {
 }
 
 #[test]
+fn network_volume_identity_stays_in_storage_and_out_of_cli_reports() {
+    let doc = contract::document();
+    let lock = kinana_core::ProjectLock {
+        vault: "/sample/vault".into(),
+        vault_volume_uuid: Some("12345678-1234-1234-1234-123456789abc".into()),
+        restoration: None,
+        bundle: None,
+        active: vec![],
+    };
+    let disk = toml::to_string(&lock).unwrap();
+    assert_eq!(
+        toml::from_str::<kinana_core::ProjectLock>(&disk).unwrap(),
+        lock
+    );
+    let activation = kinana_core::ActivationReport {
+        project: "/sample/project".into(),
+        dry_run: true,
+        changed: false,
+        index_changed: false,
+        items: vec![],
+        lock: lock.clone(),
+        gitignore_suggestions: vec![],
+        warnings: vec![],
+        preview_token: None,
+        network: None,
+    };
+    let observation = kinana_core::RegistryObservation {
+        project: activation.project.clone(),
+        status: "ok".into(),
+        message: String::new(),
+        lock: Some(lock),
+    };
+    for report in [json!(activation), json!(observation)] {
+        contract::validate(&doc, &doc["$defs"]["Lock"], &report["lock"]).unwrap();
+        assert_eq!(
+            report["lock"],
+            json!({"vault":"/sample/vault", "active":[]})
+        );
+    }
+}
+
+#[test]
 fn optional_restoration_and_rebuild_fields_are_checked_when_present() {
     let s = Sandbox::new();
     setup(&s);
     let p = project(&s);
     let empty = kinana_core::ProjectLock {
         vault: s.vault.clone(),
+        vault_volume_uuid: None,
         restoration: None,
         bundle: None,
         active: vec![],

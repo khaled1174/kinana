@@ -124,9 +124,10 @@ pub struct UpdateOptions {
 }
 
 /// Where `outdated` and `update` fetch: the `updates` folder of the state
-/// folder that holds the index, never the system temporary folder (sec1-4
-/// and X3, 0.11 reviews; «قراءة المنفّذ، تنتظر المالك»). The folder is
-/// removed again once empty, so a preview leaves the state as it was.
+/// folder that holds the index (`~/.kinana/updates`), never the system
+/// temporary folder (sec1-4 and X3, 0.11 reviews; owner decision
+/// 2026-12-09). The folder is removed again once empty, so a preview leaves
+/// the state as it was.
 struct UpdatesFolder(PathBuf);
 
 impl UpdatesFolder {

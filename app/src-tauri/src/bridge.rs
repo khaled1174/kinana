@@ -43,7 +43,7 @@ impl Desktop {
             improvement: Mutex::new(None),
         }
     }
-    fn vault(&self) -> Result<Vault, Error> {
+    fn selected_vault(&self) -> Result<std::sync::MutexGuard<'_, Vault>, Error> {
         // The state error read at launch is read again until its cause is
         // gone (for example a migration recovered from the CLI), instead of
         // failing every command until a restart (review 29).
@@ -74,8 +74,19 @@ impl Desktop {
             }
         }
         drop(startup_error);
-        let v = self.vault.lock().map_err(|_| busy())?;
-        Ok(Vault::new(v.root.clone(), v.index_path.clone()))
+        self.vault.lock().map_err(|_| busy())
+    }
+    fn vault(&self) -> Result<Vault, Error> {
+        let mut selected = self.selected_vault()?;
+        let vault = selected.connected()?;
+        *selected = vault.clone();
+        Ok(vault)
+    }
+    pub(crate) fn close_vault(&self) {
+        if let Ok(mut active) = self.vault.lock() {
+            let location = active.location().to_path_buf();
+            *active = Vault::new(location, active.index_path.clone());
+        }
     }
 }
 /// The vault a launch works on: the saved choice, else the default (the
@@ -149,7 +160,9 @@ fn inspect(home: &Path) -> Bootstrap {
         #[cfg(feature = "e2e")]
         test_pid: std::process::id(),
         home: home.into(),
-        first_run: !root.join("box.toml").exists(),
+        first_run: !root.join("box.toml").exists()
+            && !core::state::index_path(home)
+                .is_ok_and(|index| Vault::has_network_connection(&root, &index)),
         vault: root,
         startup_error: preference.err(),
         version: env!("CARGO_PKG_VERSION"),
@@ -234,7 +247,7 @@ fn connect(state: &Desktop, path: PathBuf) -> Result<serde_json::Value, Error> {
     // left; the error is cleared with it, or the next command would resolve
     // the root again and leave this vault (cross-review of 29).
     let mut startup_error = state.startup_error.lock().map_err(|_| busy())?;
-    let v = Vault::new(path, core::state::index_path(&state.home)?);
+    let v = Vault::connect(path, core::state::index_path(&state.home)?)?;
     let _ = core::index::ensure_built(&v);
     let report = core::catalog::list(&v, &CatalogFilter::default())?;
     *state.vault.lock().map_err(|_| busy())? = v;
@@ -563,12 +576,14 @@ pub async fn preview_classify(
     agent: Option<String>,
     batch_choice: Option<bool>,
     pi_unreviewed: Option<String>,
+    pi_resume: Option<bool>,
 ) -> Result<serde_json::Value, Error> {
     let v = state.vault()?;
     let agent = chosen_agent(&v, agent, batch_choice.unwrap_or(false))?;
     work(move || {
         let mut options = classify_options(id, all, pending, ids, agent.clone(), true);
         options.pi_unreviewed = pi_unreviewed;
+        options.pi_resume = pi_resume.unwrap_or(false);
         let report = core::classify::classify(&v, &options)?;
         core::diagnostics::classification_preview(&report, &agent)
     })
@@ -1285,9 +1300,21 @@ pub async fn project_spread(
 pub async fn network_project(
     state: tauri::State<'_, Desktop>,
     project: PathBuf,
-) -> Result<core::network_projects::NetworkProjectReport, Error> {
+) -> Result<NetworkProjectView, Error> {
     let v = state.vault()?;
-    work(move || core::network_projects::status(&v, &project)).await
+    work(move || {
+        Ok(NetworkProjectView {
+            project: core::network_projects::status(&v, &project)?,
+            vault_copy_only: v.is_network_vault(),
+        })
+    })
+    .await
+}
+#[derive(Serialize)]
+pub struct NetworkProjectView {
+    #[serde(flatten)]
+    project: core::network_projects::NetworkProjectReport,
+    vault_copy_only: bool,
 }
 /// Record the consent the user gave in the app's network dialog. A project
 /// on a local disk records nothing.
@@ -1295,9 +1322,15 @@ pub async fn network_project(
 pub async fn accept_network_project(
     state: tauri::State<'_, Desktop>,
     project: PathBuf,
-) -> Result<core::network_projects::NetworkProjectReport, Error> {
+) -> Result<NetworkProjectView, Error> {
     let v = state.vault()?;
-    work(move || core::network_projects::set(&v, &project, true, false)).await
+    work(move || {
+        Ok(NetworkProjectView {
+            project: core::network_projects::set(&v, &project, true, false)?,
+            vault_copy_only: v.is_network_vault(),
+        })
+    })
+    .await
 }
 /// Withdraw the consent from the project page: the next write in the
 /// project asks again.
@@ -1404,12 +1437,27 @@ pub fn project_status(state: tauri::State<'_, Desktop>) -> Result<ProjectProgres
     })
 }
 #[tauri::command]
-pub fn cancel_project(state: tauri::State<'_, Desktop>) -> Result<bool, Error> {
-    let mut current = state.project.lock().map_err(|_| busy())?;
+pub fn cancel_project(
+    state: tauri::State<'_, Desktop>,
+    clear_finished: Option<bool>,
+) -> Result<bool, Error> {
+    cancel_project_job(&state.project, clear_finished.unwrap_or(true))
+}
+
+fn cancel_project_job(
+    slot: &Mutex<Option<Arc<ProjectJob>>>,
+    clear_finished: bool,
+) -> Result<bool, Error> {
+    let mut current = slot.lock().map_err(|_| busy())?;
     if let Some(job) = current.as_ref()
         && !job.result.lock().map_err(|_| busy())?.done
     {
         return Ok(job.control.cancel());
+    }
+    // The job may have finished between the last poll and the cancel click.
+    // Only discard a result after the dialog has actually read it.
+    if !clear_finished {
+        return Ok(false);
     }
     *current = None;
     Ok(true)
@@ -1419,9 +1467,28 @@ pub fn cancel_project(state: tauri::State<'_, Desktop>) -> Result<bool, Error> {
 pub async fn desktop_settings(
     state: tauri::State<'_, Desktop>,
 ) -> Result<core::settings::Snapshot, Error> {
-    let v = state.vault()?;
+    let (v, connection_error) = match state.vault() {
+        Ok(vault) => (vault, None),
+        Err(error) if error.code.starts_with("NETWORK_VAULT_") => (
+            Vault::new(
+                state.selected_vault()?.location().to_path_buf(),
+                core::state::index_path(&state.home)?,
+            ),
+            Some(error),
+        ),
+        Err(error) => return Err(error),
+    };
     let h = home()?;
-    work(move || core::settings::read(&v, &h)).await
+    work(move || {
+        let mut snapshot = core::settings::read(&v, &h)?;
+        if let Some(error) = connection_error {
+            snapshot.error = Some(error);
+            snapshot.first_run = false;
+            snapshot.path_conflict = false;
+        }
+        Ok(snapshot)
+    })
+    .await
 }
 /// An unsaved edit of the categories and definitions in the settings.
 #[derive(Deserialize)]
@@ -1485,9 +1552,19 @@ pub async fn preview_settings(
     state: tauri::State<'_, Desktop>,
     action: core::settings::Action,
 ) -> Result<core::settings::Plan, Error> {
-    let v = state.vault()?;
+    let v = if selects_vault(&action) {
+        state.selected_vault()?.clone()
+    } else {
+        state.vault()?
+    };
     let h = home()?;
     work(move || core::settings::preview(&v, &h, &action)).await
+}
+fn selects_vault(action: &core::settings::Action) -> bool {
+    matches!(
+        action,
+        core::settings::Action::Initialize { .. } | core::settings::Action::SelectVault { .. }
+    )
 }
 struct SettingsJob {
     control: core::settings::Control,
@@ -1515,6 +1592,10 @@ pub fn start_settings(
     token: String,
     confirmed: bool,
 ) -> Result<(), Error> {
+    let switching = selects_vault(&action);
+    if switching {
+        vault_switch_allowed(&state)?;
+    }
     let mut current = state.settings.lock().map_err(|_| busy())?;
     // A job still running keeps the vault busy. A finished one only waits
     // for its window to read and clear it (cancel_settings); if that window
@@ -1525,7 +1606,11 @@ pub fn start_settings(
     {
         return Err(busy());
     }
-    let v = state.vault()?;
+    let v = if switching {
+        state.selected_vault()?.clone()
+    } else {
+        state.vault()?
+    };
     let h = home()?;
     let destination = state.vault.clone();
     let job = Arc::new(SettingsJob {
@@ -1544,8 +1629,10 @@ pub fn start_settings(
         let mut state = job.result.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(applied) => {
-                *destination.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Vault::new(applied.vault.clone(), v.index_path);
+                if switching || applied.vault != v.location() {
+                    *destination.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Vault::new(applied.vault.clone(), v.index_path);
+                }
                 state.vault = Some(applied.vault);
                 state.committed = applied.committed;
             }
@@ -2100,6 +2187,21 @@ mod vault_switch_tests {
 #[cfg(test)]
 mod project_job_tests {
     use super::*;
+
+    #[test]
+    fn a_late_cancel_preserves_the_finished_result_until_it_is_read() {
+        let job = Arc::new(ProjectJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+        });
+        let slot = Mutex::new(Some(job.clone()));
+        job.result.lock().unwrap().done = true;
+        assert!(!cancel_project_job(&slot, false).unwrap());
+        assert!(Arc::ptr_eq(slot.lock().unwrap().as_ref().unwrap(), &job));
+        assert!(cancel_project_job(&slot, true).unwrap());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
     /// Review 28: a dialog closed before its start returned never cleared the
     /// finished job, and every later project action was BUSY until restart.
     #[test]

@@ -36,9 +36,9 @@ export type PiChoiceFields =
       provider?: PiProvider;
       modelValue: string;
       modelOptions: PiOption[];
-      /** The provider has no default model in Pi: a model must be chosen. */
+      /** A model is still required because this provider has no default. */
       noDefault: boolean;
-      /** Pi's default for the provider is not in its list. */
+      /** The unselected default is not in Pi's list. */
       defaultMissing?: string;
     };
 
@@ -81,8 +81,8 @@ export function piChoiceFields(list: PiListState, value: PiSettings, words: PiCh
     provider,
     modelValue: value.model || PI_DEFAULT,
     modelOptions,
-    noDefault: !!provider && !provider.default_model,
-    defaultMissing: provider?.default_model && !provider.default_listed ? provider.default_model : undefined,
+    noDefault: !value.model && !!provider && !provider.default_model,
+    defaultMissing: !value.model && provider?.default_model && !provider.default_listed ? provider.default_model : undefined,
   };
 }
 

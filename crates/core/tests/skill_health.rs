@@ -63,6 +63,7 @@ impl Temp {
                 .map(|path| ProjectRegistration {
                     path: path.clone(),
                     vault: vault_root.clone(),
+                    vault_volume_uuid: None,
                 })
                 .collect(),
         };

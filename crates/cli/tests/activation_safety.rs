@@ -200,6 +200,7 @@ fn preexisting_directories_and_an_empty_lock_are_restored_byte_for_byte() {
     fs::create_dir_all(p.join(".claude/skills")).unwrap();
     let lock = ProjectLock {
         vault: s.vault.clone(),
+        vault_volume_uuid: None,
         restoration: None,
         bundle: None,
         active: vec![],

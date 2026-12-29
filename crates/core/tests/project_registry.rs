@@ -38,6 +38,7 @@ fn write_lock(project: &Path, vault: &Vault) -> Result<()> {
     let lock = ProjectLock {
         restoration: None,
         vault: vault.root.clone(),
+        vault_volume_uuid: None,
         bundle: None,
         active: Vec::new(),
     };
@@ -131,7 +132,8 @@ fn dry_run_roundtrip_and_exact_noop_preserve_project_cache_git_and_registry_byte
         project_registry::read(&vault)?.projects,
         [ProjectRegistration {
             path: project.clone(),
-            vault: vault.root.clone()
+            vault: vault.root.clone(),
+            vault_volume_uuid: None,
         }]
     );
     assert_eq!(snapshot(&project)?, project_before);
@@ -245,6 +247,7 @@ fn strict_registry_schema_version_duplicate_and_unsafe_paths_refuse_overwrite() 
         projects: vec![ProjectRegistration {
             path: project.clone(),
             vault: vault.root.clone(),
+            vault_volume_uuid: None,
         }],
     })?;
     let duplicate = toml::to_string_pretty(&ProjectRegistry {
@@ -253,10 +256,12 @@ fn strict_registry_schema_version_duplicate_and_unsafe_paths_refuse_overwrite() 
             ProjectRegistration {
                 path: project.clone(),
                 vault: vault.root.clone(),
+                vault_volume_uuid: None,
             },
             ProjectRegistration {
                 path: project.clone(),
                 vault: temp.0.join("other"),
+                vault_volume_uuid: None,
             },
         ],
     })?;
@@ -317,11 +322,13 @@ fn registry_read_accepts_stale_locations_without_reading_them_and_inspect_report
     .map(|path| ProjectRegistration {
         path: path.clone(),
         vault: vault.root.clone(),
+        vault_volume_uuid: None,
     })
     .collect();
     registrations.push(ProjectRegistration {
         path: other_vault_project,
         vault: stale_vault,
+        vault_volume_uuid: None,
     });
     write_registry(&vault, registrations)?;
     let before = snapshot(&temp.0)?;
@@ -393,6 +400,7 @@ fn linked_recorded_projects_and_locks_are_reported_without_following_or_mutating
             .map(|path| ProjectRegistration {
                 path: path.clone(),
                 vault: vault.root.clone(),
+                vault_volume_uuid: None,
             })
             .collect(),
     )?;

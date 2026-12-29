@@ -575,3 +575,144 @@ fn copy_is_the_default_mode_and_link_carries_a_warning_on_a_network_project() {
     assert!(here.get("network").is_none(), "{here}");
     assert!(!warned(&here), "{here}");
 }
+
+fn consent_fixture(command: &str) -> (Sandbox, PathBuf, String, PathBuf) {
+    let sandbox = Sandbox::new();
+    sandbox.initialize();
+    let id = add(&sandbox, command, "consent-record-probe");
+    let project = project(&sandbox, "network-project");
+    let net = [project.as_path()];
+    let path = project.to_str().unwrap();
+    ok(
+        &sandbox,
+        &net,
+        &["network-project", "--project", path, "--accept"],
+    );
+    if command == "unuse" {
+        ok(
+            &sandbox,
+            &net,
+            &["use", &id, "--project", path, "--agent", "claude"],
+        );
+    }
+    if command == "adopt" {
+        let target = project.join(".claude/skills/consent-record-probe");
+        let dist = sandbox.vault.join("dist").join(&id);
+        fs::create_dir_all(target.join("assets")).unwrap();
+        fs::copy(dist.join("SKILL.md"), target.join("SKILL.md")).unwrap();
+        fs::copy(dist.join("assets/data.bin"), target.join("assets/data.bin")).unwrap();
+    }
+    ok(
+        &sandbox,
+        &net,
+        &["network-project", "--project", path, "--revoke"],
+    );
+    let state = kinana_core::state::index_path(&sandbox.home).unwrap();
+    let record = fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("network-projects-")
+        })
+        .unwrap();
+    (sandbox, project, id, record)
+}
+
+fn consent_args<'a>(command: &'a str, path: &'a Path, id: &'a str) -> Vec<&'a str> {
+    let mut args = vec![
+        command,
+        "--project",
+        path.to_str().unwrap(),
+        "--accept-network-project",
+        "--agent",
+        "claude",
+    ];
+    if command == "adopt" {
+        args.push("--yes");
+    } else {
+        args.push(id);
+    }
+    args
+}
+
+#[test]
+fn corrupted_consent_record_refuses_each_command_before_changing_the_project() {
+    for command in ["use", "unuse", "adopt"] {
+        let (sandbox, project, id, record) = consent_fixture(command);
+        let before = tree(&project);
+        fs::write(&record, b"{").unwrap();
+        let (exit, result) = run(
+            &sandbox,
+            &[&project],
+            &[],
+            &consent_args(command, &project, &id),
+        );
+        assert_eq!(exit, 1, "{command}: {result}");
+        assert_eq!(result["error"]["code"], "NETWORK_CONSENT_INVALID");
+        assert_eq!(tree(&project), before, "{command}");
+        assert_eq!(fs::read(record).unwrap(), b"{");
+    }
+}
+
+#[test]
+fn an_unsuccessful_project_command_does_not_save_consent() {
+    let (sandbox, project, id, record) = consent_fixture("use");
+    let before = tree(&project);
+    let record_before = fs::read(&record).unwrap();
+    let (exit, result) = run(
+        &sandbox,
+        &[&project],
+        &[("KINANA_TEST_NETWORK_FAULT", "rename")],
+        &consent_args("use", &project, &id),
+    );
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(tree(&project), before);
+    assert_eq!(fs::read(record).unwrap(), record_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_consent_write_failure_preserves_each_success_report_with_a_warning() {
+    std::thread::scope(|threads| {
+        for command in ["use", "unuse", "adopt"] {
+            threads.spawn(move || {
+                let (sandbox, project, id, record) = consent_fixture(command);
+                let record_before = fs::read(&record).unwrap();
+                // Only consent writers need the state directory lock. Reads
+                // and the project transaction can still complete.
+                let state_directory = fs::File::open(record.parent().unwrap()).unwrap();
+                state_directory.lock().unwrap();
+                let report = ok(&sandbox, &[&project], &consent_args(command, &project, &id));
+                let target = project.join(".claude/skills/consent-record-probe");
+                let warnings = match command {
+                    "use" => {
+                        assert!(target.is_dir());
+                        assert_eq!(report["changed"], true);
+                        &report["warnings"]
+                    }
+                    "unuse" => {
+                        assert!(!target.exists());
+                        assert_eq!(report["changed"], true);
+                        &report["warnings"]
+                    }
+                    _ => {
+                        assert!(target.is_symlink());
+                        assert_eq!(report["activation"]["changed"], true);
+                        &report["activation"]["warnings"]
+                    }
+                };
+                assert!(
+                    warnings.as_array().unwrap().iter().any(|warning| warning
+                        .as_str()
+                        .unwrap()
+                        .contains("network consent could not be saved")),
+                    "{command}: {report}"
+                );
+                assert_eq!(fs::read(record).unwrap(), record_before);
+            });
+        }
+    });
+}

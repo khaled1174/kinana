@@ -206,13 +206,20 @@ fn classify_inner(
     if options.agent == "pi" && !config.classification_pi.enabled {
         return Err(agent_runner::pi_disabled());
     }
-    // 02 (owner, 2026-12-02): only a stopped `auto` run resumes through Pi,
-    // and only with the Pi confirmation the user accepted for it.
-    if options.pi_resume && (options.agent != "auto" || options.pi_confirmation.is_none()) {
+    // A desktop resume preview can issue a new confirmation for the
+    // remaining IDs. An actual resume still requires the accepted token.
+    let previews_remaining =
+        options.dry_run && !options.all && !options.pending && !options.ids.is_empty();
+    if options.pi_resume
+        && (options.agent != "auto" || (!previews_remaining && options.pi_confirmation.is_none()))
+    {
         return Err(Error::new(
             "INVALID_ARGUMENTS",
             "A resume approved for Pi needs `auto` and the Pi confirmation it was approved with",
         ));
+    }
+    if options.pi_resume && options.dry_run && !config.classification_pi.enabled {
+        return Err(agent_runner::pi_disabled());
     }
     // 02 in the CLI (owner, 2026-12-02, for 0.8): the confirmation names the
     // agent the user approved. The token of the PI_CONFIRMATION_REQUIRED stop

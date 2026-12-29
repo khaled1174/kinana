@@ -344,6 +344,7 @@ fn registered_bad_projects_are_reported_and_never_followed_repaired_or_deleted()
             .map(|path| ProjectRegistration {
                 path,
                 vault: v.root.clone(),
+                vault_volume_uuid: None,
             })
             .collect(),
     };

@@ -35,6 +35,7 @@ pub mod migration;
 pub mod models;
 pub mod names;
 pub mod network_projects;
+mod network_vault;
 pub mod pair_skips;
 mod pinned;
 pub mod project_registry;

@@ -54,10 +54,12 @@ test('the Pi pickers: provider options, "Pi default" and the models of the chose
   assert.deepEqual(oldModel.modelOptions.at(-1), {value: 'gpt-4', label: "gpt-4 (not in Pi's list)"});
   // No default in Pi; a default that is not listed.
   const lab = piChoiceFields(list, {...savedPi, provider: 'local-lab', model: 'lab-model-a'}, words);
-  assert.equal(lab.noDefault, true);
+  assert.equal(lab.noDefault, false);
+  assert.equal(piChoiceFields(list, {...savedPi, provider: 'local-lab', model: ''}, words).noDefault, true);
   assert.deepEqual(lab.modelOptions.map(o => o.value), ['lab-model-a', 'lab-model-b']);
   const missing = piChoiceFields(list, {...savedPi, provider: 'gone-default', model: 'new-2'}, words);
-  assert.equal(missing.defaultMissing, 'old-1');
+  assert.equal(missing.defaultMissing, undefined);
+  assert.equal(piChoiceFields(list, {...savedPi, provider: 'gone-default', model: ''}, words).defaultMissing, 'old-1');
   assert.deepEqual(missing.modelOptions[0], {value: PI_DEFAULT, label: 'Pi default (old-1)', disabled: true});
 });
 

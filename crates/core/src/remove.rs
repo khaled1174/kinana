@@ -19,10 +19,7 @@ pub fn remove(vault: &Vault, id: &str, dry_run: bool) -> Result<RemoveReport> {
     let _state_guard = crate::state::write_guard(&vault.index_path, dry_run)?;
     // The ID is data. It must be one safe component before it joins any path.
     crate::vault::validate_id(id)?;
-    let vault = Vault::new(
-        index::validate_path(&vault.root)?,
-        index::validate_path(&vault.index_path)?,
-    );
+    let vault = vault.normalized()?;
     let vault = &vault;
     vault.config()?;
     let source = index::validate_path(&vault.root.join("skills").join(id))?;
@@ -206,7 +203,12 @@ pub(crate) fn projects_using(vault: &Vault, id: &str) -> Result<Vec<PathBuf>> {
     let mut projects = project_registry::read(vault)?
         .projects
         .into_iter()
-        .filter(|registration| same_directory(&registration.vault, &vault.root))
+        .filter(|registration| {
+            project_registry::belongs_to(vault, &vault.root, registration)
+                || (vault.volume_uuid().is_none()
+                    && registration.vault_volume_uuid.is_none()
+                    && same_directory(&registration.vault, &vault.root))
+        })
         .map(|registration| registration.path)
         .collect::<Vec<_>>();
     projects.sort();
@@ -221,11 +223,17 @@ pub(crate) fn projects_using(vault: &Vault, id: &str) -> Result<Vec<PathBuf>> {
             let Some(lock) = lockfile::read(&path)? else {
                 return Ok(false);
             };
-            if !same_directory(&lock.vault, &vault.root) {
-                // The lock belongs to another vault; its entries are not ours.
-                return Ok(false);
+            if vault.volume_uuid().is_none()
+                && lock.vault_volume_uuid.is_none()
+                && same_directory(&lock.vault, &vault.root)
+            {
+                lockfile::validate_for_vault(&path, &lock.vault, &lock)?;
+            } else if let Err(error) = lockfile::validate_for_connected_vault(&path, vault, &lock) {
+                if error.code == "FOREIGN_PROJECT_LOCK" {
+                    return Ok(false);
+                }
+                return Err(error);
             }
-            lockfile::validate_for_vault(&path, &lock.vault, &lock)?;
             Ok(lock.active.iter().any(|skill| skill.id == id))
         })();
         match active {

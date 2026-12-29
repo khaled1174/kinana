@@ -17,15 +17,141 @@ const UNFINISHED_UNDO: &str = "kinana-undo-unfinished";
 pub struct Vault {
     pub root: PathBuf,
     pub index_path: PathBuf,
+    location: Option<PathBuf>,
+    volume_uuid: Option<String>,
+    #[cfg(target_os = "macos")]
+    network_mount: Option<std::sync::Arc<crate::network_vault::Mount>>,
 }
 
 impl Vault {
     pub fn new(root: PathBuf, index_path: PathBuf) -> Self {
-        Self { root, index_path }
+        Self {
+            root,
+            index_path,
+            location: None,
+            volume_uuid: None,
+            #[cfg(target_os = "macos")]
+            network_mount: None,
+        }
+    }
+
+    /// The location selected by the user. Network vaults have a separate
+    /// filesystem root while their image is mounted.
+    pub fn location(&self) -> &Path {
+        self.location.as_deref().unwrap_or(&self.root)
+    }
+
+    pub fn is_network_vault(&self) -> bool {
+        self.location.is_some()
+    }
+
+    pub(crate) fn volume_uuid(&self) -> Option<&str> {
+        self.volume_uuid.as_deref()
+    }
+
+    pub(crate) fn normalized(&self) -> Result<Self> {
+        Ok(Self {
+            root: index::validate_path(&self.root)?,
+            index_path: index::validate_path(&self.index_path)?,
+            ..self.clone()
+        })
+    }
+
+    pub fn has_network_connection(path: &Path, index: &Path) -> bool {
+        crate::network_vault::known(path, index)
+            || (crate::network_vault::supported(path)
+                && crate::network_vault::inspect(path, false).is_ok())
+    }
+
+    pub fn connect(location: PathBuf, index_path: PathBuf) -> Result<Self> {
+        Self::connect_with(location, index_path, false)
+    }
+
+    pub fn connect_preview(location: PathBuf, index_path: PathBuf) -> Result<Self> {
+        Self::connect_with(location, index_path, true)
+    }
+
+    fn connect_with(location: PathBuf, index_path: PathBuf, preview: bool) -> Result<Self> {
+        let normalized = index::validate_path(&location)?;
+        let known = crate::network_vault::known(&normalized, &index_path);
+        let image_found = fs::symlink_metadata(crate::network_vault::image(&normalized)).is_ok();
+        if known && (!crate::network_vault::supported(&normalized) || !image_found) {
+            return Err(crate::network_vault::unavailable(&normalized));
+        }
+        if image_found && crate::network_vault::supported(&normalized) {
+            #[cfg(target_os = "macos")]
+            return if preview {
+                let mount = crate::network_vault::Mount::preview(&normalized, &index_path)?;
+                Ok(Self::from_mount(normalized, index_path, mount))
+            } else {
+                Self::connect_network(normalized, index_path, false)
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = preview;
+        Ok(Self::new(location, index_path))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn connect_network(location: PathBuf, index_path: PathBuf, create: bool) -> Result<Self> {
+        let mount = crate::network_vault::Mount::open(&location, &index_path, create)?;
+        Ok(Self::from_mount(location, index_path, mount))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn from_mount(
+        location: PathBuf,
+        index_path: PathBuf,
+        mount: crate::network_vault::Mount,
+    ) -> Self {
+        Self {
+            root: mount.root(),
+            index_path,
+            location: Some(location),
+            volume_uuid: Some(mount.volume_uuid().to_owned()),
+            network_mount: Some(std::sync::Arc::new(mount)),
+        }
+    }
+
+    pub fn connected(&self) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(mount) = &self.network_mount {
+            mount.check()?;
+            return Ok(self.clone());
+        }
+        Self::connect(self.root.clone(), self.index_path.clone())
     }
 
     pub fn init(&self, dry_run: bool) -> Result<InitReport> {
         let root = index::validate_path(&self.root)?;
+        #[cfg(target_os = "macos")]
+        if crate::network_vault::supported(&root) {
+            let exists = crate::network_vault::inspect(&root, true)?;
+            if dry_run {
+                index::validate_target(&self.index_path)?;
+                return Ok(InitReport {
+                    vault: root,
+                    index: self.index_path.clone(),
+                    agents: vec![],
+                    dry_run,
+                    created: false,
+                    planned_actions: if exists {
+                        vec!["Connect to the network vault and check the local index".into()]
+                    } else {
+                        vec!["Create an APFS disk image and Git vault on the SMB share".into()]
+                    },
+                    router: None,
+                });
+            }
+            let mounted = Self::connect_network(root.clone(), self.index_path.clone(), true)?;
+            let mut report = mounted.init(false)?;
+            report.vault = root;
+            return Ok(report);
+        }
+        if crate::network_vault::known(&root, &self.index_path) {
+            return Err(crate::network_vault::unavailable(&root));
+        }
+        crate::volumes::refuse_network(&root)?;
         let exists = match fs::symlink_metadata(&root) {
             Ok(metadata) if metadata.is_dir() => fs::read_dir(&root)?.next().transpose()?.is_some(),
             Ok(_) => {
@@ -102,7 +228,7 @@ impl Vault {
             }
         }
         Ok(InitReport {
-            vault: self.root.clone(),
+            vault: self.location().to_path_buf(),
             index: self.index_path.clone(),
             agents: detected,
             dry_run,
@@ -748,4 +874,183 @@ fn is_git_initialization_output(path: &Path, directory: bool, branch: Option<&Pa
     matches!(parts.as_slice(), [Some("objects"), prefix] if directory && hex(*prefix, &[2]))
         || matches!(parts.as_slice(), [Some("objects"), prefix, object]
             if !directory && hex(*prefix, &[2]) && hex(*object, &[38, 62]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ActivateOptions, ImportOptions, UnuseOptions, activate, import, lockfile, project_registry,
+        remove, status, unuse,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const UUID: &str = "01234567-0123-0123-0123-0123456789ab";
+
+    struct Sandbox(PathBuf);
+
+    impl Sandbox {
+        fn new() -> Result<Self> {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().canonicalize()?.join(format!(
+                "kinana-vault-identity-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_network_copy_can_be_managed_after_the_vault_mount_path_changes() -> Result<()> {
+        let sandbox = Sandbox::new()?;
+        let first = sandbox.0.join("first-vault");
+        let second = sandbox.0.join("second-vault");
+        let project = sandbox.0.join("project");
+        let existing = sandbox.0.join("existing-project");
+        let home = sandbox.0.join("home");
+        let source = sandbox.0.join("sample");
+        for dir in [&project, &existing, &home, &source] {
+            fs::create_dir(dir)?;
+        }
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: sample\ndescription: Read an example.\n---\n\nRead an example.\n",
+        )?;
+        let mut vault = Vault::new(first.clone(), sandbox.0.join("state/index-v2.db"));
+        vault.init(false)?;
+        import::import_scan(&vault, &[source], &ImportOptions::default())?;
+        let mut options = ActivateOptions {
+            project: existing.clone(),
+            home,
+            selections: vec!["sample".into()],
+            agent: "claude".into(),
+            mode: "copy".into(),
+            include_secondary: vec![],
+            dry_run: false,
+            accept_network: false,
+        };
+        let original_empty = format!(
+            "# keep these bytes\nvault = {:?}\n",
+            first.to_str().unwrap()
+        );
+        let existing_lock = existing.join(lockfile::NAME);
+        fs::write(&existing_lock, &original_empty)?;
+        // A legacy local-path lock and registry still match at the old mount.
+        activate::activate(&vault, &options)?;
+        let legacy = fs::read(&existing_lock)?;
+        vault.location = Some(sandbox.0.join("share"));
+        vault.volume_uuid = Some(UUID.into());
+        let mut moved = vault.clone();
+        moved.root = second.clone();
+        fs::rename(&vault.root, &second)?;
+        assert_eq!(
+            status::status(&moved, Some(&existing))?.projects[0].state,
+            "FOREIGN_PROJECT_LOCK"
+        );
+        fs::rename(&second, &first)?;
+        assert_eq!(
+            status::status(&vault, Some(&existing))?.projects[0].state,
+            "ok"
+        );
+        options.dry_run = true;
+        assert!(activate::activate(&vault, &options)?.changed);
+        assert_eq!(fs::read(&existing_lock)?, legacy);
+        options.dry_run = false;
+        activate::activate(&vault, &options)?;
+        assert_eq!(
+            lockfile::read(&existing)?
+                .unwrap()
+                .vault_volume_uuid
+                .as_deref(),
+            Some(UUID)
+        );
+
+        options.project = project.clone();
+        activate::activate(&vault, &options)?;
+        assert_eq!(
+            remove::remove(&vault, "sample", true).unwrap_err().code,
+            "SKILL_IN_USE"
+        );
+        fs::rename(&first, &second)?;
+        // A recorded path is display data for an identified network vault.
+        // A stale link occupying that path must not be followed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(sandbox.0.join("inaccessible-home"), &first)?;
+        assert_eq!(status::status(&moved, None)?.projects.len(), 2);
+        let listed = crate::projects::list(&moved, &[])?;
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|p| p.registered && p.state == "ok"));
+        let report = status::status(&moved, Some(&project))?;
+        assert_eq!(report.projects[0].state, "ok");
+        assert_eq!(report.projects[0].items[0].state, "current");
+        assert!(
+            project_registry::inspect(&moved)?
+                .projects
+                .iter()
+                .all(|project| project.status == "ok")
+        );
+        assert_eq!(
+            remove::remove(&moved, "sample", true).unwrap_err().code,
+            "SKILL_IN_USE"
+        );
+        index::rebuild(&moved, false)?;
+        assert!(!activate::activate(&moved, &options)?.changed);
+
+        let mut unrelated = moved.clone();
+        unrelated.volume_uuid = Some("ab234567-0123-0123-0123-0123456789ab".into());
+        assert!(crate::projects::list(&unrelated, &[])?.is_empty());
+        let same_path_lock = crate::ProjectLock {
+            vault: second.clone(),
+            vault_volume_uuid: Some(UUID.into()),
+            restoration: None,
+            bundle: None,
+            active: vec![],
+        };
+        assert_eq!(
+            lockfile::validate_for_connected_vault(&project, &unrelated, &same_path_lock)
+                .unwrap_err()
+                .code,
+            "FOREIGN_PROJECT_LOCK"
+        );
+        assert_eq!(
+            activate::activate(&unrelated, &options).unwrap_err().code,
+            "FOREIGN_PROJECT_LOCK"
+        );
+
+        // A second account has its own index and registry.
+        moved.index_path = sandbox.0.join("second-state/index-v2.db");
+        fs::create_dir(moved.index_path.parent().unwrap())?;
+        index::rebuild(&moved, false)?;
+        assert!(project_registry::record(&moved, &project, false)?.changed);
+        assert!(project_registry::record(&moved, &existing, false)?.changed);
+        assert_eq!(
+            crate::improvement::approve::projects(&moved, "sample")?
+                .copied
+                .len(),
+            2
+        );
+        let mut removal = UnuseOptions {
+            project: project.clone(),
+            ids: vec!["sample".into()],
+            agent: None,
+            dry_run: false,
+            accept_network: false,
+        };
+        assert!(unuse::unuse(&moved, &removal)?.lock_removed);
+        assert!(!project.join(lockfile::NAME).exists());
+        removal.project = existing.clone();
+        assert!(unuse::unuse(&moved, &removal)?.changed);
+        assert_eq!(fs::read_to_string(&existing_lock)?, original_empty);
+        Ok(())
+    }
 }

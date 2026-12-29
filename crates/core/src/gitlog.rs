@@ -655,9 +655,13 @@ pub fn head(root: &Path) -> Result<String> {
     Repository::open(root)?.head()
 }
 
-/// Require no staged changes, tracked byte changes, or unexpected untracked files.
+/// Check that a vault can start a write, including previews of that write.
 pub fn ensure_clean(root: &Path) -> Result<()> {
-    Repository::open(root)?.ensure_clean()
+    let root = crate::index::validate_path(root)?;
+    // SMB can present ordinary files as executable even when their bytes
+    // match Git. Reject an unsupported vault volume before comparing modes.
+    crate::volumes::refuse_network(&root)?;
+    Repository::open(&root)?.ensure_clean()
 }
 
 pub fn init(root: &Path) -> Result<()> {

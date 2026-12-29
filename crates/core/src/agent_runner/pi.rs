@@ -112,17 +112,26 @@ fn resolved_model(version: &str, settings: &PiSettings) -> Option<ResolvedModel>
 /// default needs a model. A hand-edited `box.toml` is checked the same way
 /// when a classification may use Pi.
 pub fn validate_settings(settings: &PiSettings) -> Result<()> {
-    let invalid = |message: &str| Error::new("INVALID_PI_SETTINGS", message);
+    let invalid = |reason: &str, message: &str| {
+        let mut error = Error::new("INVALID_PI_SETTINGS", message);
+        error.reason_code = reason.into();
+        error
+    };
     if settings.enabled && settings.provider.is_empty() {
-        return Err(invalid("Pi needs an explicit provider when it is enabled"));
+        return Err(invalid(
+            "PI_PROVIDER_REQUIRED",
+            "Pi needs an explicit provider when it is enabled",
+        ));
     }
     if !plain(&settings.provider, 64) {
         return Err(invalid(
+            "PI_PROVIDER_FORMAT",
             "Pi provider: letters, digits and . _ - / : only, up to 64",
         ));
     }
     if !model_id(&settings.model, 128) {
         return Err(invalid(
+            "PI_MODEL_FORMAT",
             "Pi model: letters, digits and . _ - / : @ only, up to 128",
         ));
     }
@@ -131,19 +140,24 @@ pub fn validate_settings(settings: &PiSettings) -> Result<()> {
             .iter()
             .any(|version| resolved_model(version, settings).is_some())
     {
-        return Err(invalid(&format!(
-            "Pi {} has no default model for provider {}; choose a model",
-            REVIEWED_VERSIONS.join(", "),
-            settings.provider
-        )));
+        return Err(invalid(
+            "PI_MODEL_REQUIRED",
+            &format!(
+                "Pi {} has no default model for provider {}; choose a model",
+                REVIEWED_VERSIONS.join(", "),
+                settings.provider
+            ),
+        ));
     }
     if !settings.thinking.is_empty() && !THINKING.contains(&settings.thinking.as_str()) {
         return Err(invalid(
+            "PI_THINKING_INVALID",
             "Pi thinking: off, minimal, low, medium, high, xhigh or max",
         ));
     }
     if !ACCOUNTS.contains(&settings.account.as_str()) {
         return Err(invalid(
+            "PI_ACCOUNT_INVALID",
             "Pi account: subscription, api_key or not specified",
         ));
     }

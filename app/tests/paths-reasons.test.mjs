@@ -107,7 +107,20 @@ test("an unsupported operation or a network disk keeps its technical details (0.
  assert.equal(errorDetail(unsupported),message);
  const network={code:'NETWORK_VOLUME_UNSUPPORTED',reason_code:'NETWORK_VOLUME_UNSUPPORTED',message:'/Volumes/share/project is on a network volume (smbfs)'};
  assert.match(errorText(network,'ar'),/قرص شبكة/);assert.match(errorText(network,'en'),/Nothing was written/);assert.equal(errorDetail(network),network.message);
+ for(const locale of ['ar','en']) assert.match(errorText(network,locale),/~\/KinanaVault/);
  assert.equal(errorDetail({code:'IO_ERROR',reason_code:'IO_PERMISSION_DENIED',message:'x'}),null,'other errors keep only their translated text');
+});
+
+test('Pi settings errors identify the required field in both languages',()=>{
+ for(const [code,ar,en] of [
+  ['PI_PROVIDER_REQUIRED',/مزوّد Pi/,/Pi provider/],
+  ['PI_MODEL_REQUIRED',/موديل Pi/,/Pi model/],
+ ]){
+  const error={code:'INVALID_PI_SETTINGS',reason_code:code,message:'English detail'};
+  assert.match(errorText(error,'ar'),ar);
+  assert.match(errorText(error,'en'),en);
+  assert.equal(errorDetail(error),null);
+ }
 });
 
 test('X3 (0.8): the refused-remote reason suggests %40 for an @ in the path, in both languages',()=>{

@@ -80,7 +80,6 @@ pub struct Preview {
 /// mode. A project whose lock cannot be read or belongs to another vault is
 /// left out, as in the follow-up.
 pub fn projects(vault: &Vault, id: &str) -> Result<Projects> {
-    let root = index::validate_path(&vault.root)?;
     let mut projects = Projects::default();
     for project in skill_health::registered(vault)? {
         let Ok(project) = index::validate_path(&project) else {
@@ -89,7 +88,7 @@ pub fn projects(vault: &Vault, id: &str) -> Result<Projects> {
         let Ok(Some(lock)) = lockfile::read(&project) else {
             continue;
         };
-        if lockfile::validate_for_vault(&project, &root, &lock).is_err() {
+        if lockfile::validate_for_connected_vault(&project, vault, &lock).is_err() {
             continue;
         }
         for skill in lock.active.iter().filter(|skill| skill.id == id) {

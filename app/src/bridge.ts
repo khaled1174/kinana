@@ -82,7 +82,7 @@ export const api = {
   undoAutoApproval:(commit:string)=>invoke("undo_auto_approval",{commit}),
   piModels:(unreviewed?:string)=>invoke<PiModelList>("pi_models",{unreviewed:unreviewed??null}),
   answerAuditRules:()=>invoke<void>("answer_audit_rules_prompt"),
-  previewClassify:(id:string|undefined,all=false,agent?:string,ids?:string[],pending=false,batchChoice=false,piUnreviewed?:string)=>invoke<ClassificationReport>("preview_classify",{id:id??null,all,pending,ids:ids??null,agent:agent??null,batchChoice,piUnreviewed:piUnreviewed??null}),
+  previewClassify:(id:string|undefined,all=false,agent?:string,ids?:string[],pending=false,batchChoice=false,piUnreviewed?:string,piResume=false)=>invoke<ClassificationReport>("preview_classify",{id:id??null,all,pending,ids:ids??null,agent:agent??null,batchChoice,piUnreviewed:piUnreviewed??null,piResume}),
   startClassify:(id:string|undefined,estimate:TokenEstimate,all=false,agent?:string,ids?:string[],piConfirmation?:string,pending=false,batchChoice=false,piUnreviewed?:string)=>invoke<void>("start_classify",{id:id??null,all,pending,estimate,confirmed:true,ids:ids??null,agent:agent??null,piConfirmation:piConfirmation??null,batchChoice,piUnreviewed:piUnreviewed??null}),
   classifyStatus:()=>invoke<{done:boolean;committing:boolean;progress:ClassificationProgress;report:ClassificationReport|null;error:CoreError|null}>("classify_status"),
   cancelClassify:()=>invoke<boolean>("cancel_classify"),
@@ -117,7 +117,7 @@ export const projectApi = {
  revokeNetwork:(project:string)=>invoke<NetworkProject>("revoke_network_project",{project}),
  start:(request:ProjectRequest,token:string,acknowledgeRisk=false)=>invoke<void>("start_project",{request,token,confirmed:true,acknowledgeRisk}),
  status:()=>invoke<{done:boolean;committing:boolean;report:ProjectPreview|null;error:CoreError|null}>("project_status"),
- cancel:()=>invoke<boolean>("cancel_project"),
+ cancel:(clearFinished=true)=>invoke<boolean>("cancel_project",{clearFinished}),
 };
 
 export type Audit={level:string;findings:string[];rules_version:number;details:{rule:string;strength:string;level:string;reason_code:string;path:string;line:number|null;end_line:number|null;excerpt:string|null;forms?:string[]}[]};

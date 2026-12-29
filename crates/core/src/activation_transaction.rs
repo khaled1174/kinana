@@ -483,7 +483,8 @@ impl ActivationTransaction {
                             skill.ownership = Some(snapshot.ownership());
                         }
                     }
-                    crate::lockfile::validate_for_vault(project, &lock.vault, lock)?;
+                    crate::lockfile::validate(lock)?;
+                    crate::lockfile::validate_project_targets(project, lock)?;
                     plan.data = Data::File(crate::lockfile::serialize_preserving(project, lock)?);
                 }
                 let stage = loop {
@@ -2806,6 +2807,7 @@ mod tests {
         let data = |root: &Path| {
             Data::ProjectLock(crate::ProjectLock {
                 vault: root.join("vault"),
+                vault_volume_uuid: None,
                 restoration: None,
                 bundle: None,
                 active: Vec::new(),

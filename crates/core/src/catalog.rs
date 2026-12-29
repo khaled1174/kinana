@@ -242,7 +242,7 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
 pub fn list(vault: &Vault, filter: &CatalogFilter) -> Result<CatalogReport> {
     let selection = select(vault, filter)?;
     Ok(CatalogReport {
-        vault: vault.root.clone(),
+        vault: vault.location().to_path_buf(),
         categories: selection.config.categories,
         stacks: selection.config.stacks,
         stages: selection.config.stages,

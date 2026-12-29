@@ -786,7 +786,7 @@ pub(crate) fn registered(vault: &Vault) -> Result<Vec<PathBuf>> {
     Ok(project_registry::read(vault)?
         .projects
         .into_iter()
-        .filter(|registration| registration.vault == root)
+        .filter(|registration| project_registry::belongs_to(vault, &root, registration))
         .map(|registration| registration.path)
         .collect())
 }

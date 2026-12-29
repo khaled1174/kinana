@@ -523,8 +523,9 @@ describe('Classify every vault skill through native core',()=>{
   });
   await browser.keys('Escape');await browser.waitUntil(async()=>!await $('[role=listbox]').isExisting());
   assert.deepEqual(options,['افتراضي Pi (gpt-6.1-sol)','gpt-5.5','gpt-6.1-sol']);
-  await pick('pi-provider-choice','local-lab');await $('[data-testid="pi-no-default"]').waitForDisplayed();
-  assert.match(await $('[data-testid="pi-model-choice"]').getText(),/lab-model-a/);
+  await pick('pi-provider-choice','local-lab');
+  await browser.waitUntil(async()=>/lab-model-a/.test(await $('[data-testid="pi-model-choice"]').getText()));
+  assert.equal(await $('[data-testid="pi-no-default"]').isExisting(),false);
   await pick('pi-provider-choice','openai-codex');assert.match(await $('[data-testid="pi-model-choice"]').getText(),/افتراضي Pi/);
   await status.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'r5-pi-list-ar.png'));
   // The language changes in place: the unsaved Pi choice stays on screen.
@@ -682,9 +683,11 @@ describe('Classify every vault skill through native core',()=>{
   await browser.waitUntil(async()=>(await $('[data-testid="pi-model-choice"]').getText())==='gpt-5.5',{timeout:5000});
   await pick('pi-provider-choice','local-lab');
   await browser.waitUntil(async()=>(await $('[data-testid="settings-pi-provider-choice"]').getText())==='local-lab',{timeout:5000});
-  await $('[data-testid="settings-pi-no-default"]').waitForDisplayed();assert.match(await $('[data-testid="settings-pi-model-choice"]').getText(),/lab-model-a/);
+  await browser.waitUntil(async()=>/lab-model-a/.test(await $('[data-testid="settings-pi-model-choice"]').getText()));
+  assert.equal(await $('[data-testid="settings-pi-no-default"]').isExisting(),false);
   await pick('settings-pi-provider-choice','openai-codex');
   await browser.waitUntil(async()=>/افتراضي Pi \(gpt-6\.1-sol\)/.test(await $('[data-testid="pi-model-choice"]').getText()),{timeout:5000});
+  await pick('settings-pi-model-choice','gpt-5.5');
   await $('[data-testid="settings-pi-fields"]').scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'07-item2-pi-fields-ar.png'));
   // Hidden Claude fields hold no button; save with Pi chosen.
   assert.equal(await $('[data-testid="settings-save"]').isEnabled(),true);
@@ -695,9 +698,13 @@ describe('Classify every vault skill through native core',()=>{
   const saved=readFileSync(toml,'utf8');
   assert.equal(section(saved,'classification_claude'),section(before,'classification_claude'),'the Claude choice changed');
   assert.doesNotMatch(section(saved,'classification_claude'),new RegExp(`model = "${other}"`));
-  assert.equal(section(saved,'classification_pi'),section(before,'classification_pi'),'the Pi choice changed');
-  // Back to "auto": the screen reloads the saved choices, then saves again.
-  await sourcesTab();await pick('settings-agent','auto');await $('[data-testid="settings-claude-status"]').waitForDisplayed();
+  assert.match(section(saved,'classification_pi'),/^provider = "openai-codex"$/m);
+  assert.match(section(saved,'classification_pi'),/^model = "gpt-5\.5"$/m);
+  // Reopen the fields and restore the original model and classification agent.
+  await sourcesTab();
+  await browser.waitUntil(async()=>(await $('[data-testid="pi-model-choice"]').getText())==='gpt-5.5',{timeout:5000});
+  await pick('pi-model-choice','__pi_default__');
+  await pick('settings-agent','auto');await $('[data-testid="settings-claude-status"]').waitForDisplayed();
   assert.equal(await $('[data-testid="settings-claude-status"]').getAttribute('data-state'),'saved');
   await $('[data-testid="settings-save"]').scrollIntoView({block:'center'});await $('[data-testid="settings-save"]').click();
   await $('[data-testid="settings-preview"]').waitForDisplayed();await $('[data-testid="confirm-settings"]').scrollIntoView();await $('[data-testid="confirm-settings"]').click();
@@ -791,8 +798,20 @@ describe('Classify every vault skill through native core',()=>{
   assert.deepEqual(piCalls.filter(c=>c.kind==='run'),[],'Pi ran a classification');
   writeFileSync(path.join(evidence,'rc4-kin19.json'),JSON.stringify({unsaved_agent_holds_classify:true,unsaved_pi_holds_classify:true,pi_button_saved:'pi',window_pi:'الوكيل: Pi — تجريبي (من إعداد وكيل التصنيف)',window_pi_mentions_claude:false,window_auto:'auto',claude_calls:0,pi_runs:0,pi_calls:piCalls.map(c=>c.kind)},null,2)+'\n');
  }).timeout(180000);
- it('r5 item 1: the Pi confirmation names "Pi default" and its model, and Pi receives exactly that provider and model',async()=>{
-  const source=path.join(process.env.KINANA_UI_BASE,'r5-pi');syntheticSkill(path.join(source,'r5-pi'),'r5-pi');cli(['add',source,'--all']);
+ for(const changed of [false,true])it(changed
+  ? 'refreshes Pi resume consent when its model changes and uses the newly approved model'
+  : 'uses the displayed Pi default after one approval',async()=>{
+  const id=changed?'r5-pi-renewed':'r5-pi';
+  const source=path.join(process.env.KINANA_UI_BASE,id);syntheticSkill(path.join(source,id),id);cli(['add',source,'--all']);
+  const config=path.join(vault,'box.toml');
+  const original=readFileSync(config,'utf8');
+  const piSection=original.split(/(?=^\[)/m).find(section=>section.startsWith('[classification_pi]\n'));
+  assert.match(piSection,/^model = ""$/m);
+  const writeModel=(text,message)=>{
+   writeFileSync(config,text);
+   const result=spawnSync('git',['-C',vault,'commit','-m',message,'--','box.toml'],{encoding:'utf8'});
+   assert.equal(result.status,0,result.stderr);
+  };
   writeFileSync(process.env.KINANA_CLASSIFY_BROKEN,'broken');const traced=piTrace().length;let runs;
   try{
    await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
@@ -803,23 +822,38 @@ describe('Classify every vault skill through native core',()=>{
    const model=$('[data-testid="pi-confirmation-model"]');assert.equal(await model.getAttribute('data-default'),'true');
    assert.match(await model.getText(),/gpt-6\.1-sol(?:\s+·)?\s+افتراضي Pi لهذا المزوّد/);assert.match(await ask.getText(),/openai-codex/);
    assert.equal(piTrace().slice(traced).filter(c=>c.kind==='run').length,0,'Pi was started before the approval');
-   await ask.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,'r5-pi-confirmation-ar.png'));
-   // 02 (owner, 2026-12-02): approving Pi resumes the remaining skills
-   // through Pi at once, with no second confirmation, and Claude is not
-   // started again even though it works again by now.
+   await ask.scrollIntoView({block:'center'});await browser.saveScreenshot(path.join(evidence,id+'-confirmation-ar.png'));
    unlinkSync(process.env.KINANA_CLASSIFY_BROKEN);
+   if(changed)writeModel(original.replace(piSection,piSection.replace(/^model = ""$/m,'model = "gpt-5.5"')),'Change the fixture Pi model after the stop');
    const claudeBefore=trace().length;
    await $('[data-testid="pi-confirm"]').click();
+   if(changed){
+    const stale=$('[data-testid="error"]');
+    await stale.waitForDisplayed();
+    assert.match(await stale.getText(),/PI_CONFIRMATION_CHANGED/);
+    await $('[data-testid="pi-confirm"]').waitForEnabled();
+    assert.equal(await model.getAttribute('data-default'),'false');
+    assert.equal(await model.getText(),'gpt-5.5');
+    assert.match(await $('[data-testid="pi-confirmation-calls"]').getText(),/^[2٢]$/);
+    assert.equal(await $('[data-testid="classify-agent"]').getAttribute('data-agent'),'pi');
+    assert.equal(await $('[data-testid="confirm-classify"]').isExisting(),false);
+    assert.equal(trace().length,claudeBefore);
+    assert.equal(piTrace().slice(traced).filter(c=>c.kind==='run').length,0,'Pi ran before renewed consent');
+    await $('[data-testid="pi-confirm"]').click();
+   }
    await $('[data-testid="classification-result"]').waitForDisplayed({timeout:60000});
    assert.equal(trace().length,claudeBefore,'Claude was started in the resume approved for Pi');
    runs=piTrace().slice(traced).filter(c=>c.kind==='run');assert.equal(runs.length,1);
-   const args=runs[0].args;assert.equal(args[args.indexOf('--provider')+1],'openai-codex');assert.equal(args[args.indexOf('--model')+1],'gpt-6.1-sol');
+   const args=runs[0].args;assert.equal(args[args.indexOf('--provider')+1],'openai-codex');assert.equal(args[args.indexOf('--model')+1],changed?'gpt-5.5':'gpt-6.1-sol');
    for(const flag of ['-p','--no-tools','--offline','--no-session'])assert.ok(args.includes(flag),flag);
-   assert.equal(cli(['show','r5-pi']).metadata.classification.classified_by,'pi');
-   await browser.saveScreenshot(path.join(evidence,'r5-pi-classified-ar.png'));
-  } finally { if(existsSync(process.env.KINANA_CLASSIFY_BROKEN))unlinkSync(process.env.KINANA_CLASSIFY_BROKEN); }
+   assert.equal(cli(['show',id]).metadata.classification.classified_by,'pi');
+   await browser.saveScreenshot(path.join(evidence,id+'-classified-ar.png'));
+  } finally {
+   if(existsSync(process.env.KINANA_CLASSIFY_BROKEN))unlinkSync(process.env.KINANA_CLASSIFY_BROKEN);
+   if(readFileSync(config,'utf8')!==original)writeModel(original,'Restore the fixture Pi model');
+  }
   await closeDialog();
-  writeFileSync(path.join(evidence,'r5-pi-confirmation.json'),JSON.stringify({preview:'openai-codex · gpt-6.1-sol (Pi default)',confirmation_default:true,pi_arguments:runs.map(r=>r.args),fixture_provider:true,paid_calls:0},null,2)+'\n');
+  writeFileSync(path.join(evidence,id+'-confirmation.json'),JSON.stringify({preview:'openai-codex · gpt-6.1-sol (Pi default)',confirmation_default:true,renewed_model:changed?'gpt-5.5':undefined,pi_arguments:runs.map(r=>r.args),fixture_provider:true,paid_calls:0},null,2)+'\n');
  }).timeout(180000);
  it('offers a fresh Claude estimate when Pi is pending review and waits for confirmation',async()=>{
   const pkg=path.join(process.env.KINANA_FAKE_PI_DIR,'package','package.json');

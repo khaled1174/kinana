@@ -7,10 +7,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
     let _state_guard = crate::state::write_guard(&vault.index_path, options.dry_run)?;
-    let normalized = Vault::new(
-        index::validate_path(&vault.root)?,
-        index::validate_path(&vault.index_path)?,
-    );
+    let normalized = vault.normalized()?;
     let vault = &normalized;
     if options.ids.is_empty()
         || options
@@ -55,7 +52,7 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
     let Some(mut lock) = lockfile::read(&project)? else {
         return Ok(report);
     };
-    lockfile::validate_for_vault(&project, &vault.root, &lock)?;
+    lockfile::validate_for_connected_vault(&project, vault, &lock)?;
     if !tx::matches(&lock_path, before.as_ref())? {
         return Err(conflict("Project lock changed during preflight"));
     }
@@ -168,6 +165,7 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
             }
         }
     }
+    lockfile::bind_to_volume(vault, &mut lock);
     let data = if lock.active.is_empty() {
         let restoration = lock.restoration.take();
         lock.bundle = None;
@@ -181,7 +179,7 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
             .as_ref()
             .and_then(|restoration| restoration.original_empty_lock.as_ref())
         {
-            lock = toml::from_str(original)?;
+            lock = lockfile::parse(original.as_bytes())?;
             if let Some(mode) = restoration
                 .as_ref()
                 .and_then(|restoration| restoration.original_lock_mode)
@@ -234,7 +232,7 @@ pub fn unuse(vault: &Vault, options: &UnuseOptions) -> Result<UnuseReport> {
     if report.lock_removed {
         index::remove_project_cache(&database, &project, &vault.root)?;
     } else {
-        index::write_project_cache(&database, &project, &lock)?;
+        index::write_project_cache(&database, &vault.root, &project, &lock)?;
     }
     let mut filesystem = ActivationTransaction::prepare_network(
         writes,
