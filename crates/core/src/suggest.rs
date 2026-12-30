@@ -192,7 +192,7 @@ pub fn suggest(vault: &Vault, project: &Path) -> Result<SuggestReport> {
         .iter()
         .map(|r| (r.id.as_str(), r))
         .collect::<BTreeMap<_, _>>();
-    let bundles = bundles::list(vault)?;
+    let bundles = bundles::list_known(vault, records.iter().map(|r| r.id.clone()).collect())?;
     let levels = crate::activation_risk::levels(
         vault,
         bundles

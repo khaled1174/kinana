@@ -842,16 +842,21 @@ pub(crate) fn current_for_vault(vault: &crate::vault::Vault) -> bool {
 
 /// Search one vault's scope. Reads only: neither the cache nor the vault is
 /// written, and Git is not involved.
-pub(crate) fn search(vault: &crate::vault::Vault, terms: &str) -> Result<Vec<SkillRecord>> {
-    let records = vault.records()?;
-    let cache = match unbuilt_search(vault, &records) {
+/// `records` are the vault's files as this command read them: what the cache
+/// is checked against and what is returned.
+pub(crate) fn search(
+    vault: &crate::vault::Vault,
+    terms: &str,
+    records: &[SkillRecord],
+) -> Result<Vec<SkillRecord>> {
+    let cache = match unbuilt_search(vault, records) {
         Ok(Some(cache)) => cache,
         // As before, a build that could not run leaves the file on disk to
         // answer, with its own codes (`INDEX_MISSING`, `INDEX_STALE`).
         Ok(None) | Err(_) => SearchCache::open(vault)?,
     };
-    cache.require_current(&records)?;
-    cache.matching(terms, &records)
+    cache.require_current(records)?;
+    cache.matching(terms, records)
 }
 
 fn unbuilt_search(
