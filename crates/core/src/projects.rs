@@ -86,10 +86,13 @@ pub fn list(vault: &Vault, selected: &[PathBuf]) -> Result<Vec<Project>> {
         paths.insert(index::validate_path(path)?);
     }
     let records = vault.records()?;
+    let mut sources = status::Sources::default();
     paths
         .into_iter()
         .map(|path| {
-            let observation = status::status(vault, Some(&path))?.projects.remove(0);
+            let observation = status::status_with(vault, Some(&path), &mut sources)?
+                .projects
+                .remove(0);
             let mut project = Project {
                 path: path.clone(),
                 name: path

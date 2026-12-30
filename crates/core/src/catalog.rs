@@ -499,24 +499,9 @@ pub fn brief(
 }
 pub fn detail(vault: &Vault, id: &str) -> Result<CatalogDetail> {
     let detail = vault.show(id)?;
-    let report = status::status(vault, None)?;
     // A project that could not be inspected may use the skill too, so the
     // list is not presented as complete: its warnings are passed on.
-    let mut warnings = Vec::new();
-    let mut projects = Vec::new();
-    for project in report.projects {
-        if !matches!(project.state.as_str(), "ok" | "no_lock") {
-            warnings.extend(
-                project
-                    .warnings
-                    .iter()
-                    .map(|warning| format!("{}: {warning}", project.project.display())),
-            );
-        }
-        if project.items.iter().any(|i| i.id == id) {
-            projects.push(project.project);
-        }
-    }
+    let (projects, warnings) = status::projects_using(vault, id)?;
     let raw = &detail.raw_skill_md;
     let mut offset = 0;
     for (i, line) in raw.split_inclusive('\n').enumerate() {

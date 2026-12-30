@@ -28,6 +28,10 @@ thread_local! {
     /// How many payload directories this thread hashed, for tests that prove
     /// a read path never reaches a source folder.
     pub(crate) static PAYLOAD_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Every directory this thread read in full, in order, for tests that
+    /// count how often a report reads the same skill.
+    pub(crate) static DIRECTORY_READS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Git's private database is not part of a root-level skill's source payload.
@@ -59,6 +63,8 @@ fn hash_with_repository_metadata(
     leave_out: Option<&BTreeSet<PathBuf>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<String> {
+    #[cfg(test)]
+    DIRECTORY_READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
     let root = checked_absolute_path(path)?;
     if !checked_metadata(&root)?.is_dir() {
         return Err(Error::new(

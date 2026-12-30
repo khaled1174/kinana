@@ -949,6 +949,8 @@ pub(crate) fn source_payload_except(
     path: &Path,
     retained: &[PathBuf],
 ) -> Result<ActivationPayload> {
+    #[cfg(test)]
+    crate::hash::DIRECTORY_READS.with(|reads| reads.borrow_mut().push(path.to_path_buf()));
     let mut entries = Vec::new();
     read_payload(path, Path::new(""), &mut entries, retained)?;
     entries.sort_by(|a, b| a.relative.cmp(&b.relative));
