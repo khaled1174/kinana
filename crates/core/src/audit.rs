@@ -5,6 +5,8 @@
 
 use crate::{Audit, AuditFinding, Error, Result, hash};
 mod environment;
+#[cfg(test)]
+mod equivalence;
 mod evidence;
 pub(crate) use evidence::{
     excerpt_withheld, may_reveal_secret, simple_user_name, stored_path_withheld,
@@ -15,8 +17,10 @@ mod packages;
 mod precision;
 #[cfg(test)]
 mod reference;
+mod text;
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
+use text::{Kind, Needles, Pieces, Starts, Text, words};
 use yaml_rust2::{Yaml, YamlLoader};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -520,74 +524,24 @@ fn is_binary_executable(bytes: &[u8]) -> bool {
     .any(|magic| bytes.starts_with(magic))
 }
 
-fn normalize_text(text: &str) -> String {
-    fold_text(text).to_lowercase()
-}
-
-/// `normalize_text` before lowercasing.
-fn fold_text(text: &str) -> String {
-    text.replace("\\\r\n", "")
-        .replace("\\\n", "")
-        .chars()
-        .filter_map(|c| match c {
-            // Arabic vocalization and formatting must not hide an instruction.
-            '\u{0640}'
-            | '\u{064b}'..='\u{065f}'
-            | '\u{0670}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => None,
-            'أ' | 'إ' | 'آ' | 'ٱ' => Some('ا'),
-            'ى' => Some('ي'),
-            _ => Some(c),
-        })
-        .collect()
-}
-
-/// `normalize_text` with the case of every ASCII letter kept (owner,
-/// 2026-11-24, r7 item 4: a camelCase boundary names a secret). It has the
-/// same characters at the same places as `normalize_text`, except ASCII
-/// letters: those keep their case, and an ASCII letter that comes from
-/// lowercasing another character (the Kelvin sign `K`) is a capital.
-fn normalize_keep_case(text: &str) -> String {
-    let mut out = String::new();
-    for c in fold_text(text).chars() {
-        if c.is_ascii() {
-            out.push(c);
-        } else {
-            out.extend(c.to_lowercase().map(|x| x.to_ascii_uppercase()));
-        }
-    }
-    out
-}
-
-fn words(text: &str) -> Vec<&str> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .collect()
-}
-
-fn has_network_access(text: &str, compact: &str, words: &[&str]) -> bool {
-    words.iter().any(|word| {
+fn has_network_access(text: &Text) -> bool {
+    static ADDRESSES: Needles<3> = Needles::new(["http://", "https://", "ftp://"]);
+    static CALLS: Needles<7> = Needles::new([
+        "fetch(",
+        "requests.",
+        "urllib.",
+        "http.get(",
+        "https.get(",
+        "invoke-webrequest",
+        "invoke-restmethod",
+    ]);
+    text.words().iter().any(|word| {
         matches!(
             *word,
             "curl" | "wget" | "urlopen" | "invoke_webrequest" | "iwr" | "irm"
         )
-    }) || ["http://", "https://", "ftp://"]
-        .iter()
-        .any(|needle| text.contains(needle))
-        || [
-            "fetch(",
-            "requests.",
-            "urllib.",
-            "http.get(",
-            "https.get(",
-            "invoke-webrequest",
-            "invoke-restmethod",
-        ]
-        .iter()
-        .any(|needle| compact.contains(needle))
+    }) || ADDRESSES.found_in(text.normal)
+        || CALLS.found_in(text.compact())
 }
 
 fn sensitive_path(path: &Path) -> bool {
@@ -600,15 +554,16 @@ fn sensitive_path(path: &Path) -> bool {
     })
 }
 
-fn has_secret_access(text: &str, compact: &str, words: &[&str]) -> bool {
-    secret_access_except_references(text, compact, words) || has_variable_reference(text)
+fn has_secret_access(text: &Text) -> bool {
+    secret_access_except_references(text.normal, text.compact(), text.words())
+        || has_variable_reference(text.normal)
 }
 
 /// Every clause of the rules-version-2 secret test except the `$` clause.
 /// Rules version 3 runs these clauses unchanged (owner decision 2026-11-20,
 /// round 6); only matches that are a plain variable reference are dropped.
 fn secret_access_except_references(text: &str, compact: &str, words: &[&str]) -> bool {
-    [
+    static PLACES: Needles<8> = Needles::new([
         ".ssh",
         ".aws/",
         ".aws\\",
@@ -617,29 +572,27 @@ fn secret_access_except_references(text: &str, compact: &str, words: &[&str]) ->
         ".git-credentials",
         "-----begin private key",
         "-----begin rsa private key",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle))
+    ]);
+    static READS: Needles<10> = Needles::new([
+        "process.env",
+        "os.environ",
+        "os.getenv(",
+        "getenv(",
+        "env::var(",
+        "env::vars(",
+        "env::var_os(",
+        "env::vars_os(",
+        "$env:",
+        "environment.getenvironmentvariable(",
+    ]);
+    PLACES.found_in(text)
         || words.iter().any(|word| {
             word.starts_with("aws_")
                 || (word.contains('_') && word.split('_').any(|part| part == "token"))
         })
         || has_credential_key_syntax(text, "token", &['='])
         || has_credential_key_syntax(text, "authorization", &[':', '='])
-        || [
-            "process.env",
-            "os.environ",
-            "os.getenv(",
-            "getenv(",
-            "env::var(",
-            "env::vars(",
-            "env::var_os(",
-            "env::vars_os(",
-            "$env:",
-            "environment.getenvironmentvariable(",
-        ]
-        .iter()
-        .any(|needle| compact.contains(needle))
+        || READS.found_in(compact)
 }
 
 /// The `$` clause of the rules-version-2 secret test: any `$name` or `${`.
@@ -668,52 +621,33 @@ fn has_credential_key_syntax(text: &str, key: &str, separators: &[char]) -> bool
     })
 }
 
-fn shell_tokens(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    for c in text.chars() {
-        let separator = matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '\n');
-        if c.is_whitespace() || separator || matches!(c, '\'' | '"' | '`') {
-            if !token.is_empty() {
-                tokens.push(std::mem::take(&mut token));
-            }
-            if separator {
-                tokens.push(c.to_string());
-            }
-        } else {
-            token.push(c);
-        }
-    }
-    if !token.is_empty() {
-        tokens.push(token);
-    }
-    tokens
-}
-
 fn command_name(token: &str) -> &str {
-    token.rsplit(['/', '\\']).next().map_or(token, |name| name)
+    token
+        .bytes()
+        .rposition(|b| matches!(b, b'/' | b'\\'))
+        .map_or(token, |at| &token[at + 1..])
 }
 
-fn command_end(tokens: &[String], start: usize) -> usize {
+fn command_end(tokens: &[&str], start: usize) -> usize {
     tokens
         .iter()
         .enumerate()
         .skip(start)
         .take(80)
-        .find(|(_, token)| matches!(token.as_str(), ";" | "&" | "|" | "\n"))
+        .find(|(_, token)| matches!(**token, ";" | "&" | "|" | "\n"))
         .map_or(tokens.len().min(start + 80), |(index, _)| index)
 }
 
-fn is_downloader(token: &str) -> bool {
+fn is_downloader(command: &str) -> bool {
     matches!(
-        command_name(token),
+        command,
         "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
     )
 }
 
-fn is_interpreter(token: &str) -> bool {
+fn is_interpreter(command: &str) -> bool {
     matches!(
-        command_name(token),
+        command,
         "sh" | "bash"
             | "zsh"
             | "fish"
@@ -736,34 +670,45 @@ fn is_interpreter(token: &str) -> bool {
     )
 }
 
-fn has_download_execution(tokens: &[String], compact: &str) -> bool {
-    for (index, token) in tokens
+fn has_download_execution(text: &Text) -> bool {
+    static EVALUATED: Needles<7> = Needles::new([
+        "exec(requests.",
+        "eval(requests.",
+        "exec(urllib.",
+        "eval(urllib.",
+        "exec(urlopen(",
+        "eval(awaitfetch(",
+        "eval(fetch(",
+    ]);
+    let (tokens, commands) = (text.tokens(), text.commands());
+    let runs = |token: &str| is_interpreter(command_name(token));
+    for (index, command) in commands
         .iter()
         .enumerate()
-        .filter(|(_, token)| is_downloader(token))
+        .filter(|(_, command)| is_downloader(command))
     {
         let limit = tokens.len().min(index + 160);
         let following = &tokens[index + 1..limit];
         // A pipe into an interpreter, including common command wrappers.
         for (offset, next) in following.iter().enumerate() {
-            if next == "|" {
+            if *next == "|" {
                 let after = &following[offset + 1..];
                 if after
                     .iter()
                     .take(5)
-                    .take_while(|arg| !matches!(arg.as_str(), ";" | "&" | "\n" | "|"))
-                    .any(|arg| is_interpreter(arg))
+                    .take_while(|arg| !matches!(**arg, ";" | "&" | "\n" | "|"))
+                    .any(|arg| runs(arg))
                 {
                     return true;
                 }
             }
-            if matches!(next.as_str(), ";" | "&" | "\n") {
+            if matches!(*next, ";" | "&" | "\n") {
                 break;
             }
         }
         // bash <(curl ...), eval "$(curl ...)", and similar substitutions.
         let before = &tokens[index.saturating_sub(12)..index];
-        if before.iter().any(|arg| is_interpreter(arg)) && before.iter().any(|arg| arg == "(") {
+        if before.iter().any(|arg| runs(arg)) && before.contains(&"(") {
             return true;
         }
         let end = command_end(tokens, index + 1);
@@ -771,11 +716,11 @@ fn has_download_execution(tokens: &[String], compact: &str) -> bool {
         let mut targets = Vec::new();
         for (offset, arg) in args.iter().enumerate() {
             if matches!(
-                arg.as_str(),
+                *arg,
                 "-o" | "--output" | "--output-document" | "-outfile" | ">"
             ) {
-                if let Some(target) = args.get(offset + 1).filter(|target| target.as_str() != "-") {
-                    targets.push(target.as_str());
+                if let Some(target) = args.get(offset + 1).filter(|target| **target != "-") {
+                    targets.push(*target);
                 }
             } else if let Some(target) = arg
                 .strip_prefix("--output=")
@@ -790,45 +735,35 @@ fn has_download_execution(tokens: &[String], compact: &str) -> bool {
             }
         }
         // wget also writes the URL basename when no output option is supplied.
-        if command_name(token) == "wget" && targets.is_empty() {
+        if *command == "wget" && targets.is_empty() {
             for arg in args.iter().filter(|arg| arg.contains("://")) {
                 if let Some(name) = arg.rsplit('/').next().filter(|name| !name.is_empty()) {
                     targets.push(name);
                 }
             }
         }
+        // The commands are read before the paths: there can be eighty of
+        // each, and few places in a text start a command.
         for execution in end..limit {
-            if targets
+            let start = execution.saturating_sub(8).max(end);
+            let earlier = &tokens[start..execution];
+            let starts_command = earlier
                 .iter()
-                .any(|target| same_script_path(target, &tokens[execution]))
-            {
-                let start = execution.saturating_sub(8).max(end);
-                let earlier = &tokens[start..execution];
-                if earlier
+                .rev()
+                .take_while(|arg| !matches!(**arg, ";" | "&" | "\n" | "|"))
+                .any(|arg| runs(arg))
+                || (execution > 0 && matches!(tokens[execution - 1], ";" | "&" | "\n" | "|"));
+            if starts_command
+                && targets
                     .iter()
-                    .rev()
-                    .take_while(|arg| !matches!(arg.as_str(), ";" | "&" | "\n" | "|"))
-                    .any(|arg| is_interpreter(arg))
-                    || (execution > 0
-                        && matches!(tokens[execution - 1].as_str(), ";" | "&" | "\n" | "|"))
-                {
-                    return true;
-                }
+                    .any(|target| same_script_path(target, tokens[execution]))
+            {
+                return true;
             }
         }
     }
     // Downloads evaluated directly by common scripting runtimes.
-    [
-        "exec(requests.",
-        "eval(requests.",
-        "exec(urllib.",
-        "eval(urllib.",
-        "exec(urlopen(",
-        "eval(awaitfetch(",
-        "eval(fetch(",
-    ]
-    .iter()
-    .any(|needle| compact.contains(needle))
+    EVALUATED.found_in(text.compact())
 }
 
 fn same_script_path(left: &str, right: &str) -> bool {
