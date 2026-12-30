@@ -196,6 +196,17 @@ pub fn older_rules(vault_root: &Path) -> Result<usize> {
 
 /// Compare every stored audit with the current rules without writing.
 pub fn rules_upgrade(vault: &crate::vault::Vault) -> Result<RulesUpgrade> {
+    Ok(rules_upgrade_audits(vault)?.0)
+}
+
+/// Current audits by skill id.
+pub(crate) type CurrentAudits = std::collections::BTreeMap<String, Audit>;
+
+/// [`rules_upgrade`], with the audits it made for [`would_refresh`].
+pub(crate) fn rules_upgrade_audits(
+    vault: &crate::vault::Vault,
+) -> Result<(RulesUpgrade, CurrentAudits)> {
+    let mut audits = CurrentAudits::new();
     let mut upgrade = RulesUpgrade {
         rules_version: RULES_VERSION,
         ..RulesUpgrade::default()
@@ -210,7 +221,7 @@ pub fn rules_upgrade(vault: &crate::vault::Vault) -> Result<RulesUpgrade> {
         }
         let current = audit_skill(&vault.root.join("skills").join(&record.id))?;
         let change = LevelChange {
-            id: record.id,
+            id: record.id.clone(),
             from: stored.level.clone(),
             to: current.level.clone(),
         };
@@ -219,8 +230,9 @@ pub fn rules_upgrade(vault: &crate::vault::Vault) -> Result<RulesUpgrade> {
             std::cmp::Ordering::Less => upgrade.lowered.push(change),
             std::cmp::Ordering::Equal => upgrade.unchanged += 1,
         }
+        audits.insert(record.id, current);
     }
-    Ok(upgrade)
+    Ok((upgrade, audits))
 }
 
 /// Inspect every file in a skill as data and report the highest finding level.
@@ -232,9 +244,15 @@ pub fn audit_skill(path: &Path) -> Result<Audit> {
     audit_skill_checked(path, &|| Ok(()))
 }
 
+#[cfg(test)]
+/// Every folder audited, for tests that count the audits of a skill.
+pub(crate) static AUDITED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// `audit_skill` that calls `check` before each entry, so a cancel stops the
 /// walk of one big skill (sec1-3, 0.11 review).
 pub(crate) fn audit_skill_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<Audit> {
+    #[cfg(test)]
+    AUDITED.lock().unwrap().push(path.to_path_buf());
     let root = hash::checked_absolute_path(path)?;
     if !hash::checked_metadata(&root)?.is_dir() {
         return Err(Error::new(
@@ -1030,6 +1048,23 @@ pub fn refresh(
     ids: &[String],
     dry_run: bool,
 ) -> Result<crate::EditResult> {
+    refresh_from(vault, ids, dry_run, CurrentAudits::new())
+}
+
+/// Whether [`refresh`] of every skill would change anything, with every check
+/// it makes, from audits made just before. It is for a preview: applying one
+/// audits every skill again.
+pub(crate) fn would_refresh(vault: &crate::vault::Vault, audits: CurrentAudits) -> Result<bool> {
+    Ok(!refresh_from(vault, &[], true, audits)?.changed.is_empty())
+}
+
+/// A skill that is not in `audits` is audited here.
+fn refresh_from(
+    vault: &crate::vault::Vault,
+    ids: &[String],
+    dry_run: bool,
+    mut audits: CurrentAudits,
+) -> Result<crate::EditResult> {
     let _state_guard = crate::state::write_guard(&vault.index_path, dry_run)?;
     let selected = if ids.is_empty() {
         vault.records()?.into_iter().map(|r| r.id).collect()
@@ -1040,7 +1075,10 @@ pub fn refresh(
     for id in selected {
         crate::vault::validate_id(&id)?;
         let mut metadata = crate::edit::read_metadata(vault, &id)?;
-        let current = audit_skill(&vault.root.join("skills").join(&id))?;
+        let current = match audits.remove(&id) {
+            Some(audit) => audit,
+            None => audit_skill(&vault.root.join("skills").join(&id))?,
+        };
         // Every skill is re-audited; only an audit that differs is written, so
         // an unchanged skill's metadata keeps its bytes and the commit holds
         // the actual changes only.
