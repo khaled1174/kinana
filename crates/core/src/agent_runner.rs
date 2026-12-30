@@ -221,7 +221,7 @@ pub mod pi;
 #[cfg(unix)]
 mod process_table;
 #[cfg(unix)]
-use process_table::Started;
+use process_table::{Process, Started};
 #[cfg(not(unix))]
 type Started = ();
 mod response;
@@ -1525,7 +1525,9 @@ impl OwnedChild {
     /// Adds what is below the agent now to `seen`. A PID seen with another
     /// start time is another process.
     fn record_descendants(&mut self) {
-        for entry in descendants(self.child.id()) {
+        // Not waited for yet, so the agent itself must be in the table.
+        let agent = self.child.id();
+        for entry in descendants(agent, &process_table::snapshot(Some(agent))) {
             if !self.seen.contains(&entry) {
                 self.seen.push(entry);
             }
@@ -1541,19 +1543,23 @@ impl Drop for OwnedChild {
     }
 }
 
-/// Every process below `root`, from one snapshot. A tool may start its
-/// command in a process group of its own (Pi's bash tool is `detached`), which
-/// a group kill alone would miss.
+/// Every process below `root` in `table`. A tool may start its command in a
+/// process group of its own (Pi's bash tool is `detached`), which a group kill
+/// alone would miss. Never the first process or Kinana itself, whatever the
+/// table says: to `kill`, -1 means every process of the user.
 #[cfg(unix)]
-fn descendants(root: u32) -> Vec<(u32, Started)> {
-    let table = process_table::snapshot();
+fn descendants(root: u32, table: &[Process]) -> Vec<(u32, Started)> {
+    let refused = [0, 1, std::process::id()];
     let mut pids = vec![root];
     let mut found = Vec::new();
     let mut index = 0;
     while index < pids.len() {
         let parent = pids[index];
-        for process in &table {
-            if process.parent == parent && !pids.contains(&process.pid) {
+        for process in table {
+            if process.parent == parent
+                && !pids.contains(&process.pid)
+                && !refused.contains(&process.pid)
+            {
                 pids.push(process.pid);
                 found.push((process.pid, process.started.clone()));
             }
@@ -1561,6 +1567,33 @@ fn descendants(root: u32) -> Vec<(u32, Started)> {
         index += 1;
     }
     found
+}
+
+/// Which of the processes below the agent to stop, given the table `now`:
+/// those just found (`live`), unless their PID is now another process, and
+/// those recorded while it ran (`seen`) that are still the same process.
+#[cfg(unix)]
+fn to_stop(live: Vec<(u32, Started)>, seen: &[(u32, Started)], now: &[Process]) -> Vec<u32> {
+    let is = |process: &Process, pid: u32, started: &Started| {
+        process.pid == pid && process.started.matches(started)
+    };
+    let mut pids: Vec<u32> = Vec::new();
+    for (pid, started) in live {
+        // One that has just ended may leave its group behind, and no other
+        // process gets that PID while the group exists.
+        let reused = now
+            .iter()
+            .any(|process| process.pid == pid && !is(process, pid, &started));
+        if !reused {
+            pids.push(pid);
+        }
+    }
+    for (pid, started) in seen {
+        if !pids.contains(pid) && now.iter().any(|process| is(process, *pid, started)) {
+            pids.push(*pid);
+        }
+    }
+    pids
 }
 
 fn kill_process_group(child: &mut Child, seen: &[(u32, Started)]) {
@@ -1577,7 +1610,7 @@ fn kill_process_group(child: &mut Child, seen: &[(u32, Started)]) {
         };
         // One quick snapshot while the leader may still live (its children
         // are reparented once it dies), then the owned group at once.
-        let live = descendants(child.id());
+        let live = descendants(child.id(), &process_table::snapshot(None));
         // CommandExt::process_group(0) made this PID the owned group leader.
         // A negative PID targets descendants even when the leader has exited.
         kill(format!("-{}", child.id()));
@@ -1585,14 +1618,8 @@ fn kill_process_group(child: &mut Child, seen: &[(u32, Started)]) {
         // agent ran and still the same process (same start time). A process
         // started and left within one recording interval can escape; only an
         // OS sandbox closes that (pending owner decision).
-        let now = process_table::snapshot();
-        let mut others: Vec<u32> = live.into_iter().map(|(pid, _)| pid).collect();
-        for (pid, start) in seen {
-            if !others.contains(pid) && now.iter().any(|p| p.pid == *pid && p.started == *start) {
-                others.push(*pid);
-            }
-        }
-        for pid in others {
+        let now = process_table::snapshot(None);
+        for pid in to_stop(live, seen, &now) {
             kill(format!("-{pid}"));
             kill(pid.to_string());
         }
@@ -2634,7 +2661,7 @@ mod tests {
                 .unwrap()
         };
         let mut other = sleeper();
-        let started = process_table::snapshot()
+        let started = process_table::snapshot(None)
             .into_iter()
             .find(|process| process.pid == other.id())
             .unwrap()
@@ -2661,10 +2688,82 @@ mod tests {
         assert!(!other.wait().unwrap().success());
     }
 
+    #[test]
+    fn only_the_recorded_processes_are_stopped() {
+        let at = |text: &str| Started::Listed(format!("Wed Dec 30 08:04:{text} 2026"));
+        let row = |pid, parent, text: &str| Process {
+            pid,
+            parent,
+            started: at(text),
+        };
+        let now = [row(5, 1, "05"), row(6, 1, "06"), row(7, 1, "07")];
+        let stop =
+            |live: &[(u32, Started)], seen: &[(u32, Started)]| to_stop(live.to_vec(), seen, &now);
+        assert_eq!(stop(&[(5, at("05"))], &[(6, at("06"))]), [5, 6]);
+        // Another process has the PID now.
+        assert_eq!(stop(&[(5, at("04"))], &[(6, at("05"))]), [0; 0]);
+        // Reused, and the second one recorded too.
+        assert_eq!(stop(&[], &[(6, at("05")), (6, at("06"))]), [6]);
+        // Just ended (its group may remain), and ended long ago.
+        assert_eq!(stop(&[(8, at("08"))], &[(9, at("09"))]), [8]);
+        // No table: what was found below the agent is stopped all the same.
+        assert_eq!(to_stop(vec![(5, at("05"))], &[(6, at("06"))], &[]), [5]);
+    }
+
+    /// `kill -- -1` would stop every process of the user.
+    #[test]
+    fn the_first_process_and_kinana_itself_are_never_below_the_agent() {
+        let own = std::process::id();
+        let root = own + 1;
+        let started = Started::Listed("Wed Dec 30 08:04:44 2026".into());
+        let row = |pid, parent| Process {
+            pid,
+            parent,
+            started: started.clone(),
+        };
+        let table = [
+            row(0, root),
+            row(1, root),
+            row(own, root),
+            row(root, own + 2),
+            row(own + 2, root),
+            row(own + 3, own + 2),
+        ];
+        let below: Vec<u32> = descendants(root, &table)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        assert_eq!(below, [own + 2, own + 3]);
+    }
+
+    /// One read that fell back to `ps` does not lose a recorded process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_recorded_from_one_source_is_found_in_the_other() {
+        let kernel = |second: i64| Started::Kernel(1_798_617_884 + second, 123_456);
+        let listed = Started::Listed("Wed Dec 30 08:04:44 2026".into());
+        let row = |started| Process {
+            pid: 5,
+            parent: 1,
+            started,
+        };
+        assert_eq!(
+            to_stop(vec![], &[(5, kernel(0))], &[row(listed.clone())]),
+            [5]
+        );
+        assert_eq!(
+            to_stop(vec![], &[(5, listed.clone())], &[row(kernel(0))]),
+            [5]
+        );
+        assert_eq!(to_stop(vec![], &[(5, listed)], &[row(kernel(1))]), [0; 0]);
+    }
+
     /// The regression this guards: a `ps` every 20 ms while the agent thinks.
     #[cfg(target_os = "macos")]
     #[test]
     fn waiting_for_an_agent_starts_no_ps() {
+        // The first table of the program is compared with `ps`, once.
+        process_table::snapshot(None);
         let started = || process_table::tests::PS_STARTED.with(std::cell::Cell::get);
         let before = started();
         let (directory, result) = perl_agent(
