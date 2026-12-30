@@ -468,6 +468,40 @@ fn damaged_local_state_is_never_reported_as_unchanged() {
     assert_eq!(operations, (1, 1));
 }
 
+/// Git fetches the objects a partial clone lacks when a command needs them.
+/// Checking for updates must not, from the vault's own remote or any other.
+#[test]
+fn a_vault_without_all_its_objects_is_compared_by_download() {
+    let f = Fixture::new(&["one"]);
+    // Gives the imported metadata a later version, so a clone lacks the first.
+    let meta = f.s.vault.join("meta/one-a.toml");
+    let text = fs::read_to_string(&meta).unwrap();
+    fs::write(&meta, format!("{text}\n# A note.\n")).unwrap();
+    git(&f.s.vault, &["commit", "-qam", "Edit"]);
+    let remote = f.s.root.join("vault-remote");
+    fs::rename(&f.s.vault, &remote).unwrap();
+    git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", remote.display());
+    let vault = f.s.vault.to_str().unwrap();
+    git(
+        &f.s.root,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            "--filter=blob:none",
+            &url,
+            vault,
+        ],
+    );
+    let objects = || git(&f.s.vault, &["count-objects", "-v"]);
+    let before = objects();
+    let (items, operations) = f.outdated(0);
+    assert_eq!(codes(&items), [SAME; 3]);
+    assert_eq!(operations, (1, 1));
+    assert_eq!(objects(), before);
+}
+
 /// Kinana 0.10 and older let the source's `.gitattributes` change the bytes
 /// it imported, so the same commit and the recorded bytes prove nothing.
 /// UTF-7 leaves plain ASCII: the bytes do not show that they were converted.

@@ -1457,7 +1457,7 @@ pub(crate) struct Imported {
 }
 
 /// Read `Imported`, stopping when `check` fails. Refuses a history cut short,
-/// which cannot tell.
+/// which cannot tell, and fails when an object is not in the vault.
 pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Imported> {
     let repository = Repository::open(root)?;
     if repository.root.join(".git/shallow").exists() {
@@ -1465,7 +1465,13 @@ pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Im
     }
     let git = |args: &[&str], input: String| {
         checked(output_unless(
-            repository.command().args(args),
+            // A partial clone would ask its own remote for what it lacks and
+            // write it into the vault. Older Git knows only the second one.
+            repository
+                .command()
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .args(args),
             input,
             check,
         )?)
