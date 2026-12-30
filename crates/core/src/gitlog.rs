@@ -1,7 +1,7 @@
-use crate::{Error, Result, SourceInfo, UndoReport};
+use crate::{Error, Result, SkillMetadata, SourceInfo, UndoReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,14 +212,13 @@ impl Repository {
                 "Vault .git/info/attributes contains rules not owned by Kinana",
             ));
         }
-        let config = checked(
+        let config = checked(started(
             command_with(&git_executable, &root)
                 .arg("config")
                 .arg("--file")
                 .arg(git.join("config"))
-                .args(["--no-includes", "--null", "--list"])
-                .output()?,
-        )?;
+                .args(["--no-includes", "--null", "--list"]),
+        )?)?;
         let mut name = "Kinana".to_string();
         let mut email = "kinana@localhost".to_string();
         for entry in config.stdout.split(|byte| *byte == 0) {
@@ -267,12 +266,11 @@ impl Repository {
             name,
             email,
         };
-        checked(
+        checked(started(
             repository
                 .command()
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .output()?,
-        )?;
+                .args(["rev-parse", "--is-inside-work-tree"]),
+        )?)?;
         Ok(repository)
     }
 
@@ -1462,6 +1460,191 @@ pub(crate) fn changed_since(root: &Path, from: &str, paths: &[String]) -> Result
         .collect::<Vec<_>>();
     changed.sort();
     Ok(changed)
+}
+
+/// What the vault's own history proves about its GitHub skills.
+#[derive(Default)]
+pub(crate) struct Imported {
+    /// Whether each file under `skills/` is executable. A file that any
+    /// commit gave another permission is left out: the last change may be the
+    /// user's own, not the source's.
+    pub executable: BTreeMap<String, bool>,
+    /// The metadata each skill had when Kinana itself imported or updated it.
+    pub written: BTreeMap<String, Vec<SkillMetadata>>,
+}
+
+/// Read `Imported`, stopping when `check` fails. Refuses a history cut short,
+/// which cannot tell, and fails when an object is not in the vault.
+pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Imported> {
+    let repository = Repository::open(root)?;
+    if repository.root.join(".git/shallow").exists() {
+        return Err(unsafe_repository("The vault's Git history is incomplete"));
+    }
+    let git = |args: &[&str], input: String| {
+        checked(output_unless(
+            // A partial clone would ask its own remote for what it lacks and
+            // write it into the vault. Older Git knows only the second one.
+            repository
+                .command()
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .args(args),
+            input,
+            check,
+        )?)
+    };
+    let tree = git(
+        &["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "skills"],
+        String::new(),
+    )?;
+    let mut executable = BTreeMap::new();
+    for entry in nul_paths(&tree.stdout)? {
+        if let Some((fields, path)) = entry.split_once('\t') {
+            executable.insert(path.to_owned(), fields.starts_with("100755 "));
+        }
+    }
+    let log = [
+        "log",
+        "--raw",
+        "-z",
+        "--format=",
+        "--no-abbrev",
+        "--no-renames",
+        "--root",
+        // The vault's attributes make every file binary, which `-G` skips.
+        "--text",
+    ];
+    let mut every = log.to_vec();
+    every.extend(["-m", "HEAD", "--", ":(top,literal)skills"]);
+    for (change, path) in raw_changes(&git(&every, String::new())?.stdout)? {
+        // The old and the new mode; an absent file has none.
+        for mode in change.split(' ').take(2) {
+            if mode != "000000"
+                && executable
+                    .get(path)
+                    .is_some_and(|is_executable| *is_executable != (mode == "100755"))
+            {
+                executable.remove(path);
+            }
+        }
+    }
+
+    // The commits `add` and `update` make, where they recorded the source.
+    // They also touch metadata they only add a location to.
+    let mut recorded = log.to_vec();
+    recorded.extend([
+        "--extended-regexp",
+        "--grep=^Import [0-9]+ skill\\(s\\); record discovered locations$",
+        "--grep=^Update source ",
+        "-G^[[:space:]]*(content_hash|commit) = ",
+        "HEAD",
+        "--",
+        ":(top,literal)meta",
+    ]);
+    let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (change, path) in raw_changes(&git(&recorded, String::new())?.stdout)? {
+        let id = path
+            .strip_prefix("meta/")
+            .and_then(|name| name.strip_suffix(".toml"));
+        if let (Some(id), Some(blob)) = (id, change.split(' ').nth(3))
+            && blob.bytes().any(|byte| byte != b'0')
+        {
+            ids.entry(blob.into()).or_default().insert(id.into());
+        }
+    }
+    let mut written: BTreeMap<String, Vec<SkillMetadata>> = BTreeMap::new();
+    let blobs = ids.keys().map(|blob| format!("{blob}\n")).collect();
+    let objects = git(&["cat-file", "--batch"], blobs)?;
+    let mut rest = objects.stdout.as_slice();
+    // `<blob> blob <size>`, the bytes and a line end.
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..end]).to_string();
+        rest = &rest[end + 1..];
+        let [blob, "blob", size] = header.split(' ').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let bytes = size
+            .parse::<usize>()
+            .ok()
+            .and_then(|size| rest.split_at_checked(size))
+            .ok_or_else(|| Error::new("GIT_ERROR", "Truncated Git object"))?;
+        rest = bytes.1.get(1..).unwrap_or_default();
+        if let Ok(meta) = toml::from_str::<SkillMetadata>(&String::from_utf8_lossy(bytes.0)) {
+            for id in ids.get(blob).into_iter().flatten() {
+                written.entry(id.clone()).or_default().push(meta.clone());
+            }
+        }
+    }
+    Ok(Imported {
+        executable,
+        written,
+    })
+}
+
+/// `log --raw -z --format=`: `<old mode> <new mode> <old id> <new id> <kind>`
+/// and the path of each change.
+fn raw_changes(bytes: &[u8]) -> Result<Vec<(&str, &str)>> {
+    let mut fields = nul_paths(bytes)?.into_iter();
+    let mut changes = Vec::new();
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        changes.push((change.trim_start_matches(['\n', ':']), path));
+    }
+    Ok(changes)
+}
+
+/// `Command::output`, starting in turn with the processes of running fetches.
+fn started(command: &mut Command) -> Result<Output> {
+    let child = crate::sources::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    Ok(child.wait_with_output()?)
+}
+
+/// `started` with `input`, for work beside running fetches: it is
+/// stopped when `check` fails.
+fn output_unless(
+    command: &mut Command,
+    input: String,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Output> {
+    check()?;
+    let mut child = crate::sources::spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let missing = || Error::new("GIT_ERROR", "Git started without its pipes");
+    let mut stdin = child.stdin.take().ok_or_else(missing)?;
+    let mut stdout = child.stdout.take().ok_or_else(missing)?;
+    let mut stderr = child.stderr.take().ok_or_else(missing)?;
+    std::thread::scope(|scope| {
+        // Git answers while it still reads its input. A write or read that
+        // fails belongs to a Git that ended, and its status says so.
+        scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let mut pause = std::time::Duration::from_millis(1);
+        while !(output.is_finished() && errors.is_finished()) {
+            if let Err(stopped) = check() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(stopped);
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(25));
+        }
+        let failed = || Error::new("GIT_ERROR", "Git output worker failed");
+        Ok(Output {
+            status: child.wait()?,
+            stdout: output.join().map_err(|_| failed())??,
+            stderr: errors.join().map_err(|_| failed())??,
+        })
+    })
 }
 
 /// Paths Git tracks under `prefix`, relative to the vault root. Read from the

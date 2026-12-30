@@ -28,7 +28,9 @@ use support::Sandbox;
 const WRAPPER: &str = r#"#!/usr/bin/python3
 import os,sys
 args=sys.argv[1:]
-for op in ['clone','fetch']:
+# Whatever a redirect below misses fails here: real git may open no network.
+os.environ['GIT_ALLOW_PROTOCOL']='file'
+for op in ['clone','fetch','ls-remote']:
  if op in args:
   args=[os.environ['SOURCE_FIXTURE_REPO'] if x=='https://github.com/fixture/skills.git' else x for x in args]
   pos=args.index(op);args[pos:pos]=['-c','protocol.file.allow=always']

@@ -417,7 +417,7 @@ fn github_add_uses_a_controlled_local_clone_and_records_canonical_provenance() {
     let tools = sandbox.root.join("tools");
     fs::create_dir(&tools).unwrap();
     let wrapper = tools.join("git");
-    fs::write(&wrapper,"#!/bin/sh\nclone=no\nlast=\nfor arg do\n [ \"$arg\" = clone ] && clone=yes\n last=$arg\ndone\nif [ \"$clone\" = yes ]; then\n exec \"$KINANA_TEST_REAL_GIT\" -c protocol.file.allow=always clone --depth 1 --no-checkout --branch main \"$KINANA_TEST_LOCAL_REPO\" \"$last\"\nfi\nexec \"$KINANA_TEST_REAL_GIT\" \"$@\"\n").unwrap();
+    fs::write(&wrapper,"#!/bin/sh\nexport GIT_ALLOW_PROTOCOL=file\nclone=no\nlast=\nfor arg do\n [ \"$arg\" = clone ] && clone=yes\n last=$arg\ndone\nif [ \"$clone\" = yes ]; then\n exec \"$KINANA_TEST_REAL_GIT\" -c protocol.file.allow=always clone --depth 1 --no-checkout --branch main \"$KINANA_TEST_LOCAL_REPO\" \"$last\"\nfi\nexec \"$KINANA_TEST_REAL_GIT\" \"$@\"\n").unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let inherited = std::env::var_os("PATH").unwrap();
     let path =

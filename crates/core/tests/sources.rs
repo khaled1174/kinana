@@ -687,6 +687,8 @@ if read -r ignored; then exit 91; fi
 printf '%s\n' "$@" >> "$SOURCE_TEST_LOG"
 operation=
 branch=
+# Whatever a redirect below misses fails here: real git may open no network.
+export GIT_ALLOW_PROTOCOL=file
 previous=
 last=
 for argument do

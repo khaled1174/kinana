@@ -136,6 +136,8 @@ fn noise(length: usize) -> Vec<u8> {
 /// (a checkout that writes more than its blobs).
 const WRAPPER: &str = r#"#!/bin/sh
 set -eu
+# Whatever a redirect below misses fails here: real git may open no network.
+export GIT_ALLOW_PROTOCOL=file
 root="$KINANA_FAKE_ROOT"
 {
   printf 'home=%s\n' "${HOME-unset}"
