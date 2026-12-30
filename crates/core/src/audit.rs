@@ -13,6 +13,8 @@ pub(crate) use forms::stored_form_shown;
 mod forms;
 mod packages;
 mod precision;
+#[cfg(test)]
+mod reference;
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 use yaml_rust2::{Yaml, YamlLoader};
