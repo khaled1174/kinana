@@ -185,7 +185,7 @@ fn one_pass_answers_as_separate_reads() {
     }
 }
 
-fn json(record: &SkillRecord) -> String {
+pub(super) fn json(record: &SkillRecord) -> String {
     serde_json::to_string(record).unwrap()
 }
 

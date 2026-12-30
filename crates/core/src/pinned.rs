@@ -631,6 +631,8 @@ mod sys {
 
     /// `name` (one component) opened relative to `dir`, never through a link.
     pub(super) fn open_at(dir: &File, name: &OsStr, flags: c_int) -> io::Result<File> {
+        #[cfg(test)]
+        crate::vault::probe::call();
         let name = CString::new(name.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
         // SAFETY: `dir` is an open descriptor and `name` is NUL-terminated,

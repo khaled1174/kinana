@@ -47,6 +47,8 @@ pub(crate) fn validate_path(path: &Path) -> Result<PathBuf> {
             Component::CurDir => continue,
             _ => checked.push(component.as_os_str()),
         }
+        #[cfg(test)]
+        crate::vault::probe::call();
         match fs::symlink_metadata(&checked) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::new(

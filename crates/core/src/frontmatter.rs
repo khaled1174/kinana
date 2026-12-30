@@ -114,6 +114,8 @@ pub(crate) fn read_skill_text(path: &Path) -> Result<(SkillManifest, String)> {
     let mut current = std::path::PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        #[cfg(test)]
+        crate::vault::probe::call();
         if fs::symlink_metadata(&current)?.file_type().is_symlink() {
             return Err(Error::new(
                 "SYMLINK_REJECTED",
