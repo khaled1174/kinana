@@ -9,6 +9,11 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[cfg(test)]
+pub(crate) mod probe;
+#[cfg(test)]
+mod read_tests;
+
 /// Inside the vault's `.git`: the revert commit of an undo whose refresh of
 /// `dist/` and the index failed (0.7 item 25).
 const UNFINISHED_UNDO: &str = "kinana-undo-unfinished";
@@ -399,6 +404,14 @@ impl Vault {
 
     /// Read the source files each time. The SQLite cache is never authoritative.
     pub fn records(&self) -> Result<Vec<SkillRecord>> {
+        let skills = self.read_all()?;
+        Ok(skills.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// Every skill in ID order, with the metadata its record was made from.
+    /// One command reads the vault once and passes this on; nothing keeps it
+    /// for the next command.
+    pub(crate) fn read_all(&self) -> Result<Vec<(SkillRecord, SkillMetadata)>> {
         self.config()?;
         require_directory(&self.root.join("skills"))?;
         require_directory(&self.root.join("meta"))?;
@@ -418,9 +431,12 @@ impl Vault {
             ids.push(id);
         }
         ids.sort();
-        let mut records = Vec::with_capacity(ids.len());
+        let mut skills = Vec::with_capacity(ids.len());
         for id in &ids {
-            records.push(self.read_detail(id)?.skill);
+            #[cfg(test)]
+            probe::skill();
+            let detail = self.read_detail(id)?;
+            skills.push((detail.skill, detail.metadata));
         }
         // Metadata without a matching source is also inconsistent, rather than
         // silently disappearing from a file-backed inventory.
@@ -450,10 +466,16 @@ impl Vault {
                 ));
             }
         }
-        Ok(records)
+        Ok(skills)
     }
 
     pub fn list(&self, filter: &ListFilter) -> Result<Vec<SkillRecord>> {
+        self.check_filter(filter)?;
+        let listed = filtered(filter, self.read_all()?);
+        Ok(listed.into_iter().map(|(record, _)| record).collect())
+    }
+
+    pub(crate) fn check_filter(&self, filter: &ListFilter) -> Result<()> {
         if let Some(agent) = &filter.agent
             && !matches!(agent.as_str(), "claude" | "codex" | "cursor")
         {
@@ -478,32 +500,7 @@ impl Vault {
                 }
             }
         }
-        // All supported agents accept the common manifest; phase one has no activation data.
-        let mut records: Vec<_> = self
-            .records()?
-            .into_iter()
-            .filter(|record| {
-                (!filter.pinned || record.pinned)
-                    && filter
-                        .category
-                        .as_ref()
-                        .is_none_or(|category| &record.category == category)
-                    && filter
-                        .stack
-                        .as_ref()
-                        .is_none_or(|stack| record.stack.contains(stack))
-                    && filter
-                        .stage
-                        .as_ref()
-                        .is_none_or(|stage| record.stage.contains(stage))
-                    && filter
-                        .audit
-                        .as_ref()
-                        .is_none_or(|audit| &record.audit_level == audit)
-            })
-            .collect();
-        records.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.id.cmp(&b.id)));
-        Ok(records)
+        Ok(())
     }
 
     pub fn show(&self, id: &str) -> Result<SkillDetail> {
@@ -536,8 +533,7 @@ impl Vault {
                 format!("Metadata ID {} does not match filename {id}", metadata.id),
             ));
         }
-        let manifest = frontmatter::read_skill(&skill_path)?;
-        let raw_skill_md = fs::read_to_string(&skill_path)?;
+        let (manifest, raw_skill_md) = frontmatter::read_skill_text(&skill_path)?;
         let description = match metadata.description.active.as_str() {
             "original" => manifest.description,
             "improved"
@@ -594,6 +590,35 @@ impl Vault {
             variants: Vec::new(),
         })
     }
+}
+
+/// The skills that pass a checked `filter`, favorites first, then by ID.
+pub(crate) fn filtered(
+    filter: &ListFilter,
+    mut skills: Vec<(SkillRecord, SkillMetadata)>,
+) -> Vec<(SkillRecord, SkillMetadata)> {
+    // All supported agents accept the common manifest; phase one has no activation data.
+    skills.retain(|(record, _)| {
+        (!filter.pinned || record.pinned)
+            && filter
+                .category
+                .as_ref()
+                .is_none_or(|category| &record.category == category)
+            && filter
+                .stack
+                .as_ref()
+                .is_none_or(|stack| record.stack.contains(stack))
+            && filter
+                .stage
+                .as_ref()
+                .is_none_or(|stage| record.stage.contains(stage))
+            && filter
+                .audit
+                .as_ref()
+                .is_none_or(|audit| &record.audit_level == audit)
+    });
+    skills.sort_by(|(a, _), (b, _)| b.pinned.cmp(&a.pinned).then(a.id.cmp(&b.id)));
+    skills
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {

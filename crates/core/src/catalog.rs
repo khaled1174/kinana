@@ -1,6 +1,7 @@
 //! File-backed catalog queries shared by desktop and CLI. Presentation stays outside core.
 use crate::{
-    Error, ListFilter, Result, SkillDetail, SkillRecord, edit, index, search, status, vault::Vault,
+    Error, ListFilter, Result, SkillDetail, SkillRecord, index, search, status,
+    vault::{Vault, filtered},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -131,6 +132,8 @@ pub struct BriefCatalog {
 
 struct Selection {
     config: crate::BoxConfig,
+    /// Every skill of the vault, whatever the filter.
+    ids: BTreeSet<String>,
     total: usize,
     warnings: Vec<String>,
     items: Vec<(CatalogItem, crate::SkillMetadata)>,
@@ -148,12 +151,20 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
     }
     let wants_auto = filter.state.as_deref() == Some(AUTO_UNREVIEWED);
     let config = vault.config()?;
-    let total = vault.records()?.len();
+    // The one read of the vault: the search, the filters and the bundles of
+    // `brief` all use it.
+    let skills = vault.read_all()?;
+    let total = skills.len();
+    let ids = skills.iter().map(|(skill, _)| skill.id.clone()).collect();
     let mut warnings = Vec::new();
     let matching = if filter.query.trim().is_empty() {
         None
     } else {
-        let found = search::search(vault, &filter.query)?;
+        let records = skills
+            .iter()
+            .map(|(skill, _)| skill.clone())
+            .collect::<Vec<_>>();
+        let found = search::search_read(vault, &filter.query, &records)?;
         warnings = found.warnings;
         Some(
             found
@@ -170,21 +181,22 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
     // unmarked, with a warning.
     let mut automatic: Option<std::collections::BTreeMap<String, BTreeSet<String>>> = None;
     let mut items = Vec::new();
-    for skill in vault.list(&ListFilter {
+    let listed = ListFilter {
         category: filter.category.clone(),
         stack: filter.stack.clone(),
         stage: filter.stage.clone(),
         audit: filter.audit.clone(),
         agent: filter.agent.clone(),
         pinned: filter.pinned,
-    })? {
+    };
+    vault.check_filter(&listed)?;
+    for (skill, meta) in filtered(&listed, skills) {
         if matching
             .as_ref()
             .is_some_and(|ids| !ids.contains(&skill.id))
         {
             continue;
         }
-        let meta = edit::read_metadata(vault, &skill.id)?;
         let state = if meta.proposal.is_some() {
             "proposal"
         } else if meta.classification.classified_by == "pending" {
@@ -233,6 +245,7 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
     }
     Ok(Selection {
         config,
+        ids,
         total,
         warnings,
         items,
@@ -353,7 +366,7 @@ pub fn brief(
         .skip((page - 1).saturating_mul(limit))
         .take(limit)
         .collect::<Vec<_>>();
-    let all_bundles = crate::bundles::list(vault)?;
+    let all_bundles = crate::bundles::list_known(vault, selection.ids)?;
     let bundles_total = all_bundles.len();
     let levels = crate::activation_risk::levels(
         vault,
