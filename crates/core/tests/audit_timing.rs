@@ -143,6 +143,7 @@ fn lines() -> Vec<(String, String)> {
         ("caret", "^ "),
         ("git push", "git push "),
         ("downloader", "curl https://x "),
+        ("downloader without a target", "curl "),
         ("pipe", "| "),
         ("quotes", "'\""),
     ] {

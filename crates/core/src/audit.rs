@@ -818,6 +818,9 @@ fn has_download_execution(text: &Text) -> bool {
                 }
             }
         }
+        if targets.is_empty() {
+            continue;
+        }
         // The commands are read before the paths: there can be eighty of
         // each, and few places in a text start a command.
         for execution in end..limit {

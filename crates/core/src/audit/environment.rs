@@ -570,7 +570,6 @@ pub(super) fn mask_templates(text: &str, tsx: bool) -> String {
 mod tests {
     use super::{Gaps, secret_name, write_gap_end};
 
-    /// Owner, 2026-11-24 (r7 item 4): these stay risky.
     /// Every place of every short text, asked for from left to right, some of
     /// them left out.
     #[test]
@@ -594,6 +593,7 @@ mod tests {
         }
     }
 
+    /// Owner, 2026-11-24 (r7 item 4): these stay risky.
     #[test]
     fn the_owners_secret_names_are_secret() {
         for name in [
