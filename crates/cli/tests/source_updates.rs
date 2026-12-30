@@ -41,13 +41,15 @@ impl Fixture {
         fs::write(&wrapper,r#"#!/usr/bin/python3
 import json,os,sys
 args=sys.argv[1:]
+# Whatever a redirect below misses fails here: real git may open no network.
+os.environ['GIT_ALLOW_PROTOCOL']='file'
 control=os.environ['SOURCE_FETCH_LOG']+'.fail-commit'
 if 'commit' in args and os.path.exists(control):
  with open(control) as source:failure=json.load(source)
  if failure.get('replace'):
   with open(failure['replace'],'w') as target:target.write('FOREIGN REPLACEMENT')
  sys.exit(79)
-for op in ['clone','fetch']:
+for op in ['clone','fetch','ls-remote']:
  if op in args:
   if os.environ.get('SOURCE_FAIL_FETCH')=='1': sys.exit(78)
   with open(os.environ['SOURCE_FETCH_LOG'],'a') as log:log.write(json.dumps({'operation':op,'args':args,'cwd':os.getcwd()})+'\n')
@@ -217,8 +219,10 @@ fn outdated_fetches_one_group_once_for_three_skills_and_does_not_write_permanent
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(operations.len(), 1);
-    assert_eq!(operations[0]["operation"], "fetch");
+    // One question about the reference, then one download for the group.
+    assert_eq!(operations.len(), 2, "{operations:?}");
+    assert_eq!(operations[0]["operation"], "ls-remote");
+    assert_eq!(operations[1]["operation"], "fetch");
     assert_eq!(report["items"].as_array().unwrap().len(), 3);
     assert_eq!(report["items"][0]["status"], "outdated");
     assert_eq!(report["items"][1]["status"], "source_advanced");
@@ -248,7 +252,7 @@ fn update_fetches_run_under_the_state_updates_folder() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(operations.len(), 3, "{operations:?}");
+    assert_eq!(operations.len(), 4, "{operations:?}");
     for operation in &operations {
         let cwd = PathBuf::from(operation["cwd"].as_str().unwrap());
         assert!(

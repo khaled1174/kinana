@@ -3,14 +3,18 @@ use crate::activation_transaction::{
     self as tx, ActivationTransaction, Data, PlannedWrite, Snapshot,
 };
 use crate::{
-    Audit, Error, Result, SkillMetadata, SourceInfo, audit, build, edit, frontmatter, gitlog, hash,
-    import::ImportControl, index, layout, sources, vault::Vault,
+    Audit, Error, Result, SkillMetadata, SkillRecord, SourceInfo, audit, build, edit, frontmatter,
+    gitlog, hash, import::ImportControl, index, layout, sources, vault::Vault,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Debug, Serialize)]
@@ -197,18 +201,20 @@ fn normalized_source(
     };
     Ok((url, reference, kind))
 }
+fn safe_subpath(subpath: &str) -> bool {
+    !subpath.is_empty()
+        && !subpath.split('/').any(|p| {
+            p.is_empty()
+                || p == "."
+                || p == ".."
+                || p.eq_ignore_ascii_case(".git")
+                || p.contains('\\')
+        })
+}
 fn skill_path(checkout: &sources::PreparedSource, subpath: Option<&str>) -> Result<PathBuf> {
     let mut root = checkout.root.clone();
     if let Some(subpath) = subpath {
-        if subpath.is_empty()
-            || subpath.split('/').any(|p| {
-                p.is_empty()
-                    || p == "."
-                    || p == ".."
-                    || p.eq_ignore_ascii_case(".git")
-                    || p.contains('\\')
-            })
-        {
+        if !safe_subpath(subpath) {
             return Err(Error::new(
                 "INVALID_SOURCE_SUBPATH",
                 "Unsafe source skill subpath",
@@ -305,7 +311,116 @@ fn reject_local_git(original: &Path, id: &str, retained: &[PathBuf]) -> Result<(
     Ok(())
 }
 
-/// Fetch each canonical repository/ref exactly once; all skills share that checkout.
+/// A canonical repository, a reference and its kind.
+type Reference = (String, String, String);
+
+/// Repository/ref groups checked at the same time.
+const GROUPS_AT_ONCE: usize = 8;
+
+/// `work` on every item, at most `jobs` at a time; results in item order.
+fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut results = std::thread::scope(|scope| {
+        let workers = (0..jobs.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(at) else {
+                            return results;
+                        };
+                        results.push((at, work(item)));
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_by_key(|(at, _)| *at);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// The same error for another skill of the group.
+fn copy_error(error: &Error) -> Error {
+    let mut copy = Error::new(&error.code, &error.message);
+    copy.reason_code = error.reason_code.clone();
+    copy.needs_decision = error.needs_decision;
+    copy
+}
+
+/// The new commit and whether the skill's files changed.
+type Comparison = Result<(String, bool)>;
+
+fn compare(vault: &Vault, record: &SkillRecord, prepared: &sources::PreparedSource) -> Comparison {
+    let path = skill_path(prepared, record.source.subpath.as_deref())?;
+    let new = build::source_payload(&path)?;
+    frontmatter::read_skill(&path.join("SKILL.md"))?;
+    let original = vault.root.join("skills").join(&record.id);
+    let retained = local_git_directories(&original)?;
+    let old = build::source_payload_except(&original, &retained)?;
+    if old.content_hash != record.content_hash {
+        return Err(Error::decision(
+            "SOURCE_HASH_MISMATCH",
+            "Local original differs from its recorded hash",
+        ));
+    }
+    Ok((
+        prepared.provenance.commit.clone().expect("resolved commit"),
+        changed_payload(&old, &new),
+    ))
+}
+
+/// Whether the local original is still what a checkout of its recorded
+/// commit writes: the recorded bytes, and the permissions Git gives them.
+/// `checkout` is a folder Git just made, so it has the permissions Git gives
+/// a folder or an executable. Any doubt is `false`: the download then decides.
+fn as_imported(
+    vault: &Vault,
+    record: &SkillRecord,
+    modes: &BTreeMap<String, bool>,
+    checkout: &Path,
+) -> Result<bool> {
+    if !record.source.subpath.as_deref().is_none_or(safe_subpath) {
+        return Ok(false);
+    }
+    let original = vault.root.join("skills").join(&record.id);
+    frontmatter::read_skill(&original.join("SKILL.md"))?;
+    let retained = local_git_directories(&original)?;
+    let local = build::source_payload_except(&original, &retained)?;
+    let executable = mode(&fs::symlink_metadata(checkout)?.permissions());
+    Ok(local.content_hash == record.content_hash
+        && local.entries.iter().all(|entry| {
+            let expected = if entry.bytes.is_none() {
+                Some(executable)
+            } else {
+                Path::new("skills")
+                    .join(&record.id)
+                    .join(&entry.relative)
+                    .to_str()
+                    .and_then(|path| modes.get(path))
+                    .map(|is_executable| {
+                        if *is_executable {
+                            executable
+                        } else {
+                            executable & 0o666
+                        }
+                    })
+            };
+            expected == Some(mode(&entry.permissions))
+        }))
+}
+
+/// Ask for the commit of each canonical repository/ref, and download it only
+/// when a skill of the group may differ; all skills of the group share that
+/// checkout. `groups_fetched` counts the groups checked with their remote.
 pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<OutdatedReport> {
     vault.config()?;
     let records = vault.records()?;
@@ -314,7 +429,7 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
         groups_fetched: 0,
         complete: true,
     };
-    let mut groups: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<Reference, Vec<usize>> = BTreeMap::new();
     for record in &records {
         let source = &record.source;
         let mut item = SourceStatus {
@@ -363,43 +478,64 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
         report.items.push(item);
     }
     let updates = UpdatesFolder::of(vault)?;
-    for ((url, reference, kind), members) in groups {
-        if let Some(c) = control {
-            c.stage("fetching")?;
-        }
-        report.groups_fetched += 1;
-        let checkout =
-            sources::checkout_github_ref(&url, &reference, &kind, None, control, &updates.0);
-        for member in members {
-            if let Some(c) = control {
-                c.check()?;
+    let groups = groups.into_iter().collect::<Vec<_>>();
+    // Read once, when first needed. Without them nothing can be proven and
+    // every group is downloaded.
+    let modes = OnceLock::new();
+    let read_modes = || {
+        let _starting = sources::starting();
+        gitlog::imported_modes(&vault.root).unwrap_or_default()
+    };
+    // `Err` holds a group whose download was too slow while sharing the link.
+    let check = |((url, reference, kind), members): &(Reference, Vec<usize>)| {
+        let current = |commit: &str, checkout: &Path| {
+            let all = |same: &dyn Fn(&SkillRecord) -> bool| {
+                members.iter().all(|member| same(&records[*member]))
+            };
+            // Every commit first: it costs nothing.
+            all(&|record| record.source.commit.as_deref() == Some(commit)) && {
+                let modes = modes.get_or_init(read_modes);
+                all(&|record| as_imported(vault, record, modes, checkout).unwrap_or(false))
             }
-            let record = &records[member];
-            let item = &mut report.items[member];
-            let comparison = (|| -> Result<(String, bool)> {
-                let prepared = checkout.as_ref().map_err(|error| {
-                    let mut copy = Error::new(&error.code, &error.message);
-                    copy.reason_code = error.reason_code.clone();
-                    copy.needs_decision = error.needs_decision;
-                    copy
-                })?;
-                let path = skill_path(prepared, record.source.subpath.as_deref())?;
-                let new = build::source_payload(&path)?;
-                frontmatter::read_skill(&path.join("SKILL.md"))?;
-                let original = vault.root.join("skills").join(&record.id);
-                let retained = local_git_directories(&original)?;
-                let old = build::source_payload_except(&original, &retained)?;
-                if old.content_hash != record.content_hash {
-                    return Err(Error::decision(
-                        "SOURCE_HASH_MISMATCH",
-                        "Local original differs from its recorded hash",
-                    ));
+        };
+        let checked = control
+            .map_or(Ok(()), |control| control.stage("fetching"))
+            .and_then(|()| {
+                sources::check_github_ref(url, reference, kind, &current, control, &updates.0)
+            });
+        let (checked, slow) = match checked {
+            Ok(sources::CheckedRef::Slow(error)) => (Err(error), true),
+            checked => (checked, false),
+        };
+        let compared = members
+            .iter()
+            .map(|member| {
+                if let Some(c) = control {
+                    c.check()?;
                 }
-                Ok((
-                    prepared.provenance.commit.clone().expect("resolved commit"),
-                    changed_payload(&old, &new),
-                ))
-            })();
+                match &checked {
+                    Ok(sources::CheckedRef::Current(commit)) => Ok((commit.clone(), false)),
+                    Ok(sources::CheckedRef::Fetched(prepared)) => {
+                        compare(vault, &records[*member], prepared)
+                    }
+                    Ok(sources::CheckedRef::Slow(error)) | Err(error) => Err(copy_error(error)),
+                }
+            })
+            .collect::<Vec<_>>();
+        if slow { Err(compared) } else { Ok(compared) }
+    };
+    let compared = parallel(GROUPS_AT_ONCE, &groups, check);
+    let shared = groups.len() > 1;
+    for (group, compared) in groups.iter().zip(compared) {
+        report.groups_fetched += 1;
+        let compared = match compared {
+            // Sharing the link must not fail a download that has the time
+            // when it runs alone.
+            Err(_) if shared => check(group).unwrap_or_else(|compared| compared),
+            Ok(compared) | Err(compared) => compared,
+        };
+        for (member, comparison) in group.1.iter().zip(compared) {
+            let item = &mut report.items[*member];
             match comparison {
                 Ok((commit, changed)) => {
                     item.status = if changed {

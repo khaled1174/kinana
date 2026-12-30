@@ -58,6 +58,8 @@ function repository(repo, files) {
 function wrapper(root, repos) {
   return `#!/bin/sh
 # github-install.e2e.mjs fake git (app/tests/support/github-install-fixture.mjs)
+# Whatever a redirect below misses fails here: real git may open no network.
+export GIT_ALLOW_PROTOCOL=file
 root='${root}'
 { printf '%s' "$$"; for argument do printf '\\t%s' "$argument"; done; printf '\\n'; } >> "$root/calls.log"
 operation=

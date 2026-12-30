@@ -153,6 +153,8 @@ fn commit_index(repo: &Path, message: &str) -> Result<String> {
 /// a `mode` file of `sleep`, the clone or fetch records its PID and stalls.
 const WRAPPER: &str = r#"#!/bin/sh
 set -eu
+# Whatever a redirect below misses fails here: real git may open no network.
+export GIT_ALLOW_PROTOCOL=file
 root="$KINANA_FAKE_ROOT"
 mode=
 if [ -f "$root/mode" ]; then mode=$(cat "$root/mode"); fi

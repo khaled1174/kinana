@@ -183,6 +183,8 @@ fn demo_branch(repo: &Path, branch: &str, entries: &str) -> Result<String> {
 /// `<root>/repo` and allows the file protocol for that one operation.
 const WRAPPER: &str = r#"#!/bin/sh
 set -eu
+# Whatever a redirect below misses fails here: real git may open no network.
+export GIT_ALLOW_PROTOCOL=file
 root="$KINANA_FAKE_ROOT"
 operation=
 count=$#

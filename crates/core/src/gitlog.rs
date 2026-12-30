@@ -1447,6 +1447,54 @@ pub(crate) fn changed_since(root: &Path, from: &str, paths: &[String]) -> Result
     Ok(changed)
 }
 
+/// Whether each file under `skills/` is executable in the last commit. A file
+/// whose bit any commit changed is left out: the change may be the user's
+/// own, not the source's. Refuses a history cut short, which cannot tell.
+pub(crate) fn imported_modes(root: &Path) -> Result<BTreeMap<String, bool>> {
+    let repository = Repository::open(root)?;
+    if repository.root.join(".git/shallow").exists() {
+        return Err(unsafe_repository("The vault's Git history is incomplete"));
+    }
+    let tree = checked(
+        repository
+            .command()
+            .args(["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "skills"])
+            .output()?,
+    )?;
+    let mut modes = BTreeMap::new();
+    for entry in nul_paths(&tree.stdout)? {
+        if let Some((fields, path)) = entry.split_once('\t') {
+            modes.insert(path.to_owned(), fields.starts_with("100755 "));
+        }
+    }
+    let history = checked(
+        repository
+            .command()
+            .args([
+                "log",
+                "-m",
+                "--raw",
+                "-z",
+                "--format=",
+                "--no-renames",
+                "--diff-filter=M",
+                "HEAD",
+                "--",
+                ":(top,literal)skills",
+            ])
+            .output()?,
+    )?;
+    // `:<old mode> <new mode> <old id> <new id> M`, then the path.
+    let mut fields = nul_paths(&history.stdout)?.into_iter();
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        let mut parts = change.trim_start_matches(['\n', ':']).split(' ');
+        if parts.next() != parts.next() {
+            modes.remove(path);
+        }
+    }
+    Ok(modes)
+}
+
 /// Paths Git tracks under `prefix`, relative to the vault root. Read from the
 /// index; callers have already required it to match `HEAD` and the files.
 pub(crate) fn tracked_under(root: &Path, prefix: &str) -> Result<BTreeSet<String>> {
