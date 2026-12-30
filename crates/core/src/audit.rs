@@ -11,6 +11,7 @@ pub(crate) use evidence::{
 };
 pub(crate) use forms::stored_form_shown;
 mod forms;
+mod memo;
 mod packages;
 mod precision;
 use std::fs::{self, Metadata};
@@ -25,6 +26,8 @@ enum Severity {
 }
 
 struct Findings {
+    /// What the file being audited records, for [`memo`].
+    recording: Option<memo::Recording>,
     severity: Severity,
     /// Keep every detail, past the byte budget (the comparison of «اقترح
     /// تحسينًا», S2); never for an audit that is stored or shown.
@@ -36,7 +39,7 @@ struct Findings {
 }
 
 impl Findings {
-    fn add(&mut self, severity: Severity, path: &Path, reason: &str) {
+    fn add(&mut self, severity: Severity, path: &Path, reason: &'static str) {
         let rule = if reason.contains("symbolic link") {
             "symlink"
         } else if reason.contains("frontmatter") {
@@ -51,15 +54,26 @@ impl Findings {
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
-        rule: &str,
+        rule: &'static str,
         severity: Severity,
         path: &Path,
-        reason: &str,
+        reason: &'static str,
         line: Option<usize>,
         end_line: Option<usize>,
         excerpt: Option<String>,
         forms: Vec<String>,
     ) {
+        if let Some(recording) = &mut self.recording {
+            recording.push(memo::Call {
+                rule,
+                severity,
+                reason,
+                line,
+                end_line,
+                excerpt: excerpt.clone(),
+                forms: forms.clone(),
+            });
+        }
         self.severity = self.severity.max(severity);
         let strong = severity == Severity::Risky;
         // Independent budgets preserve strong evidence even after thousands of weak matches.
@@ -275,6 +289,7 @@ pub(crate) fn audit_payload_complete(entries: &[crate::build::PayloadEntry]) -> 
 
 fn empty_findings() -> Findings {
     Findings {
+        recording: None,
         severity: Severity::Clean,
         unbounded: false,
         retained_bytes: [0; 2],
@@ -410,10 +425,25 @@ fn inspect_bytes(
     bytes: &[u8],
     findings: &mut Findings,
 ) {
-    if is_script(relative)
-        || is_executable(permissions)
-        || bytes.starts_with(b"#!")
-        || is_binary_executable(bytes)
+    let executable = is_executable(permissions);
+    memo::once(relative, executable, bytes, findings, |findings| {
+        audit_bytes(relative, executable, bytes, findings);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every file this test's thread audited, and did not take from [`memo`].
+    pub(crate) static AUDITED_FILES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The audit of one file. [`memo`] keeps its findings: they must depend on
+/// these arguments alone.
+fn audit_bytes(relative: &Path, executable: bool, bytes: &[u8], findings: &mut Findings) {
+    #[cfg(test)]
+    AUDITED_FILES.with_borrow_mut(|audited| audited.push(relative.into()));
+    if is_script(relative) || executable || bytes.starts_with(b"#!") || is_binary_executable(bytes)
     {
         findings.add(
             Severity::Review,
