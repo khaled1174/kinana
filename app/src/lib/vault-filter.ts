@@ -43,6 +43,20 @@ export function withCategories<T extends {skill: {category: string}}>(items: rea
 
 type ActiveFilter = {query: string; category: string | null; audit: string | null; agent: string | null; state: string | null; pinned: boolean};
 
+/** Whether the rows of the whole catalog already answer `filter`: it holds only
+ * favorites, an audit level or a state, each a value the core puts on every row.
+ * Search and agent are matched by the core, and so are automatic approvals, whose
+ * history it can fail to read. */
+export function answeredByFacts(filter: ActiveFilter): boolean {
+  return !filter.query && !filter.category && !filter.agent && filter.state !== "auto_unreviewed";
+}
+
+/** The rows whose own values are the chosen ones, in the core's order. */
+export function withFacts<T extends {skill: {pinned: boolean; audit_level: string}; state: string}>(items: readonly T[], filter: ActiveFilter): T[] {
+  return items.filter(({skill, state}) => (!filter.pinned || skill.pinned)
+    && (!filter.audit || skill.audit_level === filter.audit) && (!filter.state || state === filter.state));
+}
+
 /** Whether any filter or search narrows the list. */
 export function filtersActive(filter: ActiveFilter, query: string, selected: readonly string[]): boolean {
   return selected.length > 0 || !!query || !!filter.query || !!filter.category || !!filter.audit || !!filter.agent || !!filter.state || filter.pinned;
