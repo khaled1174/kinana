@@ -92,7 +92,13 @@ impl Folders {
 
 /// The text of the regular file `name` in `folder`.
 fn text(folder: &Dir, name: &str) -> Option<String> {
-    let Opened::File(mut file, _) = folder.file(OsStr::new(name)).ok()? else {
+    let name = OsStr::new(name);
+    // Looked at first, as the path checks do, so that a pipe or a device is
+    // not even opened; `file` judges again what it opened.
+    if folder.kind_at(name).ok()? != Some(Kind::File) {
+        return None;
+    }
+    let Opened::File(mut file, _) = folder.file(name).ok()? else {
         return None;
     };
     let mut text = String::new();
