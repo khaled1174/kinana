@@ -5,7 +5,7 @@
 #![cfg(unix)]
 #[allow(dead_code)]
 mod support;
-use kinana_core::{gitlog, import::ImportControl, source_updates, vault::Vault};
+use kinana_core::{gitlog, hash, import::ImportControl, source_updates, vault::Vault};
 use serde_json::Value;
 use std::{
     fs,
@@ -26,12 +26,17 @@ root=os.environ['PROBE_FIXTURE']
 os.environ['GIT_ALLOW_PROTOCOL']='file'
 prefix='https://github.com/fixture/'
 names=[x[len(prefix):-4] for x in args if x.startswith(prefix)]
-if not names:os.execv('/usr/bin/git',['git']+args)
+if not names:
+ if 'log' in args and os.path.exists(root+'/behaviour/history'):
+  with open(root+'/history.pid','w') as out:out.write(str(os.getpid()))
+  os.execv('/bin/sleep',['sleep','300'])
+ os.execv('/usr/bin/git',['git']+args)
 name=names[0]
 operation=[x for x in args if x in ('clone','fetch','ls-remote')][0]
 def log(event):
  with open(root+'/network.jsonl','a') as out:out.write(json.dumps({'event':event,'operation':operation,'repository':name,'pid':os.getpid()})+'\n')
 log('start')
+if operation=='ls-remote':os.environ['GIT_TRACE_PACKET']=root+'/packets'
 def behaviour(name):
  try:return open(root+'/behaviour/'+name).read()
  except OSError:return ''
@@ -42,6 +47,8 @@ if mode=='auth':
 if mode=='drop' and operation=='fetch':
  log('end');sys.exit('fatal: early EOF')
 if behaviour('every')=='wait':time.sleep(0.4)
+if mode=='late' and operation=='ls-remote':
+ while not os.path.exists(root+'/history.pid'):time.sleep(0.02)
 if operation=='ls-remote' and os.environ.get('PROBE_LISTS_NOTHING'):
  log('end');sys.exit(0)
 args=[root+'/upstreams/'+name if x.startswith(prefix) else x for x in args]
@@ -124,13 +131,19 @@ impl Fixture {
         self.s.vault.join("skills").join(id)
     }
 
+    fn edit_meta(&self, id: &str, edit: impl FnOnce(&mut toml::Value)) {
+        let path = self.s.vault.join(format!("meta/{id}.toml"));
+        let mut meta: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut meta);
+        fs::write(&path, toml::to_string_pretty(&meta).unwrap()).unwrap();
+    }
+
     /// Rewrites one line of a skill's metadata and commits it, as a user
     /// with an editor and Git could.
     fn set_source(&self, id: &str, key: &str, value: &str) {
-        let path = self.s.vault.join(format!("meta/{id}.toml"));
-        let mut meta: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        meta["source"][key] = toml::Value::String(value.into());
-        fs::write(&path, toml::to_string_pretty(&meta).unwrap()).unwrap();
+        self.edit_meta(id, |meta| {
+            meta["source"][key] = toml::Value::String(value.into());
+        });
         gitlog::commit_paths(
             &self.s.vault.canonicalize().unwrap(),
             "Edit the source",
@@ -214,6 +227,24 @@ impl Fixture {
                 .collect(),
             operations,
         )
+    }
+
+    /// Runs `test` again in a child process with the fake git on its PATH.
+    fn cancel_in_child(&self, test: &str, variable: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(variable, &self.s.root)
+            .env("PROBE_FIXTURE", &self.s.root)
+            .env("HOME", &self.s.home)
+            .env("PATH", self.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn outdated(&self, exit: i32) -> (Vec<(String, String)>, (usize, usize)) {
@@ -437,6 +468,134 @@ fn damaged_local_state_is_never_reported_as_unchanged() {
     assert_eq!(operations, (1, 1));
 }
 
+/// Kinana 0.10 and older let the source's `.gitattributes` change the bytes
+/// it imported, so the same commit and the recorded bytes prove nothing.
+/// UTF-7 leaves plain ASCII: the bytes do not show that they were converted.
+#[test]
+fn skills_imported_before_exact_checkouts_are_compared_by_download() {
+    let f = Fixture::new(&["one"]);
+    let upstream = f.repo("one");
+    fs::write(
+        upstream.join(".gitattributes"),
+        "skills/one-a/SKILL.md text eol=crlf\n*.txt text working-tree-encoding=UTF-7\n",
+    )
+    .unwrap();
+    // Written as Git keeps it, without the encoding rule.
+    let note = upstream.join("skills/one-b/assets/note.txt");
+    fs::write(&note, "caf+AOk-\n").unwrap();
+    f.commit("one", "attributes");
+    let commit = git(&upstream, &["rev-parse", "HEAD"]);
+
+    // What the old version wrote: a checkout that follows the attributes.
+    let old = f.s.root.join("old");
+    git(
+        &f.s.root,
+        &["clone", "-q", "--template=", "upstreams/one", "old"],
+    );
+    for part in ["a", "b", "c"] {
+        let id = format!("one-{part}");
+        fs::remove_dir_all(f.skill(&id)).unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg("-Rp")
+            .arg(old.join("skills").join(&id))
+            .arg(f.skill(&id))
+            .status();
+        assert!(copied.unwrap().success());
+        f.edit_meta(&id, |meta| {
+            meta["source"]["commit"] = toml::Value::String(commit.clone());
+            meta["content_hash"] =
+                toml::Value::String(hash::hash_directory(&f.skill(&id)).unwrap());
+            meta["audit"]["rules_version"] = toml::Value::Integer(7);
+        });
+    }
+    let text = fs::read(f.skill("one-a").join("SKILL.md")).unwrap();
+    assert!(text.windows(2).any(|pair| pair == b"\r\n"));
+    let note = fs::read(f.skill("one-b").join("assets/note.txt")).unwrap();
+    assert!(note.is_ascii());
+    let vault = &f.s.vault;
+    git(vault, &["add", "--all"]);
+    git(
+        vault,
+        &["commit", "-q", "--amend", "--no-edit", "--allow-empty"],
+    );
+    assert!(git(vault, &["log", "-1", "--format=%s"]).starts_with("Import 3 skill(s)"));
+
+    let (items, operations) = f.outdated(0);
+    assert_eq!(codes(&items), [OUTDATED, OUTDATED, SAME]);
+    assert_eq!(operations, (1, 1));
+    // A later audit renews the rules version, not the files.
+    for part in ["a", "b", "c"] {
+        f.edit_meta(&format!("one-{part}"), |meta| {
+            meta["audit"]["rules_version"] = toml::Value::Integer(8);
+        });
+    }
+    git(vault, &["commit", "-qam", "Audit"]);
+    let (items, operations) = f.outdated(0);
+    assert_eq!(codes(&items), [OUTDATED, OUTDATED, SAME]);
+    assert_eq!(operations, (1, 1));
+}
+
+/// Metadata edited by hand still matches the remote's commit, but it is not
+/// what an import or an update recorded.
+#[test]
+fn a_source_edited_by_hand_is_compared_by_download() {
+    let f = Fixture::new(&["one"]);
+    f.set_source("one-b", "subpath", "skills/renamed");
+    let (items, operations) = f.outdated(1);
+    assert_eq!(codes(&items), [SAME, "SOURCE_PATH_MISSING", SAME]);
+    assert_eq!(operations, (1, 1));
+    f.set_source("one-b", "subpath", "skills/one-b");
+    assert_eq!(f.outdated(0).1, (1, 0));
+
+    f.advance("one");
+    let commit = git(&f.repo("one"), &["rev-parse", "HEAD"]);
+    for part in ["a", "b", "c"] {
+        f.set_source(&format!("one-{part}"), "commit", &commit);
+    }
+    let (items, operations) = f.outdated(0);
+    assert_eq!(codes(&items), [OUTDATED, SAME, SAME]);
+    assert_eq!(operations, (1, 1));
+}
+
+#[test]
+fn a_script_added_again_without_its_permission_shows_as_outdated() {
+    let f = Fixture::new(&["one"]);
+    let script = f.skill("one-b").join("assets/run.sh");
+    fs::remove_file(&script).unwrap();
+    git(&f.s.vault, &["commit", "-qam", "Remove"]);
+    fs::write(&script, "echo run\n").unwrap();
+    git(&f.s.vault, &["add", "skills"]);
+    git(&f.s.vault, &["commit", "-qm", "Add again"]);
+    let (items, operations) = f.outdated(0);
+    assert_eq!(codes(&items), [SAME, OUTDATED, SAME]);
+    assert_eq!(operations, (1, 1));
+}
+
+/// GitHub keeps a reference for every pull request ever made.
+#[test]
+fn the_remote_lists_only_references_of_the_asked_kind() {
+    let f = Fixture::new(&["one"]);
+    let commit = git(&f.repo("one"), &["rev-parse", "HEAD"]);
+    for number in 0..20 {
+        let name = format!("refs/pull/{number}/head");
+        git(&f.repo("one"), &["update-ref", &name, &commit]);
+    }
+    let packets = f.s.root.join("packets");
+    for (kind, reference) in [("branch", "main"), ("tag", "annotated")] {
+        for part in ["a", "b", "c"] {
+            f.set_source(&format!("one-{part}"), "tracking_kind", kind);
+            f.set_source(&format!("one-{part}"), "tracking_ref", reference);
+        }
+        let _ = fs::remove_file(&packets);
+        let (items, operations) = f.outdated(0);
+        assert_eq!(codes(&items), [SAME; 3], "{kind}");
+        assert_eq!(operations, (1, 0), "{kind}");
+        let packets = fs::read_to_string(&packets).unwrap();
+        assert!(packets.contains(&format!("/{reference}")), "{packets}");
+        assert!(!packets.contains("refs/pull/"), "{kind}: {packets}");
+    }
+}
+
 /// The question runs in a repository of its own: a repository above the
 /// state folder (a home folder kept in Git) must not configure it.
 #[test]
@@ -510,48 +669,85 @@ fn cancelling_stops_every_running_group_and_starts_no_other() {
     for name in &names {
         f.behave(name, "hang");
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "cancelling_stops_every_running_group_and_starts_no_other",
-            "--nocapture",
-        ])
-        .env(CHILD, &f.s.root)
-        .env("PROBE_FIXTURE", &f.s.root)
-        .env("HOME", &f.s.home)
-        .env("PATH", f.path())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    f.cancel_in_child(
+        "cancelling_stops_every_running_group_and_starts_no_other",
+        CHILD,
     );
     let log = f.log();
     assert_eq!(log.len(), 8, "{log:?}");
     for line in log {
-        let running = Command::new("/bin/kill")
-            .args(["-0", &line["pid"].to_string()])
-            .output()
-            .unwrap();
-        assert!(!running.status.success(), "{line} is still running");
+        assert!(!running(&line["pid"].to_string()), "{line} still runs");
     }
     assert!(!f.s.home.join(".kinana/updates").exists());
 }
 
+/// One group reads the vault's history for all. Meanwhile the others start
+/// their downloads, and cancelling stops the reading too.
+#[test]
+fn reading_a_long_history_holds_up_neither_downloads_nor_cancelling() {
+    const CHILD: &str = "PROBE_HISTORY_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = Path::new(&root);
+        return cancel_when(root, || {
+            root.join("history.pid").exists()
+                && fs::read_to_string(root.join("network.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.contains("end") && line.contains("\"fetch\""))
+        });
+    }
+    let f = Fixture::new(&["changed", "same"]);
+    f.advance("changed");
+    // It answers after the history is being read.
+    f.behave("changed", "late");
+    f.behave("history", "hang");
+    f.cancel_in_child(
+        "reading_a_long_history_holds_up_neither_downloads_nor_cancelling",
+        CHILD,
+    );
+    let history = fs::read_to_string(f.s.root.join("history.pid")).unwrap();
+    assert!(!running(&history), "the history is still being read");
+    assert!(!f.s.home.join(".kinana/updates").exists());
+}
+
+fn running(pid: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", pid])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
 fn cancel_while_silent(root: &Path) {
+    cancel_when(root, || {
+        let log = fs::read_to_string(root.join("network.jsonl")).unwrap();
+        log.lines().count() == 8
+    });
+}
+
+/// Runs in a child process, which ends itself when a step takes too long: a
+/// panic would wait for the stuck threads.
+fn cancel_when(root: &Path, ready: impl Fn() -> bool) {
     let vault = Vault::new(root.join("vault"), root.join("home/.kinana/index-v2.db"));
     let control = ImportControl::default();
-    let log = root.join("network.jsonl");
-    std::thread::scope(|scope| {
-        let check = scope.spawn(|| source_updates::outdated(&vault, Some(&control)));
-        while fs::read_to_string(&log).unwrap().lines().count() < 8 {
-            assert!(!check.is_finished(), "{:?}", check.join());
+    let wait = |step: &str, seconds: u64, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            if started.elapsed() > std::time::Duration::from_secs(seconds) {
+                eprintln!("{step} took longer than {seconds} seconds");
+                std::process::exit(1);
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    };
+    std::thread::scope(|scope| {
+        let check = scope.spawn(|| source_updates::outdated(&vault, Some(&control)));
+        wait("starting", 60, &|| ready() || check.is_finished());
+        assert!(!check.is_finished(), "{:?}", check.join());
         assert_eq!(control.progress(), "fetching");
         assert!(control.cancel());
+        wait("cancelling", 15, &|| check.is_finished());
         assert_eq!(check.join().unwrap().unwrap_err().code, "CANCELLED");
     });
 }

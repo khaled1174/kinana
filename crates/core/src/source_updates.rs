@@ -201,20 +201,18 @@ fn normalized_source(
     };
     Ok((url, reference, kind))
 }
-fn safe_subpath(subpath: &str) -> bool {
-    !subpath.is_empty()
-        && !subpath.split('/').any(|p| {
-            p.is_empty()
-                || p == "."
-                || p == ".."
-                || p.eq_ignore_ascii_case(".git")
-                || p.contains('\\')
-        })
-}
 fn skill_path(checkout: &sources::PreparedSource, subpath: Option<&str>) -> Result<PathBuf> {
     let mut root = checkout.root.clone();
     if let Some(subpath) = subpath {
-        if !safe_subpath(subpath) {
+        if subpath.is_empty()
+            || subpath.split('/').any(|p| {
+                p.is_empty()
+                    || p == "."
+                    || p == ".."
+                    || p.eq_ignore_ascii_case(".git")
+                    || p.contains('\\')
+            })
+        {
             return Err(Error::new(
                 "INVALID_SOURCE_SUBPATH",
                 "Unsafe source skill subpath",
@@ -378,6 +376,28 @@ fn compare(vault: &Vault, record: &SkillRecord, prepared: &sources::PreparedSour
     ))
 }
 
+/// Audit rules of the first release whose checkouts ignore the source's
+/// `.gitattributes` (0.11.0-beta). Older ones could write other bytes than
+/// the commit holds: line ends, `$Id$`, or any text encoding, which the bytes
+/// themselves cannot rule out (UTF-7 and transliteration give plain ASCII).
+const EXACT_CHECKOUT_RULES: u32 = 8;
+
+/// Whether the recorded source and hash are what Kinana recorded when it
+/// wrote the files itself, from an exact checkout. The rules in the current
+/// metadata do not tell: a later audit renews them.
+fn written_exactly(record: &SkillRecord, imported: &gitlog::Imported) -> bool {
+    imported.written.get(&record.id).is_some_and(|written| {
+        written.iter().any(|then| {
+            then.audit.rules_version >= EXACT_CHECKOUT_RULES
+                && then.content_hash == record.content_hash
+                && then.source.kind == record.source.kind
+                && then.source.url == record.source.url
+                && then.source.commit == record.source.commit
+                && then.source.subpath == record.source.subpath
+        })
+    })
+}
+
 /// Whether the local original is still what a checkout of its recorded
 /// commit writes: the recorded bytes, and the permissions Git gives them.
 /// `checkout` is a folder Git just made, so it has the permissions Git gives
@@ -385,10 +405,10 @@ fn compare(vault: &Vault, record: &SkillRecord, prepared: &sources::PreparedSour
 fn as_imported(
     vault: &Vault,
     record: &SkillRecord,
-    modes: &BTreeMap<String, bool>,
+    imported: &gitlog::Imported,
     checkout: &Path,
 ) -> Result<bool> {
-    if !record.source.subpath.as_deref().is_none_or(safe_subpath) {
+    if !written_exactly(record, imported) {
         return Ok(false);
     }
     let original = vault.root.join("skills").join(&record.id);
@@ -405,7 +425,7 @@ fn as_imported(
                     .join(&record.id)
                     .join(&entry.relative)
                     .to_str()
-                    .and_then(|path| modes.get(path))
+                    .and_then(|path| imported.executable.get(path))
                     .map(|is_executable| {
                         if *is_executable {
                             executable
@@ -479,12 +499,11 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
     }
     let updates = UpdatesFolder::of(vault)?;
     let groups = groups.into_iter().collect::<Vec<_>>();
-    // Read once, when first needed. Without them nothing can be proven and
+    // Read once, when first needed. Without it nothing can be proven and
     // every group is downloaded.
-    let modes = OnceLock::new();
-    let read_modes = || {
-        let _starting = sources::starting();
-        gitlog::imported_modes(&vault.root).unwrap_or_default()
+    let imported = OnceLock::new();
+    let read_imported = || {
+        gitlog::imported(&vault.root, &|| control.map_or(Ok(()), |c| c.check())).unwrap_or_default()
     };
     // `Err` holds a group whose download was too slow while sharing the link.
     let check = |((url, reference, kind), members): &(Reference, Vec<usize>)| {
@@ -494,8 +513,8 @@ pub fn outdated(vault: &Vault, control: Option<&ImportControl>) -> Result<Outdat
             };
             // Every commit first: it costs nothing.
             all(&|record| record.source.commit.as_deref() == Some(commit)) && {
-                let modes = modes.get_or_init(read_modes);
-                all(&|record| as_imported(vault, record, modes, checkout).unwrap_or(false))
+                let imported = imported.get_or_init(read_imported);
+                all(&|record| as_imported(vault, record, imported, checkout).unwrap_or(false))
             }
         };
         let checked = control
