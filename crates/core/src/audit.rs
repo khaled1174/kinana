@@ -226,9 +226,15 @@ pub fn audit_skill(path: &Path) -> Result<Audit> {
     audit_skill_checked(path, &|| Ok(()))
 }
 
+#[cfg(test)]
+/// Every folder audited, for tests that count the audits of a skill.
+pub(crate) static AUDITED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// `audit_skill` that calls `check` before each entry, so a cancel stops the
 /// walk of one big skill (sec1-3, 0.11 review).
 pub(crate) fn audit_skill_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<Audit> {
+    #[cfg(test)]
+    AUDITED.lock().unwrap().push(path.to_path_buf());
     let root = hash::checked_absolute_path(path)?;
     if !hash::checked_metadata(&root)?.is_dir() {
         return Err(Error::new(
