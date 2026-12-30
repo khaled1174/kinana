@@ -78,13 +78,16 @@ mod kernel {
     pub(super) const LARGEST: usize = 100_000 * RECORD;
 
     pub(super) fn table() -> Option<Vec<Process>> {
-        let table = parse(&read(process_list)?)?;
         // This process, where the kernel should have put it: proof that the
-        // record layout is the expected one.
-        let (own, parent) = (std::process::id(), std::os::unix::process::parent_id());
+        // record layout is the expected one. Its parent may exit meanwhile,
+        // so the parent on either side of the read is accepted.
+        let before = std::os::unix::process::parent_id();
+        let table = parse(&read(process_list)?)?;
+        let parents = [before, std::os::unix::process::parent_id()];
+        let own = std::process::id();
         table
             .iter()
-            .any(|process| process.pid == own && process.parent == parent)
+            .any(|process| process.pid == own && parents.contains(&process.parent))
             .then_some(table)
     }
 
