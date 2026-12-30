@@ -211,24 +211,31 @@ fn check_schema(connection: &Connection) -> Result<i64> {
     Ok(version)
 }
 
-fn check_connection(connection: &Connection) -> Result<i64> {
-    let version = check_schema(connection)?;
+/// Whether some `skills` row does not have exactly one equal `skills_fts` row.
+/// The full-text table has no index on vault and id, so it is read once and
+/// each of its rows looks its skill up by primary key; the other way round is
+/// one scan of every vault's rows per skill. As many pairs as skills, over as
+/// many different skills, is one pair each. `CROSS JOIN` fixes that order.
+fn mismatch_query(version: i64) -> String {
     let new_column = if version == SCHEMA_VERSION {
         " AND f.when_to_use=s.when_to_use"
     } else {
         ""
     };
-    let inconsistent: bool = connection.query_row(
-        &format!(
-            "SELECT (SELECT count(*) FROM skills) != (SELECT count(*) FROM skills_fts)
-         OR EXISTS (SELECT 1 FROM skills AS s WHERE
-             (SELECT count(*) FROM skills_fts AS f
-              WHERE f.vault=s.vault AND f.id=s.id AND f.name=s.name
-              AND f.description=s.description AND f.role=s.role AND f.tags=s.tags{new_column}) != 1)"
-        ),
-        [],
-        |row| row.get(0),
-    )?;
+    format!(
+        "SELECT (SELECT count(*) FROM skills) != (SELECT count(*) FROM skills_fts)
+         OR (SELECT count(*) != (SELECT count(*) FROM skills)
+                 OR count(*) != count(DISTINCT s.rowid)
+             FROM skills_fts AS f CROSS JOIN skills AS s
+             ON f.vault=s.vault AND f.id=s.id AND f.name=s.name
+             AND f.description=s.description AND f.role=s.role AND f.tags=s.tags{new_column})"
+    )
+}
+
+fn check_connection(connection: &Connection) -> Result<i64> {
+    let version = check_schema(connection)?;
+    let inconsistent: bool =
+        connection.query_row(&mismatch_query(version), [], |row| row.get(0))?;
     if inconsistent {
         return Err(Error::new(
             "INDEX_CORRUPT",
@@ -1078,3 +1085,6 @@ pub(crate) fn registered_projects_match(
     )?;
     Ok(count == expected_activations as i64)
 }
+
+#[cfg(test)]
+mod tests;
