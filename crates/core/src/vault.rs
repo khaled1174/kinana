@@ -1,6 +1,7 @@
 use crate::dimensions::{self, Dimension};
 use crate::{
-    BoxConfig, Error, InitReport, ListFilter, Result, SkillDetail, SkillMetadata, SkillRecord,
+    BoxConfig, Error, InitReport, ListFilter, Result, SkillDetail, SkillManifest, SkillMetadata,
+    SkillRecord,
 };
 use crate::{agents, frontmatter, gitlog, index};
 use std::collections::BTreeMap;
@@ -9,7 +10,12 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+mod pass;
+#[cfg(all(test, target_os = "macos"))]
+mod pass_tests;
 #[cfg(test)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod probe;
 #[cfg(test)]
 mod read_tests;
@@ -413,6 +419,16 @@ impl Vault {
     /// for the next command.
     pub(crate) fn read_all(&self) -> Result<Vec<(SkillRecord, SkillMetadata)>> {
         self.config()?;
+        #[cfg(target_os = "macos")]
+        if let Some(skills) = pass::read_all(self) {
+            return Ok(skills);
+        }
+        self.read_all_by_path()
+    }
+
+    /// The same pass with every path checked from `/` before it is read: the
+    /// only one outside macOS, and there the one that names what is wrong.
+    fn read_all_by_path(&self) -> Result<Vec<(SkillRecord, SkillMetadata)>> {
         require_directory(&self.root.join("skills"))?;
         require_directory(&self.root.join("meta"))?;
         let mut ids = Vec::new();
@@ -434,7 +450,7 @@ impl Vault {
         let mut skills = Vec::with_capacity(ids.len());
         for id in &ids {
             #[cfg(test)]
-            probe::skill();
+            probe::skill(id);
             let detail = self.read_detail(id)?;
             skills.push((detail.skill, detail.metadata));
         }
@@ -526,62 +542,9 @@ impl Vault {
         require_file(&skill_path)?;
         let metadata_path = self.root.join("meta").join(format!("{id}.toml"));
         require_file(&metadata_path)?;
-        let metadata: SkillMetadata = toml::from_str(&fs::read_to_string(metadata_path)?)?;
-        if metadata.id != id {
-            return Err(Error::new(
-                "METADATA_ID_MISMATCH",
-                format!("Metadata ID {} does not match filename {id}", metadata.id),
-            ));
-        }
+        let metadata = parse_metadata(id, &fs::read_to_string(metadata_path)?)?;
         let (manifest, raw_skill_md) = frontmatter::read_skill_text(&skill_path)?;
-        let description = match metadata.description.active.as_str() {
-            "original" => manifest.description,
-            "improved"
-                if metadata
-                    .description
-                    .approved_at
-                    .as_ref()
-                    .is_none_or(|approved| approved.trim().is_empty()) =>
-            {
-                return Err(Error::new(
-                    "INVALID_METADATA",
-                    format!("Active improved description has no approval: {id}"),
-                ));
-            }
-            "improved" => metadata
-                .description
-                .improved
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(
-                        "INVALID_METADATA",
-                        format!("Active improved description is missing: {id}"),
-                    )
-                })?,
-            _ => {
-                return Err(Error::new(
-                    "INVALID_METADATA",
-                    format!("Unknown active description for {id}"),
-                ));
-            }
-        };
-        let skill = SkillRecord {
-            pinned: metadata.pinned,
-            id: id.into(),
-            name: manifest.name,
-            description,
-            category: metadata.classification.category.clone(),
-            stack: metadata.classification.stack.clone(),
-            stage: metadata.classification.stage.clone(),
-            audit_level: metadata.audit.level.clone(),
-            content_hash: metadata.content_hash.clone(),
-            source: metadata.source.clone(),
-            added_at: metadata.added_at.clone(),
-            role: metadata.classification.role.clone(),
-            tags: metadata.classification.tags.clone(),
-            when_to_use: metadata.classification.when_to_use.clone(),
-        };
+        let skill = record(id, &metadata, manifest)?;
         Ok(SkillDetail {
             skill,
             locations: metadata.source.found_in.clone(),
@@ -590,6 +553,70 @@ impl Vault {
             variants: Vec::new(),
         })
     }
+}
+
+/// The text of `meta/<id>.toml`, which must name the same ID.
+fn parse_metadata(id: &str, text: &str) -> Result<SkillMetadata> {
+    let metadata: SkillMetadata = toml::from_str(text)?;
+    if metadata.id != id {
+        return Err(Error::new(
+            "METADATA_ID_MISMATCH",
+            format!("Metadata ID {} does not match filename {id}", metadata.id),
+        ));
+    }
+    Ok(metadata)
+}
+
+/// The record of a skill from its two files.
+fn record(id: &str, metadata: &SkillMetadata, manifest: SkillManifest) -> Result<SkillRecord> {
+    let description = match metadata.description.active.as_str() {
+        "original" => manifest.description,
+        "improved"
+            if metadata
+                .description
+                .approved_at
+                .as_ref()
+                .is_none_or(|approved| approved.trim().is_empty()) =>
+        {
+            return Err(Error::new(
+                "INVALID_METADATA",
+                format!("Active improved description has no approval: {id}"),
+            ));
+        }
+        "improved" => metadata
+            .description
+            .improved
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    "INVALID_METADATA",
+                    format!("Active improved description is missing: {id}"),
+                )
+            })?,
+        _ => {
+            return Err(Error::new(
+                "INVALID_METADATA",
+                format!("Unknown active description for {id}"),
+            ));
+        }
+    };
+    Ok(SkillRecord {
+        pinned: metadata.pinned,
+        id: id.into(),
+        name: manifest.name,
+        description,
+        category: metadata.classification.category.clone(),
+        stack: metadata.classification.stack.clone(),
+        stage: metadata.classification.stage.clone(),
+        audit_level: metadata.audit.level.clone(),
+        content_hash: metadata.content_hash.clone(),
+        source: metadata.source.clone(),
+        added_at: metadata.added_at.clone(),
+        role: metadata.classification.role.clone(),
+        tags: metadata.classification.tags.clone(),
+        when_to_use: metadata.classification.when_to_use.clone(),
+    })
 }
 
 /// The skills that pass a checked `filter`, favorites first, then by ID.
