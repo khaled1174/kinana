@@ -20,6 +20,7 @@ mod reference;
 mod text;
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use text::{Kind, Needles, Pieces, Starts, Text, words};
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -213,13 +214,16 @@ pub(crate) fn rules_upgrade_audits(
     };
     let mut records = vault.records()?;
     records.sort_by(|a, b| a.id.cmp(&b.id));
-    for record in records {
+    let compared = in_order(&records, |record| {
         crate::vault::validate_id(&record.id)?;
         let stored = crate::edit::read_metadata(vault, &record.id)?.audit;
+        let current = audit_skill(&vault.root.join("skills").join(&record.id))?;
+        Ok((stored, current))
+    })?;
+    for (record, (stored, current)) in records.into_iter().zip(compared) {
         if stored.rules_version < RULES_VERSION {
             upgrade.older += 1;
         }
-        let current = audit_skill(&vault.root.join("skills").join(&record.id))?;
         let change = LevelChange {
             id: record.id.clone(),
             from: stored.level.clone(),
@@ -233,6 +237,60 @@ pub(crate) fn rules_upgrade_audits(
         audits.insert(record.id, current);
     }
     Ok((upgrade, audits))
+}
+
+/// Each thread holds one file and its forms in memory.
+const THREADS: usize = 4;
+/// The stack of the main thread: nested YAML is read by recursion, and a skill
+/// that one thread can audit must not overflow another.
+const STACK: usize = 8 * 1024 * 1024;
+
+/// `items.iter().map(work).collect()` on a few threads: the same results in
+/// the same order, and the same error, the first one in the order of the
+/// items. Items are taken in order and one that is taken is finished, so
+/// every item before one that failed has a result.
+fn in_order<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(THREADS)
+        .min(items.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let worker = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else { break };
+            let result = work(item);
+            if result.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            done.push((index, result));
+        }
+        done
+    };
+    let mut done = std::thread::scope(|scope| {
+        // A thread the system refuses is one helper less: this one works too.
+        let helpers = (1..threads)
+            .filter_map(|_| {
+                let helper = std::thread::Builder::new().stack_size(STACK);
+                helper.spawn_scoped(scope, worker).ok()
+            })
+            .collect::<Vec<_>>();
+        let mut done = worker();
+        for helper in helpers {
+            match helper.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Inspect every file in a skill as data and report the highest finding level.
@@ -1094,4 +1152,59 @@ fn refresh_from(
         "Refresh static audit with strong and weak evidence",
         dry_run,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_give_the_results_and_the_first_error_of_one() {
+        for count in [0, 1, 2, 3, 5, 64] {
+            for bad in [
+                vec![],
+                vec![0],
+                vec![count / 2, count / 2 + 1],
+                vec![1, 3, 60],
+            ] {
+                let items = (0..count).collect::<Vec<usize>>();
+                // Early items take longest: a later error is ready first.
+                let work = |item: &usize| {
+                    if *item < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(4 - *item as u64));
+                    }
+                    if bad.contains(item) {
+                        Err(Error::new("IO_ERROR", item.to_string()))
+                    } else {
+                        Ok(item * 2)
+                    }
+                };
+                let serial = items.iter().map(work).collect::<Result<Vec<_>>>();
+                assert_eq!(
+                    format!("{:?}", in_order(&items, work)),
+                    format!("{serial:?}")
+                );
+            }
+        }
+    }
+    /// What the main thread can read, a helper can: over 3 MB of stack,
+    /// more than a thread has when nothing is asked for.
+    #[test]
+    fn a_helper_has_the_stack_of_the_main_thread() {
+        fn deep(kilobytes: usize) -> usize {
+            let frame = std::hint::black_box([1u8; 1024]);
+            match kilobytes {
+                0 => 0,
+                _ => deep(kilobytes - 1) + usize::from(frame[kilobytes % 1024]),
+            }
+        }
+        let main = std::thread::Builder::new().stack_size(STACK).spawn(|| {
+            let slow = |_: &u8| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Ok(deep(3 * 1024))
+            };
+            in_order(&[0; 16], slow).unwrap()
+        });
+        assert_eq!(main.unwrap().join().unwrap(), [3 * 1024; 16]);
+    }
 }
