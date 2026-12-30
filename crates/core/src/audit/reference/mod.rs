@@ -1,6 +1,6 @@
 //! Test-only: the audit engine as it was before one text's forms were shared
 //! between the rules (rules version 8), copied unchanged except for this
-//! header, one comment, four visibilities, and the vault-level callers and unit
+//! header, one comment, eight visibilities, and the vault-level callers and unit
 //! tests, which are left out.
 //! `equivalence.rs` holds the engine to it. A change of a rule is made here
 //! too, or this copy is retired with it.
@@ -14,7 +14,7 @@ pub(crate) use evidence::{excerpt_withheld, may_reveal_secret, stored_path_withh
 pub(crate) use forms::stored_form_shown;
 mod forms;
 mod packages;
-mod precision;
+pub(super) mod precision;
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 use yaml_rust2::{Yaml, YamlLoader};

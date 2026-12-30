@@ -769,7 +769,7 @@ fn delete_name(token: &str) -> &str {
 /// - `split_quotes`: quotes and backslashes separate words (`"rm"-rf`), or
 ///   they are removed (`r''m`, `\rm`).
 /// - `json`: `\n`, `\t`, `\r` and `\u00XX` are JSON escapes.
-fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
+pub(super) fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
     /// Printable ASCII that no reading changes.
     static KEPT: [bool; 256] = {
         let mut kept = [false; 256];
@@ -987,7 +987,7 @@ const EXPANSION_BUDGET: usize = 16 * 1024;
 /// A recursive forced delete in one reading: a delete name with both flags
 /// after it in the same command, however far (an 80-word limit would let
 /// padding hide the flags). Linear: one pass, with what each family has seen.
-fn reading_has_delete(reading: &str) -> bool {
+pub(super) fn reading_has_delete(reading: &str) -> bool {
     type Family = (fn(&str) -> bool, fn(&str) -> bool, fn(&str) -> bool);
     const FAMILIES: [Family; 3] = [
         (is_unix_delete, unix_recursive, unix_force),

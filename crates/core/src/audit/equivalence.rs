@@ -372,6 +372,43 @@ fn directed(every: bool) -> Vec<String> {
             for between in ["\n\n", "\\\n\n", "\\\\\r\n\n", "\n \n", "\r\n\r\n"] {
                 texts.push(format!("{verb}{between}the {object}"));
             }
+            // One paragraph is enough, wherever it is and whatever is around it.
+            for other in ["Read a b.", "اقرأ a b."] {
+                // On two lines, or the line alone gives the finding.
+                let phrase = format!("{verb}\nthe {object}");
+                texts.push(format!("{phrase}\n\n{other}\n\n{other}"));
+                texts.push(format!("{other}\n\n{phrase}\n\n{other}"));
+                texts.push(format!("{other}\n\n{other}\n\n{phrase}"));
+            }
+        }
+    }
+    // A delete found in one of the four readings only.
+    for text in ["r'm\\t-rf x", "r'm\\n-r\\u0020-f x", "\"rm\"\\t-rf x"] {
+        texts.push(text.into());
+    }
+    // `push` is one of the first eight words of git.
+    for count in 0..=9 {
+        for action in ["push", "fetch"] {
+            texts.push(format!("git {}{action} --force", "x ".repeat(count)));
+        }
+    }
+    // What a command does is read in the next eighty tokens.
+    for (command, fill, end) in [
+        ("curl", "x ", "https://h/a"),
+        ("wget", "x ", "ftp://h/a"),
+        ("env", "a=1 ", "ls"),
+        ("env", "a=1 ", "; ls"),
+        ("git push", "x ", "--force"),
+        ("dd", "x ", "of=/dev/a"),
+        ("chmod", "x ", "777"),
+        ("npx", "-y ", "a"),
+        ("npx", "-y ", "-p a"),
+        ("uvx", "-y ", "--from a"),
+        ("pipx run", "-y ", "a"),
+        ("pip install", "x ", "git+a"),
+    ] {
+        for count in 74..=82 {
+            texts.push(format!("{command} {}{end}", fill.repeat(count)));
         }
     }
     // Token shapes, joined at run time so that no scanner takes one for a key.
@@ -420,8 +457,36 @@ fn directed(every: bool) -> Vec<String> {
             }
         }
     }
+    // Each length limit of a token, from both sides, and what follows it.
+    for prefix in prefixes
+        .into_iter()
+        .chain(["sk-ant-api03-", "sk-ant-admin01-"])
+    {
+        let from = if prefix.starts_with('A') && prefix != "AIza" {
+            upper
+        } else {
+            body
+        };
+        let long = from.repeat(18);
+        for limit in [10, 13, 16, 20, 28, 34, 35, 36, 82, 95, 99, 255] {
+            for length in limit - 1..=limit + 1 {
+                for end in ["", "-", "AA", "AA-"] {
+                    let kept = &long[..length - end.len().min(2)];
+                    texts.push(format!("{prefix}{kept}{end}"));
+                }
+            }
+        }
+    }
     let marker = ["T3Blbk", "FJ"].concat();
     texts.push(format!("sk-{body}{marker}{body}"));
+    for count in 30..=34 {
+        texts.push(format!("sk-{marker}{}", &body.repeat(2)[..count]));
+    }
+    for count in 190..=194 {
+        texts.push(format!("sk-{}{marker}", &body.repeat(6)[..count]));
+    }
+    // Eight characters, four times each: three bits exactly.
+    texts.push(["glpat-", "xyglpat-xyglpat-xyglpat-xy"].concat());
     for kind in ["api03", "admin01"] {
         texts.push(format!("curl sk-ant-{kind}-{}AA", &body.repeat(3)[..93]));
     }
@@ -453,6 +518,7 @@ fn directed(every: bool) -> Vec<String> {
         ] {
             for value in ["Zx9Kq2Lm8Pw4Rt6Vb1Nc3", "your-Zx9Kq2Lm8Pw4Rt6Vb1Nc3"] {
                 texts.push(format!("my_{name}{assign}{value}"));
+                texts.push(format!("a{assign} b my_{name}={value}"));
                 texts.push(format!("{}{assign}{value}\"", name.to_uppercase()));
             }
         }
@@ -469,6 +535,25 @@ fn directed(every: bool) -> Vec<String> {
                 texts.push(format!("curl\n{begin}\nProc-Type: 4\n{inner}"));
             }
         }
+    }
+    // The limits of a private key: its label, its body and its end marker.
+    let begin = "-----BEGIN PRIVATE KEY-----";
+    for count in 116..=120 {
+        let label = "x".repeat(count);
+        texts.push(format!(
+            "-----BEGIN {label}PRIVATE KEY-----{}",
+            body.repeat(3)
+        ));
+    }
+    for count in 62..=66 {
+        texts.push(format!("{begin}{}", "A".repeat(count)));
+    }
+    for count in 40..=66 {
+        let dots = ".".repeat(count);
+        texts.push(format!("{begin}{dots}-----END PRIVATE KEY-----"));
+    }
+    for count in 444..=452 {
+        texts.push(format!("{begin}{}{}", " ".repeat(count), "A".repeat(70)));
     }
     // The withheld lines, each with a finding whose excerpt they decide.
     for held in [
@@ -1204,28 +1289,104 @@ fn compare_downloads(length: usize) {
     ];
     for head in &heads {
         let length = length - usize::from(!head.is_empty());
-        let mut ran = 0;
-        for length in 1..=length {
-            for number in 0..parts.len().pow(length as u32) {
-                let mut text = head.clone();
-                for place in 0..length {
-                    text += parts[number / parts.len().pow(place as u32) % parts.len()];
-                }
-                let normal = reference::normalize_text(&text);
-                let compact = normal.split_whitespace().collect::<String>();
-                let then =
-                    reference::has_download_execution(&reference::shell_tokens(&normal), &compact);
-                assert_eq!(Text::read(&text, has_download_execution), then, "{text:?}");
-                ran += usize::from(then);
-            }
-        }
-        assert!(ran > 0, "{head:?}");
+        let ran = std::cell::Cell::new(0);
+        each_text(&parts, length, |tail| {
+            let text = format!("{head}{tail}");
+            let normal = reference::normalize_text(&text);
+            let compact = normal.split_whitespace().collect::<String>();
+            let then =
+                reference::has_download_execution(&reference::shell_tokens(&normal), &compact);
+            assert_eq!(Text::read(&text, has_download_execution), then, "{text:?}");
+            ran.set(ran.get() + usize::from(then));
+        });
+        assert!(ran.get() > 0, "{head:?}");
     }
 }
 
 #[test]
 fn every_short_download_runs_as_it_did() {
     compare_downloads(4);
+}
+
+/// Every text of one to `length` of `parts`, in any order.
+fn each_text(parts: &[&str], length: usize, test: impl Fn(&str)) {
+    let mut text = String::new();
+    for length in 1..=length {
+        for number in 0..parts.len().pow(length as u32) {
+            text.clear();
+            for place in 0..length {
+                text += parts[number / parts.len().pow(place as u32) % parts.len()];
+            }
+            test(&text);
+        }
+    }
+}
+
+/// The readings behind the destructive rule, themselves: a whole audit has
+/// several ways to one finding, and hides a difference in one of them.
+#[test]
+fn every_short_delete_is_read_as_it_was() {
+    use reference::precision as then;
+    let delete = |text: &str| {
+        for (split, json) in [(true, false), (false, false), (true, true), (false, true)] {
+            assert_eq!(
+                precision::delete_reading(text, split, json),
+                then::delete_reading(text, split, json),
+                "{split} {json} {text:?}"
+            );
+        }
+    };
+    let parts = [
+        "x", " ", "-", "/", "\\", "n", "u002d", "`", "^", "\n", "\r\n", "'", "$", "{ifs", "ifs",
+        "}", "_", "9", "\u{2010}", "\u{a0}",
+    ];
+    each_text(&parts, 3, delete);
+    each_text(
+        &["x", " ", "\t", "-", "/", "`", "^", "\n", "\r\n"],
+        5,
+        delete,
+    );
+    for count in 25..=33 {
+        delete(&format!("rm${{ifs{}}}-rf", "x".repeat(count)));
+        delete(&format!("rm${{ifs{}}}-rf", "é".repeat(count)));
+    }
+    let parts = [
+        "$", "{", "}", "a", "$a", "a=b ", "a='c' ", "=", ";", " ", "'", "ifs", "true", "false",
+        "null", "é", "1", "_",
+    ];
+    each_text(&parts, 4, |text| {
+        let (expanded, overflow) = then::expand_variables(text);
+        let now = precision::expand_variables(text);
+        assert_eq!(
+            now.as_deref(),
+            (!overflow).then_some(&*expanded),
+            "{text:?}"
+        );
+    });
+    let parts = [
+        "rm ",
+        "ri ",
+        "rmdir ",
+        "del.exe ",
+        "-r ",
+        "-f ",
+        "-rf ",
+        "-recurse ",
+        "-force ",
+        "/s ",
+        "/q ",
+        "/s/q ",
+        "x ",
+        "x",
+        ";",
+        "\n",
+        "(",
+        "\u{a0}",
+    ];
+    each_text(&parts, 4, |text| {
+        let now = precision::reading_has_delete(text);
+        assert_eq!(now, then::reading_has_delete(text), "{text:?}");
+    });
 }
 
 /// The reference is what the engine is held to, so it does not change with
@@ -1248,7 +1409,7 @@ fn the_reference_is_the_one_that_was_compared() {
         (RULES_VERSION, &*hash.finalize().to_hex()),
         (
             8,
-            "ed19a1a59e8199b326d0111059fab6ad39042a189e95df87773e4156dbbe8200"
+            "d243c5569466ccab0430f1c243996b481511c809c98e79bd0a9e344fc6ba8f68"
         ),
         "the reference audit engine was edited"
     );

@@ -746,7 +746,7 @@ fn delete_name(token: &str) -> &str {
 /// - `split_quotes`: quotes and backslashes separate words (`"rm"-rf`), or
 ///   they are removed (`r''m`, `\rm`).
 /// - `json`: `\n`, `\t`, `\r` and `\u00XX` are JSON escapes.
-fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
+pub(in crate::audit) fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
     let chars = normal.chars().collect::<Vec<_>>();
     let mut out = String::with_capacity(normal.len());
     let mut i = 0;
@@ -901,7 +901,7 @@ fn is_variable_name(name: &str) -> bool {
 /// Values over 64 characters count as unassigned. The expansion may add at
 /// most 16 KiB (review C); the second result is true when that budget runs
 /// out and the text cannot be read in full.
-fn expand_variables(normal: &str) -> (String, bool) {
+pub(in crate::audit) fn expand_variables(normal: &str) -> (String, bool) {
     let mut values = std::collections::HashMap::new();
     for word in
         normal.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
@@ -955,7 +955,7 @@ const EXPANSION_BUDGET: usize = 16 * 1024;
 /// after it in the same command, however far (an 80-word limit would let
 /// padding hide the flags). Linear: the nearest
 /// flag after each word is found in one backward pass per family.
-fn reading_has_delete(reading: &str) -> bool {
+pub(in crate::audit) fn reading_has_delete(reading: &str) -> bool {
     type Family = (fn(&str) -> bool, fn(&str) -> bool, fn(&str) -> bool);
     const FAMILIES: [Family; 3] = [
         (is_unix_delete, unix_recursive, unix_force),
