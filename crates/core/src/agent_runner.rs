@@ -218,6 +218,12 @@ fn invalid_proposal(message: &str) -> Error {
 }
 
 pub mod pi;
+#[cfg(unix)]
+mod process_table;
+#[cfg(unix)]
+use process_table::Started;
+#[cfg(not(unix))]
+type Started = ();
 mod response;
 
 pub fn validate_claude_settings(settings: &crate::ClaudeSettings) -> Result<()> {
@@ -1510,8 +1516,21 @@ struct OwnedChild {
     /// Every process seen below the agent while it ran, with its start time.
     /// A process that detached itself and outlived the agent is still in this
     /// list after its parent chain is gone (automated review of 9fe02c2).
-    seen: Vec<(u32, String)>,
+    seen: Vec<(u32, Started)>,
     finished: bool,
+}
+
+#[cfg(unix)]
+impl OwnedChild {
+    /// Adds what is below the agent now to `seen`. A PID seen with another
+    /// start time is another process.
+    fn record_descendants(&mut self) {
+        for entry in descendants(self.child.id()) {
+            if !self.seen.contains(&entry) {
+                self.seen.push(entry);
+            }
+        }
+    }
 }
 
 impl Drop for OwnedChild {
@@ -1522,68 +1541,29 @@ impl Drop for OwnedChild {
     }
 }
 
-/// Every process below `root`, from one `ps` snapshot. A tool may start its
+/// Every process below `root`, from one snapshot. A tool may start its
 /// command in a process group of its own (Pi's bash tool is `detached`), which
 /// a group kill alone would miss.
 #[cfg(unix)]
-fn descendants(root: u32) -> Vec<(u32, String)> {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid=,lstart="])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let rows: Vec<(u32, u32, String)> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid = parts.next()?.parse().ok()?;
-            let ppid = parts.next()?.parse().ok()?;
-            Some((pid, ppid, parts.collect::<Vec<_>>().join(" ")))
-        })
-        .collect();
-    let mut found: Vec<(u32, String)> = vec![(root, String::new())];
+fn descendants(root: u32) -> Vec<(u32, Started)> {
+    let table = process_table::snapshot();
+    let mut pids = vec![root];
+    let mut found = Vec::new();
     let mut index = 0;
-    while index < found.len() {
-        let parent = found[index].0;
-        for (pid, ppid, started) in &rows {
-            if *ppid == parent && !found.iter().any(|(seen, _)| seen == pid) {
-                found.push((*pid, started.clone()));
+    while index < pids.len() {
+        let parent = pids[index];
+        for process in &table {
+            if process.parent == parent && !pids.contains(&process.pid) {
+                pids.push(process.pid);
+                found.push((process.pid, process.started.clone()));
             }
         }
         index += 1;
     }
-    found.remove(0);
     found
 }
 
-/// Start time of every process now, to tell a recorded process from a new
-/// one that reused its PID. One `ps` for all of them.
-#[cfg(unix)]
-fn start_times() -> Vec<(u32, String)> {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,lstart="])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid = parts.next()?.parse().ok()?;
-            Some((pid, parts.collect::<Vec<_>>().join(" ")))
-        })
-        .collect()
-}
-
-fn kill_process_group(child: &mut Child, seen: &[(u32, String)]) {
+fn kill_process_group(child: &mut Child, seen: &[(u32, Started)]) {
     #[cfg(unix)]
     {
         let kill = |target: String| {
@@ -1605,10 +1585,10 @@ fn kill_process_group(child: &mut Child, seen: &[(u32, String)]) {
         // agent ran and still the same process (same start time). A process
         // started and left within one recording interval can escape; only an
         // OS sandbox closes that (pending owner decision).
-        let now = start_times();
+        let now = process_table::snapshot();
         let mut others: Vec<u32> = live.into_iter().map(|(pid, _)| pid).collect();
         for (pid, start) in seen {
-            if !others.contains(pid) && now.iter().any(|(p, s)| p == pid && s == start) {
+            if !others.contains(pid) && now.iter().any(|p| p.pid == *pid && p.started == *start) {
                 others.push(*pid);
             }
         }
@@ -1769,11 +1749,7 @@ fn wait_for_auth_lock(
             }
         }
         #[cfg(unix)]
-        for entry in descendants(child.child.id()) {
-            if !child.seen.iter().any(|(pid, _)| *pid == entry.0) {
-                child.seen.push(entry);
-            }
-        }
+        child.record_descendants();
         if !matches!(child.child.try_wait(), Ok(None)) {
             return None;
         }
@@ -2026,11 +2002,7 @@ fn run_program_env(
             // what it detaches stays findable after it exits.
             #[cfg(unix)]
             if last_snapshot.elapsed() >= Duration::from_millis(20) {
-                for entry in descendants(child.child.id()) {
-                    if !child.seen.iter().any(|(pid, _)| *pid == entry.0) {
-                        child.seen.push(entry);
-                    }
-                }
+                child.record_descendants();
                 last_snapshot = Instant::now();
             }
             status = child.child.try_wait().map_err(|_| ProcessFailure::Wait)?;
@@ -2532,6 +2504,176 @@ mod tests {
         assert_eq!(output.stdout, b"done");
         thread::sleep(Duration::from_millis(500));
         assert!(!directory.join("survivor").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Runs `script` in perl as the agent, in a folder of its own.
+    fn perl_agent(
+        script: &str,
+        timeout: Duration,
+        control: Option<&crate::classify::ClassifyControl>,
+    ) -> (PathBuf, std::result::Result<ProcessOutput, ProcessFailure>) {
+        let directory = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("kinana-agent-tree-{}", random_nonce().unwrap()));
+        fs::create_dir(&directory).unwrap();
+        let result = run_program(
+            Path::new("/usr/bin/perl"),
+            &["-MPOSIX".into(), "-e".into(), script.into()],
+            &directory,
+            Vec::new(),
+            Limits {
+                timeout,
+                output: 1024,
+                init_gate: false,
+                pi_gate: false,
+            },
+            OsStr::new("/usr/bin:/bin"),
+            control,
+            &[],
+        );
+        (directory, result)
+    }
+
+    /// The process that wrote its PID to `file` in `directory` is gone, or
+    /// was stopped and only waits for its parent to collect it.
+    fn assert_stopped(directory: &Path, file: &str) {
+        let pid: u32 = fs::read_to_string(directory.join(file))
+            .unwrap_or_else(|_| panic!("{file} never started"))
+            .parse()
+            .unwrap();
+        for _ in 0..100 {
+            let state = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout);
+            if state.trim().is_empty() || state.starts_with('Z') {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{file} ({pid}) is still running");
+    }
+
+    /// Two processes that left the agent's group: `session`, a child in a
+    /// session of its own, and `orphan`, forked twice, whose parent leaves
+    /// after 200 ms (then launchd or init is its parent). Neither holds a pipe.
+    const DETACH: &str = r#"
+        $| = 1;
+        sub away {
+            my ($name) = @_;
+            POSIX::setsid();
+            open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null";
+            open my $file, ">", "$name.new"; print $file $$; close $file; rename "$name.new", $name;
+            sleep 60; exit 0;
+        }
+        if (!fork) { away("session"); }
+        if (!fork) { POSIX::setsid(); if (!fork) { away("orphan"); } select undef, undef, undef, 0.2; exit 0; }
+    "#;
+
+    #[test]
+    fn detached_processes_and_orphans_are_stopped_after_a_normal_end() {
+        let script = format!(r#"{DETACH} select undef, undef, undef, 0.8; print "done";"#);
+        let (directory, result) = perl_agent(&script, Duration::from_secs(30), None);
+        assert_eq!(result.unwrap().stdout, b"done");
+        assert_stopped(&directory, "session");
+        assert_stopped(&directory, "orphan");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn detached_processes_and_orphans_are_stopped_at_the_deadline() {
+        let script = format!("{DETACH} sleep 60;");
+        let (directory, result) = perl_agent(&script, Duration::from_millis(1500), None);
+        assert_eq!(result.err(), Some(ProcessFailure::Timeout));
+        assert_stopped(&directory, "session");
+        assert_stopped(&directory, "orphan");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn detached_processes_and_orphans_are_stopped_on_cancellation() {
+        let control = std::sync::Arc::new(crate::classify::ClassifyControl::default());
+        let c = control.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            assert!(c.cancel());
+        });
+        let script = format!("{DETACH} sleep 60;");
+        let (directory, result) = perl_agent(&script, Duration::from_secs(30), Some(&control));
+        cancel.join().unwrap();
+        assert_eq!(result.err(), Some(ProcessFailure::Cancelled));
+        assert_stopped(&directory, "session");
+        assert_stopped(&directory, "orphan");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Hundreds of children that come and go do not hide the detached ones.
+    #[test]
+    fn detached_processes_are_stopped_among_fast_forking_children() {
+        let script = format!(
+            r#"{DETACH} for (1..300) {{ if (!fork) {{ exit 0; }} select undef, undef, undef, 0.002; }} print "done";"#
+        );
+        let (directory, result) = perl_agent(&script, Duration::from_secs(30), None);
+        assert_eq!(result.unwrap().stdout, b"done");
+        assert_stopped(&directory, "session");
+        assert_stopped(&directory, "orphan");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A recorded PID is stopped only while it is the recorded process.
+    #[test]
+    fn a_reused_pid_is_left_alone() {
+        use std::os::unix::process::CommandExt;
+        let sleeper = || {
+            Command::new("/bin/sleep")
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut other = sleeper();
+        let started = process_table::snapshot()
+            .into_iter()
+            .find(|process| process.pid == other.id())
+            .unwrap()
+            .started;
+        // The same second, another process: the kernel's time tells them
+        // apart, which the whole seconds of `ps` could not.
+        #[cfg(target_os = "macos")]
+        let earlier = match &started {
+            Started::Kernel(seconds, 0) => Started::Kernel(*seconds, 1),
+            Started::Kernel(seconds, micro) => Started::Kernel(*seconds, micro - 1),
+            Started::Listed(_) => panic!("the kernel table was not used"),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let earlier = Started::Listed("Thu Jan 1 00:00:00 1970".into());
+        kill_process_group(&mut sleeper(), &[(other.id(), earlier.clone())]);
+        thread::sleep(Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none(), "a stranger was killed");
+
+        // Recorded again under its own start time, it is stopped.
+        kill_process_group(
+            &mut sleeper(),
+            &[(other.id(), earlier), (other.id(), started)],
+        );
+        assert!(!other.wait().unwrap().success());
+    }
+
+    /// The regression this guards: a `ps` every 20 ms while the agent thinks.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn waiting_for_an_agent_starts_no_ps() {
+        let started = || process_table::tests::PS_STARTED.with(std::cell::Cell::get);
+        let before = started();
+        let (directory, result) = perl_agent(
+            "select undef, undef, undef, 0.3;",
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(result.unwrap().status.success());
+        assert_eq!(started() - before, 0);
         fs::remove_dir_all(directory).unwrap();
     }
 
