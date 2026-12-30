@@ -821,23 +821,20 @@ fn has_download_execution(text: &Text) -> bool {
         if targets.is_empty() {
             continue;
         }
-        // The commands are read before the paths: there can be eighty of
-        // each, and few places in a text start a command.
-        for execution in end..limit {
-            let start = execution.saturating_sub(8).max(end);
-            let earlier = &tokens[start..execution];
-            let starts_command = earlier
-                .iter()
-                .rev()
-                .take_while(|arg| !matches!(**arg, ";" | "&" | "\n" | "|"))
-                .any(|arg| runs(arg))
-                || (execution > 0 && matches!(tokens[execution - 1], ";" | "&" | "\n" | "|"));
-            if starts_command
-                && targets
-                    .iter()
-                    .any(|target| same_script_path(target, tokens[execution]))
+        // A target runs when its command starts with it, or when one of the
+        // eight tokens before it in that command runs a script.
+        let (mut command_start, mut interpreter) = (0, None);
+        for (execution, token) in tokens.iter().enumerate().take(limit).skip(end) {
+            let start = execution.saturating_sub(8).max(end).max(command_start);
+            if (command_start == execution || interpreter.is_some_and(|at| at >= start))
+                && targets.iter().any(|target| same_script_path(target, token))
             {
                 return true;
+            }
+            if matches!(*token, ";" | "&" | "\n" | "|") {
+                command_start = execution + 1;
+            } else if runs(token) {
+                interpreter = Some(execution);
             }
         }
     }

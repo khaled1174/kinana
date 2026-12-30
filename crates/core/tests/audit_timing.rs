@@ -144,6 +144,8 @@ fn lines() -> Vec<(String, String)> {
         ("git push", "git push "),
         ("downloader", "curl https://x "),
         ("downloader without a target", "curl "),
+        ("downloader with a short target", "wget -oa "),
+        ("downloader and scripts", "curl -o a sh "),
         ("pipe", "| "),
         ("quotes", "'\""),
     ] {
