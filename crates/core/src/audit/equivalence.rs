@@ -1130,7 +1130,6 @@ fn files_give_the_reference_audit() {
     let mut files: Vec<Vec<u8>> = [
         include_str!("evidence.rs"),
         include_str!("../../tests/audit.rs"),
-        include_str!("../../../../README.en.md"),
         include_str!("../../../../README.md"),
         include_str!("../../../../router-skill/SKILL.md"),
     ]
