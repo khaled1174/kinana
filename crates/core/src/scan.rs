@@ -126,8 +126,6 @@ pub fn scan_with_check(
             Ok((hash, manifest)) => {
                 entry.name = Some(manifest.name.clone());
                 entry.description = Some(manifest.description);
-                entry.source = crate::gitlog::remote_hint_excluding(path, &excluded_roots);
-                entry.source.found_in = vec![path.clone()];
                 if let Some(id) = by_hash.get(&hash) {
                     entry.status = ScanStatus::Duplicate;
                     entry.skill_id = id.clone();
@@ -148,7 +146,6 @@ pub fn scan_with_check(
                 if error.code == "SYMLINK_REJECTED" {
                     discovery.warnings.insert(error.to_string());
                 }
-                entry.source.found_in = vec![path.clone()];
                 entry.error = Some(error.to_string());
             }
         }
@@ -159,6 +156,24 @@ pub fn scan_with_check(
             ScanStatus::Broken => report.counts.broken += 1,
         }
         report.entries.push(entry);
+    }
+    // Only readable skills get a hint, asked together so that Git runs once
+    // per repository rather than once per skill.
+    let readable = report
+        .entries
+        .iter()
+        .filter(|entry| entry.error.is_none())
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>();
+    let mut hints =
+        crate::gitlog::remote_hints_excluding(&readable, &excluded_roots, check)?.into_iter();
+    for entry in &mut report.entries {
+        if entry.error.is_none()
+            && let Some(hint) = hints.next()
+        {
+            entry.source = hint;
+        }
+        entry.source.found_in = vec![entry.path.clone()];
     }
     check()?;
     report.warnings = discovery.warnings.into_iter().collect();

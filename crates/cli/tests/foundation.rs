@@ -311,6 +311,176 @@ fn undo_initial_or_dirty_vault_requires_a_decision_without_changes() {
     assert_eq!(snapshot(&sandbox.root), before);
 }
 
+/// `scan` asks Git about each repository once, however many skills it holds,
+/// and asks nothing for skills outside a repository.
+#[cfg(unix)]
+#[test]
+fn scan_starts_git_per_repository_not_per_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let tools = sandbox.root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let log = sandbox.root.join("git.log");
+    fs::write(
+        tools.join("git"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nexec /usr/bin/git \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = |tree: &str, repositories: usize, skills: usize| {
+        let tree = sandbox.root.join(tree);
+        for repository in 0..repositories {
+            let project = tree.join(format!("p{repository}"));
+            for skill in 0..skills {
+                let skill = project.join(format!(".claude/skills/s{skill}"));
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(
+                    skill.join("SKILL.md"),
+                    format!("---\nname: s{repository}\ndescription: Static metadata\n---\n"),
+                )
+                .unwrap();
+            }
+            for arguments in [
+                &["init", "--quiet", "--template="][..],
+                &["remote", "add", "origin", "https://github.com/owner/r.git"],
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    "one",
+                ],
+            ] {
+                let status = Command::new("/usr/bin/git")
+                    .arg("-C")
+                    .arg(&project)
+                    .args(arguments)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+        let loose = tree.join("loose/.claude/skills/one");
+        fs::create_dir_all(&loose).unwrap();
+        fs::write(
+            loose.join("SKILL.md"),
+            "---\nname: loose\ndescription: Outside Git\n---\n",
+        )
+        .unwrap();
+        let _ = fs::remove_file(&log);
+        let output = Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &sandbox.home)
+            .env("USERPROFILE", &sandbox.home)
+            .env("PATH", &tools)
+            .arg("--vault")
+            .arg(&sandbox.vault)
+            .arg("scan")
+            .arg(&tree)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), repositories * skills + 1);
+        let hinted = entries
+            .iter()
+            .filter(|entry| entry["source"]["url"] == "https://github.com/owner/r.git")
+            .count();
+        assert_eq!(hinted, repositories * skills);
+        fs::read_to_string(&log).map_or(0, |log| log.lines().count())
+    };
+    assert_eq!(started("none", 0, 0), 0);
+    assert_eq!(started("few", 2, 1), 6);
+    assert_eq!(started("many", 2, 12), 6);
+    assert_eq!(started("more", 5, 3), 15);
+}
+
+/// The skills of a repository share one answer, so a Git process that is
+/// killed once must not leave all of them without a source.
+#[cfg(unix)]
+#[test]
+fn scan_asks_again_when_a_shared_git_process_is_killed() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let project = sandbox.root.join("project");
+    for name in ["one", "two"] {
+        let skill = project.join(".claude/skills").join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Static metadata\n---\n"),
+        )
+        .unwrap();
+    }
+    for arguments in [
+        &["init", "--quiet", "--template="][..],
+        &["remote", "add", "origin", "https://github.com/owner/r.git"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "one",
+        ],
+    ] {
+        let status = Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(&project)
+            .args(arguments)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let tools = sandbox.root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    // Each different command is killed the first time only.
+    fs::write(
+        tools.join("git"),
+        format!(
+            "#!/bin/sh\nfor last do :; done\ncase \"$last\" in --*) ;; HEAD) ;; *) last=config ;; esac\nif /bin/mkdir '{}/'\"$last\" 2>/dev/null; then kill -9 $$; fi\nexec /usr/bin/git \"$@\"\n",
+            tools.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kinana"))
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("PATH", &tools)
+        .arg("--vault")
+        .arg(&sandbox.vault)
+        .arg("scan")
+        .arg(&project)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    for name in ["config", "HEAD", "--show-toplevel"] {
+        assert!(tools.join(name).is_dir(), "{name} was never killed");
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let entries = value["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (entry, name) in entries.iter().zip(["one", "two"]) {
+        assert_eq!(entry["source"]["url"], "https://github.com/owner/r.git");
+        assert_eq!(entry["source"]["commit"].as_str().unwrap().len(), 40);
+        assert_eq!(entry["source"]["subpath"], format!(".claude/skills/{name}"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn scanner_provenance_cannot_execute_a_sibling_skill_git_binary() {
