@@ -185,13 +185,21 @@ struct Repository {
 
 impl Repository {
     fn open(root: &Path) -> Result<Self> {
+        Self::open_checked(root, false)
+    }
+
+    /// [`Self::open`]; `walked` when the caller has just walked all of `.git`
+    /// and found only files and directories.
+    fn open_checked(root: &Path, walked: bool) -> Result<Self> {
         let git_executable = git_for(root)?;
         let root = crate::index::validate_path(root)?;
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(unsafe_repository("Vault must be a directory"));
         }
         let git = root.join(".git");
-        check_git_metadata(&git)?;
+        if !walked {
+            check_git_metadata(&git)?;
+        }
         for name in [
             "commondir",
             "config.worktree",
@@ -1215,8 +1223,100 @@ pub const AUTOMATIC_APPROVAL_SUBJECT: &str = "Approve descriptions automatically
 /// reachable from HEAD whose subject starts with
 /// [`AUTOMATIC_APPROVAL_SUBJECT`]. Reads Git objects only: no checkout,
 /// filter or conversion runs.
-pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let repository = Repository::open(root)?;
+///
+/// The window asks again at every search, filter and click, so the last
+/// answer is kept while nothing inside `.git` changes ([`git_state`]).
+pub fn automatic_approval_times(root: &Path) -> Result<ApprovalTimes> {
+    // The same lookup as every Git run, so a missing or unsafe Git is still
+    // refused when the answer is known.
+    let git = git_for(root)?;
+    // Taken before Git reads: a change meanwhile makes the next state differ.
+    let state = git_state(root, &git);
+    if let Some(state) = state
+        && let Some((known, times)) = &*last_approval_times()
+        && *known == state
+    {
+        return Ok(times.clone());
+    }
+    let times = read_approval_times(Repository::open_checked(root, state.is_some())?)?;
+    if let Some(state) = state {
+        *last_approval_times() = small_enough(&times).then(|| (state, times.clone()));
+    }
+    Ok(times)
+}
+
+type ApprovalTimes = BTreeMap<String, BTreeSet<String>>;
+
+/// One answer is kept, for the vault asked about last, and only up to this
+/// size; a larger history is read every time.
+const KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+fn small_enough(times: &ApprovalTimes) -> bool {
+    // Each text is counted with room for its allocation and its place in the map.
+    let size = |text: &String| text.len() + 96;
+    let all = times
+        .iter()
+        .map(|(id, at)| size(id) + at.iter().map(size).sum::<usize>());
+    all.sum::<usize>() <= KEPT_BYTES
+}
+
+fn last_approval_times() -> std::sync::MutexGuard<'static, Option<(blake3::Hash, ApprovalTimes)>> {
+    static LAST: std::sync::Mutex<Option<(blake3::Hash, ApprovalTimes)>> =
+        std::sync::Mutex::new(None);
+    LAST.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A digest of the Git in use and of every entry in the vault's `.git`: path,
+/// kind, identity, size and times. While it is the same, HEAD, the history and
+/// everything [`Repository::open`] refuses a vault for are the same. `None`
+/// when `.git` is not a directory of files and directories or cannot be read:
+/// then the repository is walked again, and refused with its own error.
+#[cfg(unix)]
+fn git_state(root: &Path, git: &Path) -> Option<blake3::Hash> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let root = crate::index::validate_path(root).ok()?;
+    let mut digest = blake3::Hasher::new();
+    let mut add = |path: &Path, found: &fs::Metadata| {
+        let path = path.as_os_str().as_bytes();
+        digest.update(&(path.len() as u64).to_le_bytes());
+        digest.update(path);
+        for value in [
+            u64::from(found.mode()),
+            found.dev(),
+            found.ino(),
+            found.size(),
+            found.mtime() as u64,
+            found.mtime_nsec() as u64,
+            found.ctime() as u64,
+            found.ctime_nsec() as u64,
+        ] {
+            digest.update(&value.to_le_bytes());
+        }
+    };
+    add(git, &fs::metadata(git).ok()?);
+    for entry in walkdir::WalkDir::new(root.join(".git"))
+        .follow_links(false)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry.ok()?;
+        let found = entry.metadata().ok()?;
+        // `.git` itself as a file would send Git to another repository.
+        if !found.is_dir() && (entry.depth() == 0 || !found.is_file()) {
+            return None;
+        }
+        add(entry.path(), &found);
+    }
+    Some(digest.finalize())
+}
+
+/// Without file identities and change times nothing is remembered.
+#[cfg(not(unix))]
+fn git_state(_: &Path, _: &Path) -> Option<blake3::Hash> {
+    None
+}
+
+fn read_approval_times(repository: Repository) -> Result<ApprovalTimes> {
     let log = checked(
         repository
             .command()
@@ -1686,4 +1786,22 @@ pub(crate) fn configure_remote(root: &Path, url: &str) -> Result<()> {
             .output()?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod approval_memory_tests {
+    use super::{ApprovalTimes, KEPT_BYTES, small_enough};
+
+    #[test]
+    fn an_approval_history_over_the_bound_is_not_kept() {
+        let of = |text: usize| {
+            ApprovalTimes::from([("skill".into(), [" ".repeat(text)].into_iter().collect())])
+        };
+        assert!(small_enough(&of(20)));
+        assert!(!small_enough(&of(KEPT_BYTES)));
+        let many = (0..100_000)
+            .map(|n| (format!("skill-{n}"), ["2026-12-01T10:00:00Z".into()].into()))
+            .collect();
+        assert!(!small_enough(&many));
+    }
 }
