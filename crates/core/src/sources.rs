@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod folders;
+
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 /// A local, read-only source, or an owned temporary checkout/extraction.
@@ -463,6 +465,8 @@ struct Fetch<'a> {
     guard: std::cell::RefCell<Option<GuardLink>>,
     /// Git's private, empty HOME inside that scratch (sec1-5).
     home: std::cell::RefCell<Option<PathBuf>>,
+    /// Download only these folders' files.
+    folders: Option<folders::Folders>,
 }
 
 impl<'a> Fetch<'a> {
@@ -473,6 +477,7 @@ impl<'a> Fetch<'a> {
             deadline: std::time::Instant::now() + limits.time,
             guard: std::cell::RefCell::new(None),
             home: std::cell::RefCell::new(None),
+            folders: None,
         }
     }
 
@@ -1012,6 +1017,9 @@ fn checkout_commit(
     failure: &str,
 ) -> Result<()> {
     guard_checkout_attributes(checkout)?;
+    if folders::checkout(executable, checkout, commit, fetch)? {
+        return Ok(());
+    }
     check_tree(executable, checkout, commit, fetch)?;
     successful(
         controlled_output(
@@ -1628,7 +1636,7 @@ fn archive_source(path: &Path, state_dir: &Path) -> Result<PreparedSource> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GithubSource {
     url: String,
     label: String,
@@ -1854,7 +1862,24 @@ fn github(
     limits: FetchLimits,
 ) -> Result<PreparedSource> {
     let uncontrolled = crate::import::ImportControl::default();
-    let fetch = Fetch::new(control.unwrap_or(&uncontrolled), limits);
+    let needed = source
+        .subpath
+        .clone()
+        .map_or(folders::Needed::Skills, folders::Needed::Folder);
+    folders::download(
+        control.unwrap_or(&uncontrolled),
+        limits,
+        &source.url,
+        needed,
+        &|fetch| download_github(source.clone(), state_dir, fetch),
+    )
+}
+
+fn download_github(
+    source: GithubSource,
+    state_dir: &Path,
+    fetch: Fetch<'_>,
+) -> Result<PreparedSource> {
     if source.branch.as_deref().is_some_and(valid_commit) {
         let mut prepared = fetch_github_ref(
             &fetch,
@@ -1887,6 +1912,7 @@ fn github(
     if let Some(branch) = &source.branch {
         clone.args(["--branch", branch]);
     }
+    clone.args(fetch.filter());
     let cloned = controlled_output(
         clone
             .arg("--")
@@ -2032,6 +2058,30 @@ pub(crate) fn checkout_github_ref(
     fetch_github_ref(&fetch, state_dir, url, reference, kind, pinned)
 }
 
+/// `checkout_github_ref` for one skill, whose folder may be all that is
+/// downloaded.
+pub(crate) fn checkout_github_skill(
+    url: &str,
+    reference: &str,
+    kind: &str,
+    pinned: Option<&str>,
+    folder: Option<&str>,
+    control: Option<&crate::import::ImportControl>,
+    state_dir: &Path,
+) -> Result<PreparedSource> {
+    let Some(folder) = folder else {
+        return checkout_github_ref(url, reference, kind, pinned, control, state_dir);
+    };
+    let uncontrolled = crate::import::ImportControl::default();
+    folders::download(
+        control.unwrap_or(&uncontrolled),
+        FetchLimits::default(),
+        url,
+        folders::Needed::Folder(folder.into()),
+        &|fetch| fetch_github_ref(&fetch, state_dir, url, reference, kind, pinned),
+    )
+}
+
 fn fetch_github_ref(
     fetch: &Fetch<'_>,
     state_dir: &Path,
@@ -2095,8 +2145,9 @@ fn fetch_github_ref(
                     "--depth=1",
                     "--no-tags",
                     "--no-recurse-submodules",
-                    "--",
                 ])
+                .args(fetch.filter())
+                .arg("--")
                 .arg(format!("{}.git", source.url))
                 .arg(&requested),
             fetch,
