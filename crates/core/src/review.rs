@@ -232,19 +232,30 @@ pub fn is_auto_unreviewed(
     description: &crate::Description,
     times: Option<&std::collections::BTreeSet<String>>,
 ) -> bool {
-    description.active == "improved"
-        && description.improved.is_some()
+    could_be_auto_unreviewed(description)
         && description
             .approved_at
             .as_ref()
             .is_some_and(|at| times.is_some_and(|times| times.contains(at)))
 }
 
-/// [`is_auto_unreviewed`] for one skill. Read only.
+/// The part of [`is_auto_unreviewed`] the metadata alone decides: when this
+/// is false, no approval history makes that true, so callers skip reading it.
+pub(crate) fn could_be_auto_unreviewed(description: &crate::Description) -> bool {
+    description.active == "improved"
+        && description.improved.is_some()
+        && description.approved_at.is_some()
+}
+
+/// [`is_auto_unreviewed`] for one skill. Read only. Starts Git only when the
+/// history can change the answer; only then can a Git failure be returned.
 pub fn auto_approved_unreviewed(vault: &Vault, id: &str) -> Result<bool> {
     let metadata = edit::read_metadata(vault, id)?;
-    let times = crate::gitlog::automatic_approval_times(&vault.root)?;
-    Ok(is_auto_unreviewed(&metadata.description, times.get(id)))
+    if !could_be_auto_unreviewed(&metadata.description) {
+        return Ok(false);
+    }
+    let times = crate::gitlog::automatic_approval_times_of(&vault.root, id)?;
+    Ok(is_auto_unreviewed(&metadata.description, Some(&times)))
 }
 
 /// The most proposals one batch accept takes; a larger selection is split.

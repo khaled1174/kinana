@@ -1216,6 +1216,20 @@ pub const AUTOMATIC_APPROVAL_SUBJECT: &str = "Approve descriptions automatically
 /// [`AUTOMATIC_APPROVAL_SUBJECT`]. Reads Git objects only: no checkout,
 /// filter or conversion runs.
 pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    approval_times(root, None)
+}
+
+/// [`automatic_approval_times`] of one skill; empty when it has none.
+pub(crate) fn automatic_approval_times_of(root: &Path, id: &str) -> Result<BTreeSet<String>> {
+    Ok(approval_times(root, Some(id))?
+        .remove(id)
+        .unwrap_or_default())
+}
+
+/// With `only`, the same commits are walked but just that skill's metadata
+/// is read from them. The skill is not put in the pathspec: Git simplifies
+/// merges by the pathspec, so a narrower one could walk other commits.
+fn approval_times(root: &Path, only: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let repository = Repository::open(root)?;
     let log = checked(
         repository
@@ -1261,6 +1275,7 @@ pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet
             .strip_prefix("meta/")
             .and_then(|name| name.strip_suffix(".toml"))
             .filter(|id| crate::vault::validate_id(id).is_ok())
+            .filter(|id| only.is_none_or(|only| only == *id))
         else {
             continue;
         };
