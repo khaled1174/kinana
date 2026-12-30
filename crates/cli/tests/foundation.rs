@@ -311,6 +311,88 @@ fn undo_initial_or_dirty_vault_requires_a_decision_without_changes() {
     assert_eq!(snapshot(&sandbox.root), before);
 }
 
+/// `scan` asks Git about each repository once, however many skills it holds,
+/// and asks nothing for skills outside a repository.
+#[cfg(unix)]
+#[test]
+fn scan_starts_git_per_repository_not_per_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let tools = sandbox.root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let log = sandbox.root.join("git.log");
+    fs::write(
+        tools.join("git"),
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nexec /usr/bin/git \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = |tree: &str, repositories: usize, skills: usize| {
+        let tree = sandbox.root.join(tree);
+        for repository in 0..repositories {
+            let project = tree.join(format!("p{repository}"));
+            for skill in 0..skills {
+                let skill = project.join(format!(".claude/skills/s{skill}"));
+                fs::create_dir_all(&skill).unwrap();
+                fs::write(
+                    skill.join("SKILL.md"),
+                    format!("---\nname: s{repository}\ndescription: Static metadata\n---\n"),
+                )
+                .unwrap();
+            }
+            for arguments in [
+                &["init", "--quiet", "--template="][..],
+                &["remote", "add", "origin", "https://github.com/owner/r.git"],
+            ] {
+                let status = Command::new("/usr/bin/git")
+                    .arg("-C")
+                    .arg(&project)
+                    .args(arguments)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+        let loose = tree.join("loose/.claude/skills/one");
+        fs::create_dir_all(&loose).unwrap();
+        fs::write(
+            loose.join("SKILL.md"),
+            "---\nname: loose\ndescription: Outside Git\n---\n",
+        )
+        .unwrap();
+        let _ = fs::remove_file(&log);
+        let output = Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &sandbox.home)
+            .env("USERPROFILE", &sandbox.home)
+            .env("PATH", &tools)
+            .arg("--vault")
+            .arg(&sandbox.vault)
+            .arg("scan")
+            .arg(&tree)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let entries = value["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), repositories * skills + 1);
+        let hinted = entries
+            .iter()
+            .filter(|entry| entry["source"]["url"] == "https://github.com/owner/r.git")
+            .count();
+        assert_eq!(hinted, repositories * skills);
+        fs::read_to_string(&log).map_or(0, |log| log.lines().count())
+    };
+    assert_eq!(started("none", 0, 0), 0);
+    assert_eq!(started("few", 2, 1), 6);
+    assert_eq!(started("many", 2, 12), 6);
+    assert_eq!(started("more", 5, 3), 15);
+}
+
 #[cfg(unix)]
 #[test]
 fn scanner_provenance_cannot_execute_a_sibling_skill_git_binary() {
