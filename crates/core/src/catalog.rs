@@ -194,9 +194,7 @@ fn select(vault: &Vault, filter: &CatalogFilter) -> Result<Selection> {
         } else {
             "original"
         };
-        let candidate = meta.description.active == "improved"
-            && meta.description.improved.is_some()
-            && meta.description.approved_at.is_some();
+        let candidate = crate::review::could_be_auto_unreviewed(&meta.description);
         if candidate && automatic.is_none() {
             automatic = Some(match crate::gitlog::automatic_approval_times(&vault.root) {
                 Ok(times) => times,
