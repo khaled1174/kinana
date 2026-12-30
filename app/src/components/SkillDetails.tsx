@@ -6,7 +6,7 @@ import {SkillHealth} from "./SkillHealth";
 import {descriptionAcceptBlock,healthRevision,STAGE_EXPOSED} from "../lib/improvement";
 import {linkedProjectsText} from "../improvement-i18n";
 import {PathView} from "./PathView";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { FolderSearch, Star, X, ShieldCheck, FileText, Braces, Info, Check, Undo2 } from "lucide-react";
 import { api, asError, type Detail, type CoreError } from "../bridge";
 import type { Text } from "../i18n";
@@ -14,7 +14,9 @@ import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "./ui/dialog";
-const SafeMarkdown=lazy(()=>import("./SafeMarkdown").then(module=>({default:module.SafeMarkdown})));
+import { onDemand } from "../lib/on-demand";
+import { WhenLoaded } from "./WhenLoaded";
+export const safeMarkdown=onDemand(()=>import("./SafeMarkdown").then(module=>module.SafeMarkdown));
 import { DescriptionReview } from "./DescriptionReview";
 import { AuditIndicator } from "./AuditIndicator";
 import { Choice, ErrorNotice, labelFor, categoryLabel } from "./common";
@@ -43,7 +45,7 @@ export function SkillDetails({data,categories,t,busy,onChange,onClose,onClassify
   <SkillHealth id={skill.id} revision={healthRevision(data.detail)} t={t} onVaultChange={()=>void onChange(()=>Promise.resolve(null))}/>
 
   <Tabs defaultValue="preview" className="detail-tabs" key={skill.id}><TabsList variant="line" className="w-full"><TabsTrigger value="preview" data-testid="tab-preview"><FileText/>{t.preview}</TabsTrigger><TabsTrigger value="raw" data-testid="tab-raw"><Braces/>{t.raw}</TabsTrigger><TabsTrigger value="info" data-testid="tab-info"><Info/>{t.info}</TabsTrigger></TabsList>
-   <TabsContent value="preview"><div className="preview-label"><ShieldCheck/><span>{t.safe}{" "}<UiMark/>{" "}<bdi>SKILL.md</bdi></span></div><p className="preview-note">{t.safeNote}</p><details className="frontmatter"><summary>Frontmatter</summary><pre dir="ltr">{data.frontmatter}</pre></details><Suspense fallback={<p>{t.loading}</p>}><SafeMarkdown text={data.markdown_body}/></Suspense></TabsContent>
+   <TabsContent value="preview"><div className="preview-label"><ShieldCheck/><span>{t.safe}{" "}<UiMark/>{" "}<bdi>SKILL.md</bdi></span></div><p className="preview-note">{t.safeNote}</p><details className="frontmatter"><summary>Frontmatter</summary><pre dir="ltr">{data.frontmatter}</pre></details><WhenLoaded part={safeMarkdown} t={t} loading={<p>{t.loading}</p>}>{SafeMarkdown=><SafeMarkdown text={data.markdown_body}/>}</WhenLoaded></TabsContent>
    <TabsContent value="raw"><pre className="raw-skill" dir="ltr" data-testid="raw-skill">{data.detail.raw_skill_md}</pre></TabsContent>
    <TabsContent value="info"><div className="metadata-sections"><div className="category-row"><Choice label={t.category} testId="detail-category" value={category} options={categories.map(c=>({value:c,label:categoryLabel(t,c)}))} onChange={setCategory}/><Button size="sm" variant="outline" disabled={busy||category===skill.category} data-testid="save-category" onClick={()=>void onChange(()=>api.category(skill.id,category))}>{t.saveCategory}</Button></div><section><h3>{t.role}</h3><p dir="auto">{skill.role||t.none}</p></section><section data-testid="category-reason"><h3>{t.locale==="ar"?"سبب التصنيف":"Why this category"}</h3><p dir="auto" className="category-reason">{meta.classification_context?.category_reason||(t.locale==="ar"?"لا يوجد: صُنّفت بالكلمات المفتاحية أو بقالب أقدم من 0.3، أو عُدّل تصنيفها بعد ذلك.":"None: classified by keywords or by a template older than 0.3, or the category was changed since.")}</p>{meta.classification_context&&<p className="settings-help">{t.locale==="ar"?"قالب التعليمات":"Instruction template"} <bdi>{meta.classification_context.prompt_version}</bdi></p>}</section><section><h3>{t.original}</h3><p dir="auto">{meta.description.original}</p></section><section><h3>{t.whenUse}</h3><p dir="auto">{meta.classification.when_to_use||t.none}</p><h3>{t.whenNot}</h3><p dir="auto">{meta.classification.when_not||t.none}</p></section><section><h3>{t.source}</h3><dl><dt>{({local:t.locale==="ar"?"مجلد محلي":"Local folder",scan:t.locale==="ar"?"مسح محلي":"Local scan",unknown:t.locale==="ar"?"غير معروف":"Unknown",git:"Git",zip:"ZIP"} as Record<string,string>)[skill.source.kind]||skill.source.kind}</dt>{[skill.source.url,skill.source.subpath,skill.source.commit].filter(Boolean).map((s,i)=><dd key={i}><PathView path={s!}/></dd>)}</dl></section><section><h3>{t.audit}{" "}<UiMark/>{" "}{labelFor(t,meta.audit.level)}</h3><p>{t.auditNote}</p><AuditDetails audit={meta.audit} t={t}/></section><section><h3>{t.usedBy}</h3>{usedByIncomplete&&<p className="notice" data-testid="used-by-incomplete" data-reason-code="PROJECT_INSPECTION_NOTICE">{reasonText("PROJECT_INSPECTION_NOTICE",t.locale)}</p>}<ul>{data.projects.length?data.projects.map(p=><li key={p}><PathView path={p}/></li>):!usedByIncomplete&&<li>{t.none}</li>}</ul></section><section><h3>{t.locations}</h3><ul>{data.detail.locations.map(p=><li key={p}><PathView path={p}/></li>)}</ul></section><section><h3>{t.variants}</h3><ul>{data.detail.variants.length?data.detail.variants.map(v=><li key={v.path}><PathView path={v.path}/><code>{v.content_hash}</code></li>):<li>{t.none}</li>}</ul></section></div></TabsContent>
   </Tabs>
