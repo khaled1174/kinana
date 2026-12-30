@@ -194,12 +194,12 @@ pub(crate) fn missing_empty_directories(
                 })
         })
         .collect::<BTreeSet<_>>();
+    let mut committed = crate::gitlog::StoredFiles::head(&vault.root);
     for id in ids {
         if crate::vault::validate_id(id).is_err() {
             continue;
         }
-        let Ok(Some(bytes)) = crate::gitlog::head_file(&vault.root, &format!("meta/{id}.toml"))
-        else {
+        let Ok(Some(bytes)) = committed.read(&format!("meta/{id}.toml")) else {
             continue;
         };
         let Some(metadata) = std::str::from_utf8(&bytes)

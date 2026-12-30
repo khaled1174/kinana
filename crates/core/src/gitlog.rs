@@ -1,7 +1,7 @@
 use crate::{Error, Result, SkillMetadata, SourceInfo, UndoReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1453,27 +1453,136 @@ fn read_approval_times(repository: Repository, only: Option<&str>) -> Result<App
     Ok(times)
 }
 
-/// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
-/// entry. Raw object bytes: no filter or conversion runs.
-pub(crate) fn index_file(root: &Path, path: &str, saved_index: &Path) -> Result<Option<Vec<u8>>> {
-    let repository = Repository::open(root)?;
-    let output = repository
-        .command()
-        .env("GIT_INDEX_FILE", saved_index)
-        .args(["cat-file", "blob", &format!(":0:{path}")])
-        .output()?;
-    Ok(output.status.success().then_some(output.stdout))
+/// Reads files one after another from the last commit, or from a saved copy of
+/// Git's index, with the repository opened once for the whole list and not
+/// once a file. Raw object bytes: no filter, conversion or checkout runs.
+pub(crate) struct StoredFiles<'a> {
+    root: &'a Path,
+    saved_index: Option<&'a Path>,
+    reader: Option<StoredReader>,
 }
 
-/// The bytes of `path` in the last commit, or `None` when it has none.
-/// Reads the object only: no filter, conversion or checkout runs.
-pub(crate) fn head_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
-    let repository = Repository::open(root)?;
-    let output = repository
-        .command()
-        .args(["cat-file", "blob", &format!("HEAD:{path}")])
-        .output()?;
-    Ok(output.status.success().then_some(output.stdout))
+/// One `git cat-file --batch`, stopped when dropped.
+struct StoredReader {
+    child: std::process::Child,
+    names: std::process::ChildStdin,
+    objects: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl<'a> StoredFiles<'a> {
+    /// The files of the last commit.
+    pub(crate) fn head(root: &'a Path) -> Self {
+        Self {
+            root,
+            saved_index: None,
+            reader: None,
+        }
+    }
+
+    /// The files `saved_index` holds at stage 0.
+    pub(crate) fn index(root: &'a Path, saved_index: &'a Path) -> Self {
+        Self {
+            root,
+            saved_index: Some(saved_index),
+            reader: None,
+        }
+    }
+
+    /// The bytes of `path`, or `None` when it has none.
+    pub(crate) fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+        if self.reader.is_none() {
+            self.reader = Some(StoredReader::start(self.command()?)?);
+        }
+        let name = self.name(path);
+        // Names are sent one a line, and Git drops a CR before the line end.
+        if !name.contains(['\n', '\r'])
+            && let Some(reader) = &mut self.reader
+        {
+            if let Ok(answer) = reader.read(&name) {
+                return Ok(answer);
+            }
+            // Git stops at an object it cannot read. This file is asked for
+            // alone, and the next one starts another reader.
+            self.reader = None;
+        }
+        let output = self.command()?.args(["cat-file", "blob", &name]).output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// Refuses a repository that became unsafe or busy while it was read.
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.reader.is_some() {
+            Repository::open(self.root)?;
+        }
+        Ok(())
+    }
+
+    fn name(&self, path: &str) -> String {
+        match self.saved_index {
+            Some(_) => format!(":0:{path}"),
+            None => format!("HEAD:{path}"),
+        }
+    }
+
+    fn command(&self) -> Result<Command> {
+        let mut command = Repository::open(self.root)?.command();
+        if let Some(index) = self.saved_index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        Ok(command)
+    }
+}
+
+impl StoredReader {
+    fn start(mut command: Command) -> Result<Self> {
+        let mut child = command
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        match (child.stdin.take(), child.stdout.take()) {
+            (Some(names), Some(objects)) => Ok(Self {
+                child,
+                names,
+                objects: std::io::BufReader::new(objects),
+            }),
+            _ => Err(Error::new("GIT_ERROR", "Git did not accept the file list")),
+        }
+    }
+
+    /// An error is anything but a whole answer to this name.
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.names.write_all(format!("{name}\n").as_bytes())?;
+        let mut header = Vec::new();
+        self.objects.read_until(b'\n', &mut header)?;
+        // "<name> missing", or "<object> <type> <size>" and then the bytes.
+        if header == format!("{name} missing\n").as_bytes() {
+            return Ok(None);
+        }
+        let header = String::from_utf8_lossy(&header);
+        let fields = header.trim_end().split(' ').collect::<Vec<_>>();
+        let (kind, size) = match fields[..] {
+            [_, kind, size] => (kind, size.parse::<u64>().ok()),
+            _ => ("", None),
+        };
+        let size = size.ok_or(std::io::ErrorKind::InvalidData)?;
+        let mut bytes = Vec::new();
+        (&mut self.objects).take(size).read_to_end(&mut bytes)?;
+        let mut end = [0];
+        self.objects.read_exact(&mut end)?;
+        if bytes.len() as u64 != size || end != *b"\n" {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok((kind == "blob").then_some(bytes))
+    }
+}
+
+impl Drop for StoredReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// One commit as a history list shows it.
@@ -2509,5 +2618,178 @@ mod approval_memory_tests {
             .map(|n| (format!("skill-{n}"), ["2026-12-01T10:00:00Z".into()].into()))
             .collect();
         assert!(!small_enough(&many));
+    }
+}
+
+#[cfg(test)]
+mod stored_files_tests {
+    use super::*;
+
+    // How each file was read before one reader served the list.
+
+    /// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
+    /// entry. Raw object bytes: no filter or conversion runs.
+    fn index_file(root: &Path, path: &str, saved_index: &Path) -> Result<Option<Vec<u8>>> {
+        let repository = Repository::open(root)?;
+        let output = repository
+            .command()
+            .env("GIT_INDEX_FILE", saved_index)
+            .args(["cat-file", "blob", &format!(":0:{path}")])
+            .output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// The bytes of `path` in the last commit, or `None` when it has none.
+    /// Reads the object only: no filter, conversion or checkout runs.
+    fn head_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+        let repository = Repository::open(root)?;
+        let output = repository
+            .command()
+            .args(["cat-file", "blob", &format!("HEAD:{path}")])
+            .output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// A vault with awkward names, and the names to ask for.
+    fn vault(name: &str) -> (PathBuf, Vec<String>) {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kinana-stored-files-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        crate::vault::Vault::new(root.join("vault"), root.join("index.db"))
+            .init(false)
+            .unwrap();
+        let root = root.join("vault");
+        let mut names = Vec::new();
+        for (name, bytes) in [
+            ("skills/a/SKILL.md", &b"# A\n"[..]),
+            ("skills/a/empty", b""),
+            ("skills/a/no line end", b"x"),
+            ("skills/a/binary", b"\0\n\xff missing\n"),
+            ("skills/a/line\nbreak", b"line"),
+            ("skills/a/return\r", b"return"),
+            ("skills/a/ends missing", b"missing"),
+            ("skills/a/\u{645}\u{647}\u{627}\u{631}\u{629}", b"name"),
+            ("skills/a/z", b"last"),
+        ] {
+            fs::create_dir_all(root.join("skills/a")).unwrap();
+            fs::write(root.join(name), bytes).unwrap();
+            names.push(name.to_owned());
+        }
+        fs::write(root.join("skills/a/large"), vec![b'l'; 3_000_000]).unwrap();
+        names.push("skills/a/large".into());
+        commit(&root, "Files").unwrap();
+        // A folder, no such file, and a line break in a name that is not there.
+        for name in ["skills/a", "skills/none", "skills/no\nne"] {
+            names.insert(3, name.to_owned());
+        }
+        (root, names)
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Repository::open(root)
+            .unwrap()
+            .identity_command()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn remove(root: &Path) {
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// Every file from one reader and as before, from the commit and an index.
+    fn same(root: &Path, names: &[String]) -> usize {
+        let saved = root.parent().unwrap().join("saved-index");
+        fs::copy(root.join(".git/index"), &saved).unwrap();
+        let mut head = StoredFiles::head(root);
+        let mut index = StoredFiles::index(root, &saved);
+        let mut found = 0;
+        for name in names {
+            let now = head.read(name).unwrap();
+            assert!(now == head_file(root, name).unwrap(), "{name:?}");
+            let staged = index.read(name).unwrap();
+            assert!(
+                staged == index_file(root, name, &saved).unwrap(),
+                "{name:?}"
+            );
+            found += usize::from(now.is_some());
+        }
+        head.finish().unwrap();
+        index.finish().unwrap();
+        found
+    }
+
+    #[test]
+    fn one_reader_gives_the_bytes_each_file_had_alone() {
+        let (root, names) = vault("same");
+        assert_eq!(same(&root, &names), 10);
+        // The index holds other bytes, and a file the commit does not have.
+        fs::write(root.join("skills/a/z"), "staged").unwrap();
+        fs::write(root.join("skills/a/new"), "new").unwrap();
+        git(&root, &["add", "--", "skills/a/z", "skills/a/new"]);
+        assert_eq!(
+            same(&root, &[names, vec!["skills/a/new".into()]].concat()),
+            10
+        );
+        remove(&root);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_object_costs_only_its_own_file() {
+        let (root, _) = vault("damaged");
+        let names = ["SKILL.md", "z", "large", "empty"].map(|name| format!("skills/a/{name}"));
+        for name in &names[..3] {
+            let id = git(&root, &["rev-parse", &format!("HEAD:{name}")]);
+            let object = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+            let kept = fs::read(&object).unwrap();
+            fs::remove_file(&object).unwrap();
+            assert_eq!(same(&root, &names), 3, "{name} missing");
+            let mut cut = kept.clone();
+            cut.truncate(kept.len() / 2);
+            for bytes in [cut, Vec::new()] {
+                fs::write(&object, bytes).unwrap();
+                assert_eq!(same(&root, &names), 3, "{name} damaged");
+            }
+            fs::write(&object, kept).unwrap();
+            assert_eq!(same(&root, &names), 4);
+        }
+        remove(&root);
+    }
+
+    #[test]
+    fn a_repository_changed_while_the_list_is_read() {
+        let (root, _) = vault("changed");
+        let mut files = StoredFiles::head(&root);
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"last");
+        // A new last commit is seen at once, as when each file was read alone.
+        fs::write(root.join("skills/a/z"), "newer").unwrap();
+        commit(&root, "Newer").unwrap();
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"newer");
+        git(&root, &["repack", "-adq"]);
+        assert_eq!(files.read("skills/a/SKILL.md").unwrap().unwrap(), b"# A\n");
+        // A reader that stopped is replaced.
+        files.reader.as_mut().unwrap().child.kill().unwrap();
+        files.reader.as_mut().unwrap().child.wait().unwrap();
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"newer");
+        assert_eq!(files.read("skills/a/empty").unwrap().unwrap(), b"");
+        // An operation or a redirection that began meanwhile is refused.
+        for (name, code) in [
+            ("MERGE_HEAD", "GIT_BUSY"),
+            ("commondir", "GIT_UNSAFE_REPOSITORY"),
+        ] {
+            let mut files = StoredFiles::head(&root);
+            files.read("skills/a/z").unwrap();
+            fs::write(root.join(".git").join(name), "/elsewhere\n").unwrap();
+            assert_eq!(files.finish().unwrap_err().code, code);
+            let mut late = StoredFiles::head(&root);
+            assert_eq!(late.read("skills/a/z").unwrap_err().code, code);
+            fs::remove_file(root.join(".git").join(name)).unwrap();
+        }
+        remove(&root);
     }
 }

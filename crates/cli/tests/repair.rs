@@ -538,3 +538,72 @@ fn the_backup_creates_the_state_folder_when_it_is_missing() {
     let done = confirm(&s, &plan);
     assert!(Path::new(done["backup_directory"].as_str().unwrap()).is_dir());
 }
+
+/// The whole list of changed files is read with the repository opened once: a
+/// tool that touched every skill must not cost Git processes for each.
+#[cfg(unix)]
+#[test]
+fn the_git_processes_do_not_grow_with_the_changed_skills() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup();
+    let ids = (0..12).map(|n| format!("skill-{n:02}")).collect::<Vec<_>>();
+    let sources = s.root.join("sources");
+    for id in &ids {
+        fs::create_dir_all(sources.join(id)).unwrap();
+        fs::write(
+            sources.join(id).join("SKILL.md"),
+            format!("---\nname: {id}\ndescription: Read {id}\n---\n# Read\n"),
+        )
+        .unwrap();
+    }
+    json(&s, &["add", sources.to_str().unwrap(), "--all"]);
+    json(&s, &["build"]);
+    let (bin, log) = (s.root.join("bin"), s.root.join("git.log"));
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("git"),
+        "#!/bin/sh\necho x >> \"$KINANA_GIT_LOG\"\nexec /usr/bin/git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let counted = |args: &[&str]| {
+        fs::write(&log, "").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_kinana"))
+            .env("HOME", &s.home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("KINANA_GIT_LOG", &log)
+            .arg("--vault")
+            .arg(&s.vault)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (report, fs::read_to_string(&log).unwrap().lines().count())
+    };
+    let processes = |changed: &[String]| {
+        for id in changed {
+            let file = s.vault.join(format!("skills/{id}/SKILL.md"));
+            fs::write(&file, "staged\n").unwrap();
+            git(&s.vault, &["add", "--", file.to_str().unwrap()]);
+            fs::write(&file, "changed again\n").unwrap();
+        }
+        let (_, doctor) = counted(&["doctor"]);
+        let (plan, preview) = counted(&["doctor", "--repair"]);
+        assert_eq!(strings(&plan["restore"]).len(), changed.len());
+        let token = plan["preview_token"].as_str().unwrap();
+        let (done, confirm) = counted(&["doctor", "--repair", "--confirm", token]);
+        assert!(interrupted_passes(&done["after"]), "{done}");
+        let backup = Path::new(done["backup_directory"].as_str().unwrap());
+        for id in changed {
+            let staged = backup.join(format!("index/skills/{id}/SKILL.md"));
+            assert_eq!(fs::read(staged).unwrap(), b"staged\n");
+        }
+        [doctor, preview, confirm]
+    };
+    let one = processes(&ids[..1]);
+    assert!(one.iter().all(|count| *count > 0));
+    // A backup is named by the second it was previewed in.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(processes(&ids), one);
+}

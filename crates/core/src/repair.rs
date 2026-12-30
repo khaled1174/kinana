@@ -467,11 +467,13 @@ fn backup(vault: &Vault, home: &Path, stamp: &str, plan: &Plan) -> Result<Backup
     }
     // Content only Git's index holds (staged, then changed or removed on
     // disk) is lost from the index by the restore: copy it too.
+    let mut staged = gitlog::StoredFiles::index(root, &saved_index);
+    let mut committed = gitlog::StoredFiles::head(root);
     for path in plan.restore.iter().chain(&plan.unstage) {
-        let Some(bytes) = gitlog::index_file(root, path, &saved_index)? else {
+        let Some(bytes) = staged.read(path)? else {
             continue;
         };
-        if gitlog::head_file(root, path)?.as_deref() == Some(bytes.as_slice()) {
+        if committed.read(path)?.as_deref() == Some(bytes.as_slice()) {
             continue;
         }
         let target = directory.join("index").join(path);
@@ -481,6 +483,8 @@ fn backup(vault: &Vault, home: &Path, stamp: &str, plan: &Plan) -> Result<Backup
         file.sync_all()?;
         manifest.push_str(&format!("index/{path}\t{}\n", blake3::hash(&bytes)));
     }
+    staged.finish()?;
+    committed.finish()?;
     for stage in &plan.stages {
         let source = entry_path(root, stage)?;
         let target = directory.join("stages").join(stage);
