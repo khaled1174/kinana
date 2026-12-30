@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, mpsc};
 
 // info/attributes has higher priority than imported .gitattributes. In
 // particular, disabling a configured filter by name would miss new drivers
@@ -1572,8 +1572,59 @@ pub(crate) fn public_remote(raw: &str) -> Option<String> {
 
 pub fn remote_hint(path: &Path) -> SourceInfo {
     containing_repository(path)
-        .and_then(|repository| Provenance::read(path, &repository, &[]))
+        .and_then(|repository| Provenance::read(path, &repository, &[], 1, &Running::default()))
         .map_or_else(SourceInfo::default, |provenance| provenance.hint(path))
+}
+
+/// The Git process one thread waits for, so that another thread can end it.
+#[derive(Default)]
+struct Running(Mutex<RunningState>);
+#[derive(Default)]
+struct RunningState {
+    stopped: bool,
+    child: Option<Child>,
+}
+
+impl Running {
+    fn state(&self) -> MutexGuard<'_, RunningState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The status and standard output, or nothing once stopped.
+    fn output(&self, command: &mut Command) -> Option<(ExitStatus, Vec<u8>)> {
+        use std::io::Read;
+        let mut stdout = {
+            let mut state = self.state();
+            if state.stopped {
+                return None;
+            }
+            let mut child = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take();
+            state.child = Some(child);
+            stdout?
+        };
+        let mut bytes = Vec::new();
+        let read = stdout.read_to_end(&mut bytes);
+        // The child stays in place until it has been waited for, so `stop`
+        // never signals a process ID that was given to another process.
+        let mut state = self.state();
+        let status = state.child.as_mut()?.wait().ok()?;
+        state.child = None;
+        read.ok()?;
+        Some((status, bytes))
+    }
+
+    fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        if let Some(child) = &mut state.child {
+            let _ = child.kill();
+        }
+    }
 }
 
 /// What Git says about the repository it finds from a folder.
@@ -1584,8 +1635,15 @@ struct Provenance {
 }
 
 impl Provenance {
-    /// Runs Git in `directory`, whose nearest `.git` is in `repository`.
-    fn read(directory: &Path, repository: &Path, excluded_roots: &[PathBuf]) -> Option<Self> {
+    /// Runs Git in `directory`, whose nearest `.git` is in `repository`. A
+    /// failed command is run up to `attempts` times.
+    fn read(
+        directory: &Path,
+        repository: &Path,
+        excluded_roots: &[PathBuf],
+        attempts: usize,
+        running: &Running,
+    ) -> Option<Self> {
         if git_metadata_has_links(repository) {
             return None;
         }
@@ -1596,12 +1654,17 @@ impl Provenance {
         // from it or from another selected scan root may be launched.
         let git = crate::executables::git(&excluded_roots).ok()?;
         let answer = |arguments: &[&str]| {
-            command_with(&git, directory)
-                .args(arguments)
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            for _ in 0..attempts {
+                match running.output(command_with(&git, directory).args(arguments)) {
+                    Some((status, stdout)) if status.success() => {
+                        return Some(String::from_utf8_lossy(&stdout).into_owned());
+                    }
+                    // `git config` found no remote: an answer, not a failure.
+                    Some((status, _)) if status.code() == Some(1) => return None,
+                    _ => {}
+                }
+            }
+            None
         };
         let text = answer(&[
             "config",
@@ -1682,7 +1745,7 @@ const HINT_WORKERS: usize = 8;
 /// The hint of each absolute folder in `paths`, in that order. Git is asked
 /// once per repository, never outside one, and nothing is kept between calls.
 /// `check` runs on the calling thread only; when it fails, no further
-/// repository is started.
+/// repository is started and the Git processes still running are ended.
 pub(crate) fn remote_hints_excluding(
     paths: &[PathBuf],
     excluded_roots: &[PathBuf],
@@ -1723,18 +1786,25 @@ pub(crate) fn remote_hints_excluding(
         .min(HINT_WORKERS)
         .min(questions.len());
     let next = AtomicUsize::new(0);
-    let stopped = AtomicBool::new(false);
+    let running = (0..workers).map(|_| Running::default()).collect::<Vec<_>>();
     std::thread::scope(|scope| {
         let (sender, answers) = mpsc::channel();
-        for _ in 0..workers {
+        for running in &running {
             let sender = sender.clone();
-            let (questions, next, stopped) = (&questions, &next, &stopped);
+            let (questions, next) = (&questions, &next);
             scope.spawn(move || {
-                while !stopped.load(Ordering::Relaxed)
+                while !running.state().stopped
                     && let Some(question) = questions.get(next.fetch_add(1, Ordering::Relaxed))
                 {
-                    let answer =
-                        Provenance::read(&question.directory, &question.repository, excluded_roots);
+                    // One passing failure must not cost every folder its hint.
+                    let attempts = if question.folders.len() > 1 { 2 } else { 1 };
+                    let answer = Provenance::read(
+                        &question.directory,
+                        &question.repository,
+                        excluded_roots,
+                        attempts,
+                        running,
+                    );
                     if sender.send((question, answer)).is_err() {
                         break;
                     }
@@ -1753,7 +1823,7 @@ pub(crate) fn remote_hints_excluding(
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
             if let Err(error) = check() {
-                stopped.store(true, Ordering::Relaxed);
+                running.iter().for_each(Running::stop);
                 return Err(error);
             }
         }
@@ -2069,13 +2139,43 @@ mod tests {
         }
     }
 
+    /// Opening a FIFO nobody writes to blocks, so Git hangs on this `config`.
+    #[test]
+    fn cancelling_ends_a_git_process_that_hangs() {
+        let temp = Scratch::new();
+        let paths = ["hangs/a", "hangs/b", "fine/a"].map(|path| temp.folder(path));
+        for name in ["hangs", "fine"] {
+            temp.repository(name, "https://example.com/r.git");
+        }
+        let config = temp.0.join("hangs/.git/config");
+        fs::remove_file(&config).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&config)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Cancelled well after Git has started and the other answer is in.
+        let checks = Cell::new(0);
+        let error = remote_hints_excluding(&paths, &[], &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() > paths.len() + 10 {
+                return Err(Error::new("CANCELLED", "stop"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "CANCELLED");
+    }
+
     #[test]
     fn hints_stop_when_the_scan_is_cancelled() {
         let temp = Scratch::new();
         let paths = (0..4)
             .map(|index| {
-                temp.repository(&format!("r{index}"), "https://example.com/r.git")
-                    .join("skill")
+                temp.repository(&format!("r{index}"), "https://example.com/r.git");
+                temp.folder(&format!("r{index}/skill"))
             })
             .collect::<Vec<_>>();
         // The first checks precede each folder; the next one follows an answer.
