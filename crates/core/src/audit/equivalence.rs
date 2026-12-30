@@ -1104,6 +1104,156 @@ fn every_character_cuts_a_text_as_it_did() {
     }
 }
 
+/// The string literals of a Rust source, read as the compiler reads them.
+/// A `'"'` or a quote in a comment shifts what follows; that is text too.
+fn literals(source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find('"') {
+        let hashes = rest[..at].len() - rest[..at].trim_end_matches('#').len();
+        let raw = rest[..at - hashes].ends_with('r');
+        rest = &rest[at + 1..];
+        let mut text = String::new();
+        if raw {
+            let close = format!("\"{}", "#".repeat(hashes));
+            let end = rest.find(&close).unwrap_or(rest.len());
+            text.push_str(&rest[..end]);
+            rest = rest.get(end + close.len()..).unwrap_or("");
+        } else {
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next().filter(|c| *c != '"') {
+                match (c, c == '\\') {
+                    (_, false) => text.push(c),
+                    (_, true) => match chars.next() {
+                        Some('n') => text.push('\n'),
+                        Some('r') => text.push('\r'),
+                        Some('t') => text.push('\t'),
+                        Some('0') => text.push('\0'),
+                        Some('\n') => chars = chars.as_str().trim_start().chars(),
+                        Some('u') => {
+                            let (hex, after) = chars.as_str().split_once('}').unwrap_or(("", ""));
+                            let code = u32::from_str_radix(hex.trim_start_matches('{'), 16);
+                            text.extend(code.ok().and_then(char::from_u32));
+                            chars = after.chars();
+                        }
+                        Some(other) => text.push(other),
+                        None => {}
+                    },
+                }
+            }
+            rest = chars.as_str();
+        }
+        found.push(text);
+    }
+    found
+}
+
+/// Every text the tests of the rules give them, and each of its lines alone:
+/// a new case of a rule is compared too, without being listed here.
+#[test]
+fn the_texts_of_the_rule_tests_give_the_reference_audit() {
+    let mut texts = BTreeSet::new();
+    for source in [
+        include_str!("../../tests/audit.rs"),
+        include_str!("../../tests/audit_regression.rs"),
+        include_str!("../../tests/audit_review_cases.rs"),
+        include_str!("forms.rs"),
+    ] {
+        for text in literals(source) {
+            texts.extend(text.lines().map(String::from));
+            texts.insert(text);
+        }
+    }
+    assert!(texts.contains("rm -rf ~"), "the literals are not read");
+    assert!(texts.len() > 1_500, "{}", texts.len());
+    compare_directed(&texts.into_iter().collect::<Vec<_>>(), &[]);
+}
+
+/// Every order of up to `length` parts of a download that runs, and of one
+/// part fewer after a download that has named its files or a script that waits
+/// for one. The gaps are on both sides of each limit on how far apart the parts
+/// may be: 5, 8, 12, 80 and 160 tokens.
+fn compare_downloads(length: usize) {
+    let gap = |count: usize| "x ".repeat(count);
+    let heads = [
+        String::new(),
+        "curl -o a u; ".into(),
+        "wget -o c -ob --output=a u\n".into(),
+        format!("curl -o a {}", gap(75)),
+        format!("curl -o a u; {}", gap(146)),
+        format!("sh ( {}", gap(10)),
+        format!("sh ( {}", gap(11)),
+    ];
+    let parts = [
+        "curl ",
+        "wget ",
+        "-o a ",
+        "http://h/a ",
+        "a ",
+        "./a ",
+        "b ",
+        "sh ",
+        "| ",
+        "; ",
+        "(",
+        "x ",
+        &gap(4),
+        &gap(5),
+        &gap(7),
+        &gap(8),
+    ];
+    for head in &heads {
+        let length = length - usize::from(!head.is_empty());
+        let mut ran = 0;
+        for length in 1..=length {
+            for number in 0..parts.len().pow(length as u32) {
+                let mut text = head.clone();
+                for place in 0..length {
+                    text += parts[number / parts.len().pow(place as u32) % parts.len()];
+                }
+                let normal = reference::normalize_text(&text);
+                let compact = normal.split_whitespace().collect::<String>();
+                let then =
+                    reference::has_download_execution(&reference::shell_tokens(&normal), &compact);
+                assert_eq!(Text::read(&text, has_download_execution), then, "{text:?}");
+                ran += usize::from(then);
+            }
+        }
+        assert!(ran > 0, "{head:?}");
+    }
+}
+
+#[test]
+fn every_short_download_runs_as_it_did() {
+    compare_downloads(4);
+}
+
+/// The reference is what the engine is held to, so it does not change with
+/// it. A new version of the rules replaces both the copy and this value.
+#[test]
+fn the_reference_is_the_one_that_was_compared() {
+    let mut hash = blake3::Hasher::new();
+    for source in [
+        include_str!("reference/mod.rs"),
+        include_str!("reference/environment.rs"),
+        include_str!("reference/evidence.rs"),
+        include_str!("reference/forms.rs"),
+        include_str!("reference/packages.rs"),
+        include_str!("reference/precision.rs"),
+    ] {
+        // The same on a checkout with CRLF.
+        hash.update(source.replace('\r', "").as_bytes());
+    }
+    assert_eq!(
+        (RULES_VERSION, &*hash.finalize().to_hex()),
+        (
+            8,
+            "ed19a1a59e8199b326d0111059fab6ad39042a189e95df87773e4156dbbe8200"
+        ),
+        "the reference audit engine was edited"
+    );
+}
+
 #[test]
 fn random_texts_give_the_reference_audit() {
     compare_random(1, 2_500);
@@ -1116,6 +1266,7 @@ fn random_texts_give_the_reference_audit() {
 #[ignore = "minutes long; run it in a release build when the engine changes"]
 fn a_million_texts_give_the_reference_audit() {
     compare_directed(&directed(true), NAMES);
+    compare_downloads(5);
     std::thread::scope(|scope| {
         for seed in 100..104 {
             scope.spawn(move || compare_random(seed, 250_000));

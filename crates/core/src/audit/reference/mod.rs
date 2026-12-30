@@ -1,6 +1,6 @@
 //! Test-only: the audit engine as it was before one text's forms were shared
 //! between the rules (rules version 8), copied unchanged except for this
-//! header, one comment, two visibilities, and the vault-level callers and unit
+//! header, one comment, four visibilities, and the vault-level callers and unit
 //! tests, which are left out.
 //! `equivalence.rs` holds the engine to it. A change of a rule is made here
 //! too, or this copy is retired with it.
@@ -414,7 +414,7 @@ fn is_binary_executable(bytes: &[u8]) -> bool {
     .any(|magic| bytes.starts_with(magic))
 }
 
-fn normalize_text(text: &str) -> String {
+pub(super) fn normalize_text(text: &str) -> String {
     fold_text(text).to_lowercase()
 }
 
@@ -630,7 +630,7 @@ fn is_interpreter(token: &str) -> bool {
     )
 }
 
-fn has_download_execution(tokens: &[String], compact: &str) -> bool {
+pub(super) fn has_download_execution(tokens: &[String], compact: &str) -> bool {
     for (index, token) in tokens
         .iter()
         .enumerate()
