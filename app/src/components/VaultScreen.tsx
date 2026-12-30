@@ -25,7 +25,7 @@ import { Skeleton } from "./ui/skeleton";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "./ui/dialog";
 import { ErrorNotice, EmptyNotice, Choice, labelFor, categoryLabel } from "./common";
-import { SkillDetails } from "./SkillDetails";
+import { SkillDetails, safeMarkdown } from "./SkillDetails";
 import { ImportDialog } from "./ImportDialog";
 import { BundleEditor } from "./BundleEditor";
 import {SourceUpdateDialog} from "./SourceUpdateDialog";
@@ -65,6 +65,8 @@ export function VaultScreen({t,initialUndo=false,onUndoOffer}:{t:Text;initialUnd
  },[filter,revision]);
  useEffect(()=>{let active=true;void api.catalog(emptyFilter).then(data=>{if(active){keepEvery(data,revision);setPendingCount(data.items.filter(i=>i.classified_by==="pending").length);setVaultCount(data.total);setCategoryTotals(categoryCounts(data.items));setAllSkills(data.items.map(i=>i.skill));}}).catch(()=>{if(active){setPendingCount(0);setVaultCount(0);setCategoryTotals(new Map());setAllSkills([]);}});return()=>{active=false;};},[revision]);
  useEffect(()=>{setDetailFailure(null);if(!selected){setDetail(undefined);return;}let active=true;setDetail(undefined);void api.detail(selected).then(d=>{if(active)setDetail(d);}).catch(e=>{if(active)setDetailFailure({id:selected,error:asError(e)});});return()=>{active=false;};},[selected,revision,detailTry]);
+ // The preview code loads while the detail is read, not after it. A failure is shown where the preview would be.
+ useEffect(()=>{if(selected)void safeMarkdown.load().catch(()=>undefined);},[selected]);
  const vault=catalog?.vault;
  useEffect(()=>{let active=true;if(tab==="bundles"&&vault!==undefined)void api.bundles().then(d=>{if(active)setBundles({vault,items:d});}).catch(e=>{if(active)setError(asError(e));});if(tab==="groups"&&vault!==undefined)void api.groups().then(d=>{if(active)setGroups({vault,value:d});}).catch(e=>{if(active)setError(asError(e));});return()=>{active=false;};},[tab,revision,vault]);
  const bundles=forVault(heldBundles,vault);
