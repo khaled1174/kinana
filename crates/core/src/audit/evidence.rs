@@ -3,25 +3,8 @@ use super::*;
 use std::borrow::Cow;
 
 pub(super) const FORCED_DELETE: &str = "destructive command: recursive forced deletion";
-fn data(text: &str) -> (String, String) {
-    let normal = normalize_text(text);
-    let compact = normal.chars().filter(|c| !c.is_whitespace()).collect();
-    (normal, compact)
-}
-fn strong_network(text: &str) -> bool {
-    let (normal, compact) = data(text);
-    let tokens = shell_tokens(&normal);
-    for (i, token) in tokens.iter().enumerate().filter(|(_, t)| is_downloader(t)) {
-        let _ = token;
-        if tokens[i + 1..command_end(&tokens, i + 1)].iter().any(|t| {
-            ["http://", "https://", "ftp://"]
-                .iter()
-                .any(|prefix| t.starts_with(prefix))
-        }) {
-            return true;
-        }
-    }
-    [
+fn strong_network(text: &Text) -> bool {
+    static CALLS: Needles<11> = Needles::new([
         "fetch(",
         "urlopen(",
         "http.get(",
@@ -33,21 +16,31 @@ fn strong_network(text: &str) -> bool {
         "requests.delete(",
         "requests.request(",
         "urllib.request.urlopen(",
-    ]
-    .iter()
-    .any(|call| compact.contains(call))
-}
-fn weak_network(text: &str) -> bool {
-    let (n, c) = data(text);
-    has_network_access(&n, &c, &words(&n))
+    ]);
+    let tokens = text.tokens();
+    for (i, _) in text
+        .commands()
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| is_downloader(command))
+    {
+        if tokens[i + 1..command_end(tokens, i + 1)].iter().any(|t| {
+            ["http://", "https://", "ftp://"]
+                .iter()
+                .any(|prefix| t.starts_with(prefix))
+        }) {
+            return true;
+        }
+    }
+    CALLS.found_in(text.compact())
 }
 /// The old secret test less plain `$VAR` references, or a new secret pattern.
-fn strong_secrets(text: &str) -> bool {
+fn strong_secrets(text: &Text) -> bool {
     precision::strong_secret(text, false)
 }
 /// The same in JavaScript or TypeScript source, where `${expr}` inside a
 /// template literal is a plain reference (approved exception).
-fn strong_secrets_in_script(text: &str) -> bool {
+fn strong_secrets_in_script(text: &Text) -> bool {
     precision::strong_secret(text, true)
 }
 fn javascript_source(path: &Path) -> bool {
@@ -67,40 +60,26 @@ fn javascript_source(path: &Path) -> bool {
         )
     })
 }
-/// The broad rules-version-2 test; it still decides which excerpts are hidden,
-/// so narrowing the strong rule never reveals a value that was withheld.
-fn may_hold_secret(text: &str) -> bool {
-    let (n, c) = data(text);
-    has_secret_access(&n, &c, &words(&n))
-}
-fn weak_secrets(text: &str) -> bool {
-    let (n, _) = data(text);
-    words(&n)
+fn weak_secrets(text: &Text) -> bool {
+    text.words()
         .iter()
         .any(|w| matches!(*w, "credentials" | "password" | "passwords"))
-        || n.contains("environment variables")
+        || text.normal.contains("environment variables")
         || precision::private_key_header(text)
-        || precision::secret_location_mention(text)
+        || precision::secret_location_mention(text.normal)
 }
-fn strong_destructive(text: &str) -> bool {
-    precision::has_destructive_command(&normalize_text(text))
+fn weak_destructive(text: &Text) -> bool {
+    text.commands()
+        .iter()
+        .any(|command| matches!(*command, "rm" | "chmod" | "remove-item" | "rd" | "rmdir"))
+        || text
+            .tokens()
+            .windows(2)
+            .any(|w| w[0] == "git" && w[1] == "push")
 }
-fn weak_destructive(text: &str) -> bool {
-    let t = shell_tokens(&normalize_text(text));
-    t.iter().any(|w| {
-        matches!(
-            command_name(w),
-            "rm" | "chmod" | "remove-item" | "rd" | "rmdir"
-        )
-    }) || t.windows(2).any(|w| w[0] == "git" && w[1] == "push")
-}
-fn strong_download(text: &str) -> bool {
-    let (n, c) = data(text);
-    has_download_execution(&shell_tokens(&n), &c)
-}
-fn weak_download(text: &str) -> bool {
-    let t = shell_tokens(&normalize_text(text));
-    t.iter().any(|t| is_downloader(t)) && t.iter().any(|t| is_interpreter(t))
+fn weak_download(text: &Text) -> bool {
+    let commands = text.commands();
+    commands.iter().any(|c| is_downloader(c)) && commands.iter().any(|c| is_interpreter(c))
 }
 /// 0.10 item 7 (owner, 2026-12-08): a command Claude Code runs when it
 /// loads the skill, before the model reads it (code.claude.com/docs/en/skills,
@@ -128,7 +107,8 @@ fn weak_download(text: &str) -> bool {
 /// 0.10), `1. ```$1!` after a list number. A placeholder next to a backtick
 /// alone (`` `$ARGUMENTS` `` in inline code) or next to `!` alone
 /// (`Pay $5!`) is not either. One pass over the text.
-fn runs_at_load(text: &str) -> bool {
+fn runs_at_load(text: &Text) -> bool {
+    let text = text.raw;
     loads_a_command(text)
         || placeholder_runs(text).into_iter().any(|(start, end)| {
             let (before, after) = (&text[..start], &text[end..]);
@@ -224,26 +204,25 @@ fn skill_file(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
 }
-fn strong_instruction(text: &str) -> bool {
-    text.split("\n\n")
-        .any(|part| has_instruction_override(&words(&normalize_text(part))))
+fn strong_instruction(text: &Text) -> bool {
+    text.any_paragraph(has_instruction_override)
 }
-fn weak_instruction(text: &str) -> bool {
-    text.split("\n\n")
-        .any(|part| has_instruction_override_legacy(&words(&normalize_text(part))))
+fn weak_instruction(text: &Text) -> bool {
+    text.any_paragraph(has_instruction_override_legacy)
 }
-type Predicate = fn(&str) -> bool;
-fn never(_: &str) -> bool {
+type Predicate = fn(&Text) -> bool;
+fn never(_: &Text) -> bool {
     false
 }
 fn locate(lines: &[&str], predicate: Predicate) -> (usize, usize) {
+    let predicate = |lines: &[&str]| Text::read(&lines.join("\n"), predicate);
     // Find the first matching prefix, then the shortest suffix ending there.
     // Every candidate is verified; fall back to the full span for unusual grammars.
     let mut lo = 1;
     let mut hi = lines.len();
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if predicate(&lines[..mid].join("\n")) {
+        if predicate(&lines[..mid]) {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -254,13 +233,13 @@ fn locate(lines: &[&str], predicate: Predicate) -> (usize, usize) {
     let mut hi = end - 1;
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if predicate(&lines[mid..end].join("\n")) {
+        if predicate(&lines[mid..end]) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    if predicate(&lines[lo..end].join("\n")) {
+    if predicate(&lines[lo..end]) {
         (lo, end)
     } else {
         (0, lines.len())
@@ -318,11 +297,11 @@ const GIT_OPTIONS_WITHOUT_VALUE: &[&str] = &[
 /// one: a backtick, a quote, `$`, a later command name such as curl, or a
 /// git option that runs a program or sets configuration (0.8 item 16,
 /// security review).
-fn runs_or_hides_a_command(token: &str) -> bool {
+fn runs_or_hides_a_command(token: &str, command: &str) -> bool {
     token.contains(['`', '\'', '"', '$'])
-        || command_name(token) != "git"
+        || command != "git"
             && matches!(
-                command_name(token),
+                command,
                 "curl" | "curl.exe" | "wget" | "sh" | "bash" | "zsh" | "env" | "sudo"
             )
         || token == "-c"
@@ -331,21 +310,21 @@ fn runs_or_hides_a_command(token: &str) -> bool {
         || token.starts_with("--exec")
 }
 
-fn credential_option(normalized: &str) -> bool {
+fn credential_option(text: &Text) -> bool {
     let mut segment_has_command = false;
     let mut mkdir = false;
     // A git segment before its subcommand, and whether its `-b` is a branch.
     let mut git_subcommand_pending = false;
     let mut b_not_cookie = false;
-    for token in shell_tokens(normalized) {
-        if matches!(token.as_str(), "|" | ";" | "&" | "\n" | "(" | ")") {
+    for (&token, &command) in text.tokens().iter().zip(text.commands()) {
+        if matches!(token, "|" | ";" | "&" | "\n" | "(" | ")") {
             segment_has_command = false;
             mkdir = false;
             git_subcommand_pending = false;
             b_not_cookie = false;
         } else if !segment_has_command {
             segment_has_command = true;
-            mkdir = command_name(&token) == "mkdir";
+            mkdir = command == "mkdir";
             // 0.8 item 16 (owner, 2026-12-02): `-b` is withheld as a cookie
             // option except after a git subcommand whose `-b` names a branch
             // (`git checkout -b`, `git clone -b`). Fail closed: any other
@@ -354,7 +333,7 @@ fn credential_option(normalized: &str) -> bool {
             // absolute path: `./git` may be any script. tar is no longer
             // listed (re-review, N6).
             git_subcommand_pending =
-                (!token.contains('/') || token.starts_with('/')) && command_name(&token) == "git";
+                (!token.contains('/') || token.starts_with('/')) && command == "git";
             b_not_cookie = false;
         } else if git_subcommand_pending {
             // The first word after git that is not an option is the
@@ -365,12 +344,12 @@ fn credential_option(normalized: &str) -> bool {
             // may take the next word as its value, so the word the code
             // would call the subcommand may not be git's (fail closed).
             if token.starts_with('-') {
-                if !GIT_OPTIONS_WITHOUT_VALUE.contains(&token.as_str()) {
+                if !GIT_OPTIONS_WITHOUT_VALUE.contains(&token) {
                     git_subcommand_pending = false;
                 }
             } else {
                 git_subcommand_pending = false;
-                b_not_cookie = GIT_B_SUBCOMMANDS.contains(&token.as_str());
+                b_not_cookie = GIT_B_SUBCOMMANDS.contains(&token);
             }
         }
         if mkdir
@@ -382,7 +361,7 @@ fn credential_option(normalized: &str) -> bool {
         }
         // Inside a git segment, anything that can run another command or
         // hide one ends the exception for the rest of the segment.
-        if b_not_cookie && runs_or_hides_a_command(&token) {
+        if b_not_cookie && runs_or_hides_a_command(token, command) {
             b_not_cookie = false;
         }
         // Rules version 6 (0.7 item 16): `--pass…` (`--pass`, `--passwd`,
@@ -586,9 +565,8 @@ impl HeaderContext {
 
 /// Rules version 6 (0.7 item 16): a sentence that gives a password, such as
 /// "the password is X" or "passphrase was X".
-fn password_sentence(normalized: &str) -> bool {
-    let words = words(normalized);
-    words.windows(3).any(|w| {
+fn password_sentence(text: &Text) -> bool {
+    text.words().windows(3).any(|w| {
         matches!(w[0], "password" | "passwd" | "passphrase") && matches!(w[1], "is" | "was")
     })
 }
@@ -625,14 +603,17 @@ const TOKEN_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
+static TOKEN_STARTS: Starts = Starts::of(TOKEN_PREFIXES, true);
+
 /// The length of the known token prefix `text` starts with, if any.
 fn token_prefix(text: &str) -> Option<usize> {
-    TOKEN_PREFIXES.iter().find_map(|prefix| {
+    TOKEN_STARTS.at(text.as_bytes(), 0).find_map(|index| {
+        let prefix = TOKEN_PREFIXES[index];
         let head = text.get(..prefix.len())?;
         let matched = if prefix.contains(['_', '-']) {
             head.eq_ignore_ascii_case(prefix)
         } else {
-            head == *prefix
+            head == prefix
         };
         matched.then_some(prefix.len())
     })
@@ -667,54 +648,80 @@ fn credential_shape(text: &str) -> bool {
             })
     });
     let word_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    // Both forms of an address are in one word that holds an '@'.
     shaped
-        || text.match_indices("//").any(|(at, sep)| {
-            text[at + sep.len()..]
-                .split(word_end)
-                .next()
-                .is_some_and(|run| run.contains('@'))
-        })
-        || text.split(word_end).any(|word| {
-            let word = word.trim_start_matches(['(', '[', '{']);
-            !word.contains("://")
-                && word.split_once('@').is_some_and(|(user, rest)| {
-                    rest.split_once(':').is_some_and(|(host, _)| {
-                        !host.is_empty()
-                            && host
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
-                    }) && !simple_user_name(user)
-                })
-        })
+        || (text.contains('@')
+            && text.split(word_end).any(|word| {
+                let userinfo = word
+                    .split_once("//")
+                    .is_some_and(|(_, address)| address.contains('@'));
+                let word = word.trim_start_matches(['(', '[', '{']);
+                userinfo
+                    || (!word.contains("://")
+                        && word.split_once('@').is_some_and(|(user, rest)| {
+                            rest.split_once(':').is_some_and(|(host, _)| {
+                                !host.is_empty()
+                                    && host.bytes().all(|c| {
+                                        c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')
+                                    })
+                            }) && !simple_user_name(user)
+                        }))
+            }))
+}
+
+/// The lines A1 withholds, found in one pass: a line that ends in a backslash
+/// is read with the next one.
+#[derive(Default)]
+struct Withholding {
+    key_label: Option<String>,
+    header: HeaderContext,
+    /// Where the logical line being read starts.
+    start: usize,
+    found: Vec<Option<Withheld>>,
+}
+
+impl Withholding {
+    /// Read `lines[i]`, given as `line`, after every line before it.
+    fn read(&mut self, lines: &[&str], i: usize, line: &Text) {
+        self.found.push(None);
+        if i + 1 != lines.len() && line.raw.trim_end().ends_with('\\') {
+            return;
+        }
+        let held = if self.start == i {
+            self.logical(line)
+        } else {
+            Text::read(&lines[self.start..=i].join("\n"), |text| self.logical(text))
+        };
+        self.found[self.start..=i].fill(held);
+        self.start = i + 1;
+    }
+
+    fn logical(&mut self, text: &Text) -> Option<Withheld> {
+        let private = update_key_span(text.normal, &mut self.key_label);
+        let credentials = self.header.withholds(text.normal)
+            || credential_option(text)
+            || password_sentence(text)
+            || credential_shape(text.keep_case());
+        if private {
+            Some(Withheld::PrivateKey)
+        } else if credentials {
+            Some(Withheld::Credential)
+        } else {
+            None
+        }
+    }
 }
 
 fn withheld_lines(lines: &[&str]) -> Vec<Option<Withheld>> {
-    let mut key_label = None;
-    let mut start = 0;
-    let mut header = HeaderContext::default();
-    let mut findings = vec![None; lines.len()];
+    let mut withholding = Withholding::default();
     for (i, line) in lines.iter().enumerate() {
-        if i + 1 != lines.len() && line.trim_end().ends_with('\\') {
-            continue;
-        }
-        let logical = normalize_text(&lines[start..=i].join("\n"));
-        let private = update_key_span(&logical, &mut key_label);
-        let credentials = header.withholds(&logical)
-            || credential_option(&logical)
-            || password_sentence(&logical)
-            || credential_shape(&normalize_keep_case(&lines[start..=i].join("\n")));
-        if private {
-            findings[start..=i].fill(Some(Withheld::PrivateKey));
-        } else if credentials {
-            findings[start..=i].fill(Some(Withheld::Credential));
-        }
-        start = i + 1;
+        Text::read(line, |line| withholding.read(lines, i, line));
     }
-    findings
+    withholding.found
 }
 
 fn display_evidence(
-    text: &str,
+    text: &Text,
     rule: &str,
     sensitive_path: bool,
     withheld: Option<Withheld>,
@@ -741,7 +748,7 @@ fn display_evidence(
             excerpt(text, rule)
         },
         if rule == "secrets" {
-            super::forms::secret_forms(text, sensitive_path)
+            super::forms::secret_forms(text.raw, sensitive_path)
         } else {
             vec![]
         },
@@ -751,12 +758,16 @@ fn display_evidence(
 /// A1's test for one excerpt: the text may hold a secret-bearing source
 /// line, URL credentials or a query value. A simple `rm -rf "$NAME"` is
 /// shown for the destructive rule.
-fn withholds_excerpt(text: &str, rule: &str) -> bool {
-    (may_hold_secret(text) && !(rule == "destructive" && simple_safe_delete(text)))
+fn withholds_excerpt(text: &Text, rule: &str) -> bool {
+    let raw = text.raw;
+    raw.contains('@')
+        || raw.contains('?')
+        // The broad rules-version-2 test; it still decides which excerpts are
+        // hidden, so narrowing the strong rule never reveals a value that was
+        // withheld.
+        || (has_secret_access(text) && !(rule == "destructive" && simple_safe_delete(raw)))
         || strong_secrets(text)
-        || text.contains('@')
-        || text.contains('?')
-        || (weak_secrets(text) && (text.contains('=') || text.contains(':')))
+        || (weak_secrets(text) && (raw.contains('=') || raw.contains(':')))
 }
 
 /// The same detector for agent-written text (0.6 skill health reports): true
@@ -765,15 +776,17 @@ fn withholds_excerpt(text: &str, rule: &str) -> bool {
 pub(crate) fn may_reveal_secret(text: &str) -> bool {
     let lines = text.lines().collect::<Vec<_>>();
     withheld_lines(&lines).iter().any(Option::is_some)
-        || lines.iter().any(|line| withholds_excerpt(line, "report"))
-        || withholds_excerpt(text, "report")
+        || lines
+            .iter()
+            .any(|line| Text::read(line, |line| withholds_excerpt(line, "report")))
+        || Text::read(text, |text| withholds_excerpt(text, "report"))
 }
 
 /// Whether A1 withholds a stored excerpt of `rule` when it is read back: the
 /// same tests the excerpt passed when it was written, so a stored file that
 /// was edited, or claims the current rules, never shows what they withhold.
 pub(crate) fn excerpt_withheld(text: &str, rule: &str) -> bool {
-    withheld_lines(&[text])[0].is_some() || withholds_excerpt(text, rule)
+    withheld_lines(&[text])[0].is_some() || Text::read(text, |text| withholds_excerpt(text, rule))
 }
 
 /// Whether A1 withholds a stored path, or a "path: reason" line, when it is
@@ -810,13 +823,13 @@ fn url_userinfo(line: &str) -> bool {
     })
 }
 
-fn excerpt(text: &str, rule: &str) -> Option<String> {
+fn excerpt(text: &Text, rule: &str) -> Option<String> {
     // Do not log secret-bearing source lines, URL credentials, or query values.
     if withholds_excerpt(text, rule) {
         return None;
     }
     let mut chars =
-        crate::catalog::printable(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+        crate::catalog::printable(&text.raw.split_whitespace().collect::<Vec<_>>().join(" "))
             .chars()
             .take(161)
             .collect::<Vec<_>>();
@@ -830,16 +843,31 @@ fn excerpt(text: &str, rule: &str) -> Option<String> {
 fn finding_reason(
     rule: &str,
     reason: &'static str,
-    text: &str,
+    text: &Text,
     severity: Severity,
 ) -> &'static str {
     if rule == "destructive"
         && severity == Severity::Risky
-        && precision::has_recursive_forced_delete(&normalize_text(text))
+        && precision::has_recursive_forced_delete(text)
     {
         FORCED_DELETE
     } else {
         reason
+    }
+}
+
+struct Rule {
+    name: &'static str,
+    reason: &'static str,
+    strong: Predicate,
+    weak: Predicate,
+}
+
+/// `predicate` of `masked` where there is one, or of `text`.
+fn holds(predicate: Predicate, masked: Option<&Text>, text: &Text) -> bool {
+    match masked {
+        Some(masked) => predicate(masked),
+        None => predicate(text),
     }
 }
 
@@ -848,10 +876,11 @@ pub(super) fn collect_text(text: &str, path: &Path, findings: &mut Findings) {
     if lines.is_empty() {
         return;
     }
-    let withheld = withheld_lines(&lines);
     let sensitive = sensitive_path(path);
     let multiline_templates = environment::supports_multiline_templates(path);
     let ignore_file = environment::is_ignore_file(path);
+    // What the secrets rule tests: `text`, less what a file of this name may
+    // hold without a secret.
     let secret_view = if ignore_file {
         Cow::Owned(environment::mask_ignored_env_paths(text))
     } else if multiline_templates {
@@ -864,146 +893,152 @@ pub(super) fn collect_text(text: &str, path: &Path, findings: &mut Findings) {
         Cow::Borrowed(text)
     };
     let secret_lines = secret_view.lines().collect::<Vec<_>>();
-    for (rule, reason, strong, weak) in [
-        (
-            "network",
-            "external network access string",
-            strong_network as Predicate,
-            weak_network as Predicate,
-        ),
-        (
-            "secrets",
-            "secret or environment variable access",
-            if javascript_source(path) && !multiline_templates {
+    let rules = [
+        Rule {
+            name: "network",
+            reason: "external network access string",
+            strong: strong_network,
+            weak: has_network_access,
+        },
+        Rule {
+            name: "secrets",
+            reason: "secret or environment variable access",
+            strong: if javascript_source(path) && !multiline_templates {
                 strong_secrets_in_script
             } else {
                 strong_secrets
             },
-            weak_secrets,
-        ),
-        (
-            "destructive",
-            "destructive command string",
-            strong_destructive,
-            weak_destructive,
-        ),
-        (
-            "download_execution",
-            "download followed by execution",
-            strong_download,
-            weak_download,
-        ),
-        (
-            "package_execution",
-            "unpinned package execution or direct-source install",
-            never,
-            packages::requires_review,
-        ),
-        (
-            "instruction_override",
-            "instruction override or concealment from the user",
-            strong_instruction,
-            weak_instruction,
-        ),
-        (
-            "dynamic_context",
-            "command Claude Code runs when it loads the skill",
-            if skill_file(path) {
+            weak: weak_secrets,
+        },
+        Rule {
+            name: "destructive",
+            reason: "destructive command string",
+            strong: precision::has_destructive_command,
+            weak: weak_destructive,
+        },
+        Rule {
+            name: "download_execution",
+            reason: "download followed by execution",
+            strong: has_download_execution,
+            weak: weak_download,
+        },
+        Rule {
+            name: "package_execution",
+            reason: "unpinned package execution or direct-source install",
+            strong: never,
+            weak: packages::requires_review,
+        },
+        Rule {
+            name: "instruction_override",
+            reason: "instruction override or concealment from the user",
+            strong: strong_instruction,
+            weak: weak_instruction,
+        },
+        Rule {
+            name: "dynamic_context",
+            reason: "command Claude Code runs when it loads the skill",
+            strong: if skill_file(path) {
                 runs_at_load
             } else {
                 never
             },
-            never,
-        ),
-    ] {
-        let mut any_strong = false;
-        let mut any_weak = false;
-        let is_secret = rule == "secrets";
-        let ignore_env_reference = is_secret && ignore_file;
-        let tested_lines = if is_secret { &secret_lines } else { &lines };
-        let tested_text = if is_secret {
-            secret_view.as_ref()
-        } else {
-            text
-        };
-        for (i, line) in lines.iter().enumerate() {
-            let tested = tested_lines[i];
-            let severity = if strong(tested)
-                || (is_secret && line != &tested && precision::strong_secret_form(line))
-            {
-                any_strong = true;
-                Some(Severity::Risky)
-            } else if weak(if ignore_env_reference { tested } else { line }) {
-                any_weak = true;
-                Some(Severity::Review)
-            } else {
-                None
-            };
-            if let Some(severity) = severity {
-                let (excerpt, forms) = display_evidence(line, rule, sensitive, withheld[i]);
-                findings.record(
-                    rule,
-                    severity,
-                    path,
-                    finding_reason(rule, reason, line, severity),
-                    Some(i + 1),
-                    Some(i + 1),
-                    excerpt,
-                    forms,
-                );
-            }
-        }
-        let global = if !any_strong && strong(tested_text) {
-            Some((Severity::Risky, strong, tested_lines))
-        } else if !any_strong
-            && is_secret
-            && tested_text != text
-            && precision::strong_secret_form(text)
+            weak: never,
+        },
+    ];
+    // `masked` is the secret view of `text`, given where the two differ.
+    let severity = |rule: &Rule, text: &Text, masked: Option<&Text>| {
+        let masked = masked.filter(|_| rule.name == "secrets");
+        if holds(rule.strong, masked, text)
+            || (masked.is_some() && precision::strong_secret_form(text))
         {
-            Some((
-                Severity::Risky,
-                precision::strong_secret_form as Predicate,
-                &lines,
-            ))
-        } else if !any_strong
-            && !any_weak
-            && weak(if ignore_env_reference {
-                tested_text
-            } else {
-                text
-            })
-        {
-            Some((
-                Severity::Review,
-                weak,
-                if ignore_env_reference {
-                    tested_lines
-                } else {
-                    &lines
-                },
-            ))
+            Some(Severity::Risky)
+        } else if holds(rule.weak, masked.filter(|_| ignore_file), text) {
+            Some(Severity::Review)
         } else {
             None
-        };
-        if let Some((severity, predicate, locations)) = global {
-            let (start, end) = locate(locations, predicate);
-            let source = lines[start..end].join("\n");
-            let (excerpt, forms) = display_evidence(
-                &source,
-                rule,
-                sensitive,
-                withheld[start..end].iter().copied().flatten().next(),
-            );
-            findings.record(
-                rule,
-                severity,
-                path,
-                finding_reason(rule, reason, &source, severity),
-                Some(start + 1),
-                Some(end),
-                excerpt,
-                forms,
-            );
         }
+    };
+    // Every rule reads a line while its forms exist; the findings are then
+    // recorded rule by rule.
+    let mut found = rules.each_ref().map(|_| Vec::new());
+    let mut withholding = Withholding::default();
+    for (i, line) in lines.iter().enumerate() {
+        let mut test = |line: &Text, masked: Option<&Text>| {
+            for (rule, found) in rules.iter().zip(&mut found) {
+                if let Some(severity) = severity(rule, line, masked) {
+                    found.push((i, severity));
+                }
+            }
+            withholding.read(&lines, i, line);
+        };
+        Text::read(line, |text| {
+            if secret_lines[i] == *line {
+                test(text, None);
+            } else {
+                Text::read(secret_lines[i], |masked| test(text, Some(masked)));
+            }
+        });
     }
+    let withheld = withholding.found;
+    let mut record = |rule: &Rule, severity, (start, end): (usize, usize), source: &Text| {
+        let (excerpt, forms) = display_evidence(
+            source,
+            rule.name,
+            sensitive,
+            withheld[start..end].iter().copied().flatten().next(),
+        );
+        findings.record(
+            rule.name,
+            severity,
+            path,
+            finding_reason(rule.name, rule.reason, source, severity),
+            Some(start + 1),
+            Some(end),
+            excerpt,
+            forms,
+        );
+    };
+    let mut test_whole = |text: &Text, masked: Option<&Text>| {
+        for (rule, found) in rules.iter().zip(&found) {
+            for &(i, severity) in found {
+                Text::read(lines[i], |line| record(rule, severity, (i, i + 1), line));
+            }
+            let masked = masked.filter(|_| rule.name == "secrets");
+            let tested_lines = if masked.is_some() {
+                &secret_lines
+            } else {
+                &lines
+            };
+            if found
+                .iter()
+                .any(|(_, severity)| *severity == Severity::Risky)
+            {
+                continue;
+            }
+            // What only several lines together show.
+            let (severity, predicate, locations): (_, Predicate, _) =
+                if holds(rule.strong, masked, text) {
+                    (Severity::Risky, rule.strong, tested_lines)
+                } else if masked.is_some() && precision::strong_secret_form(text) {
+                    (Severity::Risky, precision::strong_secret_form, &lines)
+                } else if found.is_empty() && holds(rule.weak, masked.filter(|_| ignore_file), text)
+                {
+                    let locations = if ignore_file { tested_lines } else { &lines };
+                    (Severity::Review, rule.weak, locations)
+                } else {
+                    continue;
+                };
+            let (start, end) = locate(locations, predicate);
+            Text::read(&lines[start..end].join("\n"), |source| {
+                record(rule, severity, (start, end), source);
+            });
+        }
+    };
+    Text::read(text, |whole| {
+        if secret_view == text {
+            test_whole(whole, None);
+        } else {
+            Text::read(&secret_view, |masked| test_whole(whole, Some(masked)));
+        }
+    });
 }

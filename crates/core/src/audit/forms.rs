@@ -2,7 +2,7 @@
 //! 2026-11-24, r5 item 4a): an environment variable's name and the form that
 //! reads it (`$CODEX_HOME`, `os.environ.get("X")`) are shown; a literal
 //! value never is. Text only, one pass over the line; nothing is executed.
-use super::{environment, normalize_text, precision};
+use super::{Text, environment, precision};
 
 /// Shown in place of a literal secret value or a private key: never the value.
 pub(super) const LITERAL_SECRET: &str = "literal secret value (hidden)";
@@ -33,7 +33,7 @@ fn shown(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !(name.len() > 32 && digits >= 4)
-        && !precision::strong_secret_form(name)
+        && !Text::read(name, precision::strong_secret_form)
         && !precision::known_token_format(name)
 }
 
@@ -171,7 +171,7 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
         seen: std::collections::HashSet::new(),
     };
     let mut referenced = std::collections::HashSet::new();
-    let literal = precision::strong_secret_form(text);
+    let literal = Text::read(text, precision::strong_secret_form);
     let values_only = sensitive || literal;
     if !values_only {
         let values = secret_values(b);
@@ -362,7 +362,7 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
             }
         }
         if !forms.full()
-            && precision::dumps_environment(&normalize_text(text))
+            && Text::read(text, precision::dumps_environment)
             && !forms.list.iter().any(|f| f.starts_with("printenv"))
         {
             forms.push("env".into());
@@ -470,7 +470,9 @@ pub(super) fn secret_forms(text: &str, sensitive: bool) -> Vec<String> {
             list.push(m.to_owned());
         }
     };
-    if precision::private_key_block(text) || precision::private_key_header(text) {
+    if Text::read(text, |text| {
+        precision::private_key_block(text) || precision::private_key_header(text)
+    }) {
         marker(PRIVATE_KEY);
     }
     if precision::known_token_format(text) || precision::secret_assignment(text) {

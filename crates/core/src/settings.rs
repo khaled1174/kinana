@@ -683,6 +683,7 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
         changed: true,
         audit: None,
     };
+    let mut audits = audit::CurrentAudits::new();
     let target = match action {
         Action::Initialize { path } | Action::SelectVault { path } => {
             Vault::new(resolve_vault(home, path)?, vault.index_path.clone())
@@ -768,7 +769,9 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
             }
         }
         Action::RefreshAudit => {
-            plan.audit = Some(audit::rules_upgrade(vault)?);
+            let (upgrade, current) = audit::rules_upgrade_audits(vault)?;
+            plan.audit = Some(upgrade);
+            audits = current;
             for r in vault.records()? {
                 plan.changes.push(change(
                     vault.root.join("meta").join(format!("{}.toml", r.id)),
@@ -826,7 +829,7 @@ pub fn preview(vault: &Vault, home: &Path, action: &Action) -> Result<Plan> {
         Action::InstallRouter => router::initialize(vault, home, true)?
             .router
             .is_some_and(|r| r.changed),
-        Action::RefreshAudit => !audit::refresh(vault, &[], true)?.changed.is_empty(),
+        Action::RefreshAudit => audit::would_refresh(vault, audits)?,
         Action::Remote { url } => gitlog::configured_remote(&vault.root)?.as_deref() != Some(url),
         Action::RebuildIndex => true,
     };
@@ -1253,6 +1256,78 @@ pub struct Applied {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The preview audits each skill once, and says the same as a refresh
+    /// that audits by itself. Applying it audits the skill again.
+    #[test]
+    fn a_refresh_preview_audits_each_skill_once() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "kinana-settings-refresh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let vault = Vault::new(root.join("vault"), root.join("cache/index.db"));
+        vault.init(false).unwrap();
+        for (id, body) in [("plain", "Compare layouts."), ("cleanup", "rm -rf ~")] {
+            let source = root.join(id);
+            fs::create_dir(&source).unwrap();
+            fs::write(
+                source.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: Check layout\n---\n{body}\n"),
+            )
+            .unwrap();
+            let options = crate::ImportOptions {
+                allow_risky: true,
+                ..Default::default()
+            };
+            let state = root.join(format!("state-{id}"));
+            crate::import::add(&vault, source.to_str().unwrap(), &state, &options).unwrap();
+        }
+        let audits = |id: &str| {
+            let skill = vault.root.join("skills").join(id);
+            let audited = audit::AUDITED.lock().unwrap();
+            audited.iter().filter(|path| **path == skill).count()
+        };
+        let current = preview(&vault, &home, &Action::RefreshAudit).unwrap();
+        assert!(!current.changed);
+        let meta = vault.root.join("meta/cleanup.toml");
+        let mut stored: toml::Value = toml::from_str(&fs::read_to_string(&meta).unwrap()).unwrap();
+        stored["audit"]["rules_version"] = 2.into();
+        stored["audit"]["level"] = "clean".into();
+        fs::write(&meta, toml::to_string(&stored).unwrap()).unwrap();
+        gitlog::commit_paths(&vault.root, "Older audit", &["meta/cleanup.toml".into()]).unwrap();
+
+        let before = [audits("plain"), audits("cleanup")];
+        let plan = preview(&vault, &home, &Action::RefreshAudit).unwrap();
+        assert_eq!(
+            [audits("plain"), audits("cleanup")],
+            before.map(|count| count + 1)
+        );
+        assert!(plan.changed);
+        let upgrade = plan.audit.as_ref().unwrap();
+        assert_eq!((upgrade.older, upgrade.unchanged), (1, 1));
+        assert_eq!(upgrade.raised[0].id, "cleanup");
+        assert_eq!(
+            audit::refresh(&vault, &[], true).unwrap().changed,
+            ["cleanup"]
+        );
+
+        let before = [audits("plain"), audits("cleanup")];
+        apply_controlled(&vault, &home, &Action::RefreshAudit, &plan.token, None).unwrap();
+        assert_eq!(
+            [audits("plain"), audits("cleanup")],
+            before.map(|count| count + 2),
+            "one for the token, one for what is written"
+        );
+        assert!(
+            !preview(&vault, &home, &Action::RefreshAudit)
+                .unwrap()
+                .changed
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Review 18: the temporary settings file is private before its first
     /// byte, and a failed write leaves nothing behind.
