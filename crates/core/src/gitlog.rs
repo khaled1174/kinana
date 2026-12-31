@@ -48,6 +48,15 @@ pub(crate) fn reject_source_executable(root: &Path, source_roots: &[PathBuf]) ->
     Ok(())
 }
 
+/// The one protocol Git may use, and none has this name. Git would start
+/// `git remote-<name>` for it, so the name must fit no program: with its
+/// prefix it is longer than a file name can be, and `_` cannot be in the name
+/// of an alias (`help.autocorrect=0` keeps Git from taking a similar one).
+/// An ordinary word or an empty list could be defined by the vault.
+fn no_protocol() -> String {
+    "_".repeat(255)
+}
+
 fn command_with(git: &Path, root: &Path) -> Command {
     // A relative PATH entry such as '.' could otherwise execute an imported
     // file named git merely because the caller's cwd is inside a skill. An
@@ -73,9 +82,9 @@ fn command_with(git: &Path, root: &Path) -> Command {
         .env("GIT_EDITOR", "true")
         // A partial clone would ask its own remote for what it lacks, through
         // the programs its configuration names, and write it into the vault.
-        // Older Git knows only the second one.
+        // Git before 2.45 knows only the second one.
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "none")
+        .env("GIT_ALLOW_PROTOCOL", no_protocol())
         .stdin(Stdio::null());
     crate::executables::set_child_locale(&mut command);
     for setting in [
@@ -93,6 +102,7 @@ fn command_with(git: &Path, root: &Path) -> Command {
         "tag.gpgSign=false".into(),
         // `git log` would start the configured signature program.
         "log.showSignature=false".into(),
+        "help.autocorrect=0".into(),
         "gc.auto=0".into(),
         "maintenance.auto=false".into(),
         "submodule.recurse=false".into(),
@@ -920,20 +930,22 @@ pub fn undo_expecting(root: &Path, dry_run: bool, expected: Option<&str>) -> Res
             "The latest commit changes files outside Kinana's managed paths",
         ));
     }
-    // Git removes a changed file before it finds that the earlier version is
-    // not in the vault, as in a partial clone.
-    let earlier = changes
+    // Git changes files, or even commits the revert, before it finds that a
+    // version is not in the vault, as in a partial clone.
+    let versions = changes
         .iter()
-        .filter_map(|(change, _)| {
-            let mut fields = change.split(' ');
-            let mode = fields.next()?;
-            let blob = fields.nth(1)?;
-            (!matches!(mode, "000000" | "160000")).then(|| format!("{blob}\n"))
+        .flat_map(|(change, _)| {
+            // The old and the new mode, then the old and the new blob.
+            let fields: Vec<_> = change.split(' ').collect();
+            [(0, 2), (1, 3)].map(|(mode, blob)| Some((*fields.get(mode)?, *fields.get(blob)?)))
         })
+        .flatten()
+        .filter(|(mode, _)| !matches!(*mode, "000000" | "160000"))
+        .map(|(_, blob)| format!("{blob}\n"))
         .collect::<String>();
     let present = checked(output_unless(
         repository.command().args(["cat-file", "--batch-check"]),
-        earlier,
+        versions,
         &|| Ok(()),
     )?)?;
     if String::from_utf8_lossy(&present.stdout)

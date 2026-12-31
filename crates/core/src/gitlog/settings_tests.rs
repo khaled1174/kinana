@@ -388,20 +388,101 @@ fn a_missing_object_is_never_fetched() {
     }
 }
 
+/// Each of the two protections against fetching holds without the other: Git
+/// before 2.45 knows only the list of protocols.
 #[test]
-fn undo_without_the_earlier_version_changes_nothing() {
-    let lab = Lab::new();
-    let program = lab.program("file");
-    lab.lose_metadata(
-        "HEAD~1",
-        &format!("url = {}\nuploadpack = {program}\n", lab.root.display()),
-    );
-    let head = head(&lab.root).unwrap();
-    for dry_run in [true, false] {
-        let error = undo(&lab.root, dry_run).unwrap_err();
-        assert_eq!(error.code, "GIT_UNSAFE_REPOSITORY");
+fn each_protection_against_fetching_is_enough() {
+    let name = no_protocol();
+    let near = name.replace('_', "-");
+    // How a vault could make a program answer for a protocol.
+    let settings = [
+        ("url = ROOT\nuploadpack = PROGRAM\n".to_owned(), "file"),
+        (
+            "url = \"ext::PROGRAM x\"\n[protocol \"ext\"]\nallow = always\n".to_owned(),
+            "ext",
+        ),
+        (
+            "url = none::x\n[alias]\nremote-none = !PROGRAM\n".to_owned(),
+            "word",
+        ),
+        (
+            "url = ::x\n[alias]\nremote- = !PROGRAM\n".to_owned(),
+            "empty",
+        ),
+        (
+            format!(
+                "url = x\nvcs = {name}\n[help]\nautocorrect = -1\n[alias]\nremote-{near} = !PROGRAM\n"
+            ),
+            "similar",
+        ),
+        (
+            format!(
+                "url = x\nvcs = {name}\n[help]\nautocorrect = -1\n[alias \"remote-{name}\"]\nx = !PROGRAM\n"
+            ),
+            "section",
+        ),
+    ];
+    for (settings, program) in settings {
+        let lab = Lab::new();
+        let path = lab.program(program);
+        lab.lose_metadata(
+            "HEAD~3",
+            &settings
+                .replace("ROOT", lab.root.to_str().unwrap())
+                .replace("PROGRAM", &path),
+        );
+        let repository = Repository::open(&lab.root).unwrap();
+        let ran = |without: &[&str]| {
+            let mut command = repository.command();
+            for variable in without {
+                command.env_remove(variable);
+            }
+            let object = "1".repeat(40);
+            let output = command.args(["cat-file", "-e", &object]).output().unwrap();
+            assert!(!output.status.success());
+            !lab.ran().is_empty()
+        };
+        assert!(!ran(&["GIT_NO_LAZY_FETCH"]), "protocols alone: {program}");
+        if repository
+            .command()
+            .args(["--no-lazy-fetch", "--version"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(!ran(&["GIT_ALLOW_PROTOCOL"]), "no fetch alone: {program}");
+        }
+        // The settings do name a program: with neither, these run it.
+        if matches!(program, "file" | "ext" | "word" | "empty") {
+            assert!(
+                ran(&["GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"]),
+                "neither: {program}"
+            );
+        }
     }
-    assert_eq!(super::head(&lab.root).unwrap(), head);
-    ensure_clean(&lab.root).unwrap();
-    assert_eq!(lab.ran(), Vec::<String>::new());
+    // No file can have the name Git would look for on PATH.
+    let lab = Lab::new();
+    assert!(fs::write(lab.folder.join(format!("git-remote-{name}")), "").is_err());
+}
+
+#[test]
+fn undo_without_a_version_it_needs_changes_nothing() {
+    // The version before the commit, and the commit's own.
+    for revision in ["HEAD~1", "HEAD"] {
+        let lab = Lab::new();
+        let program = lab.program("file");
+        lab.lose_metadata(
+            revision,
+            &format!("url = {}\nuploadpack = {program}\n", lab.root.display()),
+        );
+        let head = head(&lab.root).unwrap();
+        for dry_run in [true, false] {
+            let error = undo(&lab.root, dry_run).unwrap_err();
+            assert_eq!(error.code, "GIT_UNSAFE_REPOSITORY", "{revision}");
+        }
+        assert_eq!(super::head(&lab.root).unwrap(), head);
+        ensure_clean(&lab.root).unwrap();
+        assert_eq!(lab.ran(), Vec::<String>::new());
+    }
 }
