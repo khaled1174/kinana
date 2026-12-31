@@ -2149,11 +2149,12 @@ else:
     assert_eq!(report["items"][0]["classified_by"], "pi");
     assert_eq!(report["items"][1]["classified_by"], "pi");
     let prompts = fs::read_to_string(&trace).unwrap();
-    assert_eq!(
-        prompts.lines().count(),
-        1,
-        "Claude was called again after its limit"
-    );
+    // The second skill was asked at the same time, never after the limit:
+    // its call is stopped, counted if it had started, and its answer unused.
+    let calls = prompts.lines().count();
+    assert!((1..=2).contains(&calls), "{calls}");
+    let counted = report["agent_calls"].as_u64().unwrap() as usize;
+    assert!((calls + 2..=4).contains(&counted), "{report}");
     assert!(
         report["items"][1]["warnings"]
             .as_array()
@@ -2161,6 +2162,74 @@ else:
             .iter()
             .any(|w| w.as_str().unwrap().contains("AGENT_USAGE_LIMIT"))
     );
+}
+
+/// Several Claude calls may run at once, but Pi starts only when none does;
+/// the answer Claude gave meanwhile is used at its turn, not asked again.
+#[test]
+fn pi_never_runs_beside_a_claude_call() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    let source = f.s.root.join("source-zz");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: zz\ndescription: Write release notes\n---\n# Body\n",
+    )
+    .unwrap();
+    assert!(
+        f.s.run(&["add", source.to_str().unwrap(), "--json"])
+            .status
+            .success()
+    );
+    let root = serde_json::to_string(&f.s.root.to_string_lossy()).unwrap();
+    // Fails for `ui` once `zz` runs; `zz` answers a second later and notes
+    // whether Pi had been given a prompt by then.
+    let script = r#"#!/usr/bin/python3
+import json, os, sys, time
+root = @ROOT@
+if sys.argv[1:] == ['--help']:
+    print(@HELP@)
+elif sys.argv[1:] == ['--version']:
+    print('2.1.319 (Claude Code)')
+else:
+    text = sys.stdin.read()
+    with open(root + '/claude-prompts.txt', 'a') as f: f.write('prompt\n')
+    if 'name: ui\n' in text:
+        while not os.path.exists(root + '/zz-runs'): time.sleep(0.01)
+        sys.exit(1)
+    open(root + '/zz-runs', 'w').close()
+    time.sleep(1)
+    trace = root + '/pi-trace.jsonl'
+    if os.path.exists(trace) and '"stdin"' in open(trace).read():
+        open(root + '/PI-BESIDE-CLAUDE', 'w').close()
+    print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}))
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':@PROPOSAL@}))
+"#
+    .replace("@ROOT@", &root)
+    .replace(
+        "@HELP@",
+        &serde_json::to_string(include_str!("../../../tests/fixtures/classification/claude-help.txt"))
+            .unwrap(),
+    )
+    .replace(
+        "@PROPOSAL@",
+        &PROPOSAL.replace("}", ",\"description_support\":[]}"),
+    );
+    write_script(&f.bin.join("claude"), &script);
+    let token = f.run(&["classify", "--all", "--dry-run"]).1["pi_confirmation"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, report) = f.run(&["classify", "--all", "--yes", "--confirm", &token]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "pi", "{report}");
+    assert_eq!(report["items"][1]["classified_by"], "claude", "{report}");
+    assert_eq!(report["agent_calls"], 3);
+    assert_eq!(f.prompts(), 1);
+    assert!(!f.s.root.join("PI-BESIDE-CLAUDE").exists());
+    let prompts = fs::read_to_string(f.s.root.join("claude-prompts.txt")).unwrap();
+    assert_eq!(prompts.lines().count(), 2);
 }
 
 /// Owner, 2026-11-18 (pending item 9): the files of the reviewed package are

@@ -469,7 +469,7 @@ else:
 /// Owner, round 8: a Claude usage limit stops "classify all" with a clear
 /// error instead of a silent keyword fallback. Skills completed before it are
 /// saved as proposals in one commit; the skill that hit the limit and every
-/// later one stay as they were, and every model call is counted exactly.
+/// later one stay as they were, and every model call that started is counted.
 #[cfg(unix)]
 #[test]
 fn a_usage_limit_saves_completed_skills_in_one_commit_and_stops_the_rest() {
@@ -504,14 +504,13 @@ if sys.argv[1:] == ['--help']:
 elif sys.argv[1:] == ['--version']:
     print('2.1.319 (Claude Code)')
 else:
-    sys.stdin.read()
+    first = 'name: a-first\n' in sys.stdin.read()
     with open(@CALLS@, 'a') as file: file.write('call\n')
-    with open(@CALLS@) as file: count = len(file.readlines())
-    if count > 1 and @EARLY@:
+    if not first and @EARLY@:
         print(json.dumps({'type':'result','is_error':True,'result':'Credit balance is too low'}))
         sys.exit(1)
     print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}))
-    if count == 1:
+    if first:
         print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':@PROPOSAL@}))
     else:
         print(json.dumps({'type':'assistant','error':'rate_limit','message':{'content':[{'type':'text','text':"You've hit your session limit"}]}}))
@@ -559,9 +558,13 @@ else:
     assert_eq!(result.status.code(), Some(2), "{stderr}");
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["stopped"]["providers"][0]["status"], "failed");
-    // One accepted call, then one call that hit the limit; nothing after it.
-    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 2);
-    assert_eq!(report["agent_calls"], 2, "{report}");
+    // One accepted call, then one that hit the limit. `c-third` was asked at
+    // the same time: its call counts if it had started, even if it was stopped
+    // before the fake could note it.
+    let noted = fs::read_to_string(&calls).unwrap().lines().count() as u64;
+    let counted = report["agent_calls"].as_u64().unwrap();
+    assert!((2..=3).contains(&counted), "{report}");
+    assert!((2..=counted).contains(&noted), "{noted} of {counted}");
     let stopped = &report["stopped"];
     let expected = if before_init {
         "AGENT_CREDIT_EXHAUSTED"

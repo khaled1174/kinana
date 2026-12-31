@@ -97,12 +97,12 @@ describe('Classify every vault skill through native core',()=>{
   assert.equal(await $('[data-testid="settings-scan-paths"]').isDisplayed(),false);await $('[data-testid="manual-scan-toggle"]').click();await $('[data-testid="settings-scan-paths"]').waitForDisplayed();await $('[data-testid="manual-scan-toggle"]').click();
   const git=args=>spawnSync('git',['-C',vault,...args],{encoding:'utf8'}).stdout.trim();
   const before={dist:tree(path.join(vault,'dist')),skills:tree(path.join(vault,'skills')),second:readFileSync(path.join(vault,'meta',ids[1]+'.toml'))};const commits=Number(git(['rev-list','--count','HEAD']));const count=trace().length;
+  // Hold the second skill's call; both run at once.
+  writeFileSync(process.env.KINANA_CLASSIFY_HOLD,ids[1]);
   await $('[data-testid="settings-classify-all"]').click();await $('[data-testid="classify-estimate"]').waitForDisplayed();await $('[data-testid="confirm-classify"]').click();
-  // Hold the second call: the first one is already past the hold check.
-  await browser.waitUntil(()=>trace().length>count,{interval:10});writeFileSync(process.env.KINANA_CLASSIFY_HOLD,'hold');
-  await browser.waitUntil(()=>trace().length>count+1,{timeout:20000});
+  await browser.waitUntil(async()=>trace().length>count+1&&(await invoke('classify_status')).progress.completed===1,{timeout:20000});
   const progress=await invoke('classify_status');assert.equal(progress.done,false);assert.equal(progress.progress.total,2);assert.equal(progress.progress.completed,1);assert.equal(progress.progress.current_id,ids[1]);
-  await browser.saveScreenshot(path.join(evidence,'all-progress-ar.png'));const pid=trace().at(-1).pid;
+  await browser.saveScreenshot(path.join(evidence,'all-progress-ar.png'));const pid=trace().slice(count).find(call=>call.skill===ids[1]).pid;
   await $('[data-testid="cancel-classify"]').click();
   await $('[data-testid="classification-stopped"]').waitForDisplayed({timeout:20000});
   assert.equal(await $('[data-testid="classification-stopped"]').getAttribute('data-reason'),'CANCELLED');
@@ -115,7 +115,7 @@ describe('Classify every vault skill through native core',()=>{
   assert.deepEqual(git(['show','--name-only','--format=','HEAD']).split('\n').filter(f=>f.startsWith('meta/')),[`meta/${ids[0]}.toml`]);
   // r6: the proposal matched the approved description, so the saved
   // classification carries this call's role and no proposal waits.
-  assert.ok(cli(['show',ids[0]]).metadata.classification.role.endsWith(` ${count+1}`));assert.equal(cli(['show',ids[0]]).metadata.proposal,undefined);
+  assert.ok(cli(['show',ids[0]]).metadata.classification.role.match(new RegExp(` (${count+1}|${count+2})$`)));assert.equal(cli(['show',ids[0]]).metadata.proposal,undefined);
   assert.deepEqual(readFileSync(path.join(vault,'meta',ids[1]+'.toml')),before.second);
   assert.deepEqual({dist:tree(path.join(vault,'dist')),skills:tree(path.join(vault,'skills'))},{dist:before.dist,skills:before.skills});
   assert.equal(git(['status','--porcelain']),'');
@@ -238,11 +238,11 @@ describe('Classify every vault skill through native core',()=>{
   writeFileSync(path.join(evidence,'r4-skipped-layout.json'),JSON.stringify(results,null,2)+'\n');
  });
  it('r4 item 3: shows the time on the current skill and cancels an agent that never answers at once',async()=>{
-  writeFileSync(silentFile(),'silent');const count=trace().length;let pid,latency,elapsed;
+  writeFileSync(silentFile(),'silent');const count=trace().length;let latency,elapsed;
   try{
    await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
    await $('[data-testid="confirm-classify"]').waitForEnabled();await $('[data-testid="confirm-classify"]').click();
-   await browser.waitUntil(()=>trace().length>count,{timeout:20000,interval:20});pid=trace().at(-1).pid;
+   await browser.waitUntil(()=>trace().length>count+1,{timeout:20000,interval:20});
    const clock=$('[data-testid="classify-elapsed"]');await clock.waitForDisplayed();
    const first=Number(await clock.getAttribute('data-seconds'));
    await browser.waitUntil(async()=>Number(await clock.getAttribute('data-seconds'))>=first+3,{timeout:8000});
@@ -255,20 +255,21 @@ describe('Classify every vault skill through native core',()=>{
    assert.equal(await $('[data-testid="classification-stopped"]').getAttribute('data-reason'),'CANCELLED');
    assert.ok(latency<5000,`cancel took ${latency} ms`);
    assert.match(await $('[data-testid="classification-stopped-counts"]').getText(),/صُنّفت: [0٠]\s+بقيت دون تصنيف: [2٢]/);
-   await browser.waitUntil(()=>!alive(pid),{timeout:5000});
-   assert.equal(trace().length-count,1);
+   // Both skills were asked at once; both agents are stopped.
+   const calls=trace().slice(count);assert.equal(calls.length,2);
+   await browser.waitUntil(()=>calls.every(call=>!alive(call.pid)),{timeout:5000});
    await browser.saveScreenshot(path.join(evidence,'r4-cancel-silent-ar.png'));
   } finally { if(existsSync(silentFile()))unlinkSync(silentFile()); }
   await closeDialog();
   for(const id of longIds)assert.equal(cli(['show',id]).metadata.classification.classified_by,'pending');
-  writeFileSync(path.join(evidence,'r4-cancel-silent.json'),JSON.stringify({agent_answered:false,elapsed_shown:elapsed,cancel_latency_ms:latency,agent_process_stopped:true,calls:1,fixture_provider:true,paid_calls:0},null,2)+'\n');
+  writeFileSync(path.join(evidence,'r4-cancel-silent.json'),JSON.stringify({agent_answered:false,elapsed_shown:elapsed,cancel_latency_ms:latency,agent_process_stopped:true,calls:2,fixture_provider:true,paid_calls:0},null,2)+'\n');
  }).timeout(90000);
  it('r4 item 3: skips an agent that never answers once the skill reaches its 120-second limit, then continues',async()=>{
-  writeFileSync(silentFile(),'silent');const count=trace().length;const samples=[];let first,skippedAt;
+  const silentId=[...longIds].sort()[0];writeFileSync(silentFile(),silentId);const count=trace().length;const samples=[];let first,skippedAt;
   try{
    await sourcesTab();await $('[data-testid="settings-classify-pending"]').waitForEnabled();await $('[data-testid="settings-classify-pending"]').click();
    await $('[data-testid="confirm-classify"]').waitForEnabled();await $('[data-testid="confirm-classify"]').click();
-   await browser.waitUntil(()=>trace().length>count,{timeout:20000,interval:20});first=trace().at(-1);
+   await browser.waitUntil(()=>trace().length>count,{timeout:20000,interval:20});await browser.waitUntil(()=>(first=trace().slice(count).find(call=>call.skill===silentId)),{timeout:20000,interval:20});
    await browser.waitUntil(async()=>{const s=await invoke('classify_status');samples.push({at:Date.now()/1000,progress:s.progress});if(s.progress.skipped>=1){skippedAt=Date.now()/1000;return true;}return false;},{timeout:150000,interval:250});
    unlinkSync(silentFile());
   } finally { if(existsSync(silentFile()))unlinkSync(silentFile()); }
@@ -279,7 +280,7 @@ describe('Classify every vault skill through native core',()=>{
   assert.match(await row.getText(),/المهلة|time/i);
   const calls=trace().slice(count);
   // One attempt for the silent skill (its 120 s were spent), one for the next skill.
-  assert.equal(calls.length,2);assert.equal(calls[0].pid,first.pid);
+  assert.equal(calls.length,2);
   assert.equal(await $$('[data-testid="classification-skipped"] li').length,1);
   await $('[data-testid="classification-skipped"]').scrollIntoView();await browser.saveScreenshot(path.join(evidence,'r4-timeout-skipped-ar.png'));
   const skippedId=await row.$('[data-testid="classification-skipped-name"]').getAttribute('title');

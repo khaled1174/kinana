@@ -147,7 +147,8 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   useEffect(() => {
     const id = progress?.current_id;
     if (!running || !id) return;
-    setCurrent(previous => previous?.id === id ? previous : { id, since: Date.now() });
+    // It may have started before its turn; its time limit counts from then.
+    setCurrent(previous => previous?.id === id ? previous : { id, since: Date.now() - progress.current_head_start_ms });
   }, [running, progress?.current_id, progress?.completed, progress?.skipped]);
   useEffect(() => {
     if (!running) { setCurrent(undefined); return; }

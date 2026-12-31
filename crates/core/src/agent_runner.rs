@@ -638,6 +638,10 @@ pub(crate) fn run_claude<T>(
             );
             return Ok((outcome, None));
         }
+        // Known before the retry, not after it.
+        if let (Err(_), Some(control)) = (&parsed, control) {
+            control.note_failed_call();
+        }
         match parsed {
             Ok(answer) => return Ok((outcome, Some(answer))),
             Err(error) if error.code != "INVALID_AGENT_PROPOSAL" => {
@@ -2003,7 +2007,8 @@ fn run_program_env(
         command.process_group(0);
     }
     let mut child = OwnedChild {
-        child: command.spawn().map_err(|_| ProcessFailure::Spawn)?,
+        // One at a time: an agent must not inherit the pipes of another.
+        child: crate::sources::spawn(&mut command).map_err(|_| ProcessFailure::Spawn)?,
         finished: false,
         seen: Vec::new(),
     };

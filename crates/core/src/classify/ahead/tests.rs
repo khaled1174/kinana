@@ -1,0 +1,402 @@
+//! Only a fake `claude` on a private PATH is ever started, by a child process
+//! with its own environment.
+use super::super::*;
+use super::CLAUDE_SKILLS_AT_ONCE;
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+thread_local! {
+    pub(super) static AT_ONCE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+const ROOT: &str = "KINANA_AHEAD_TEST_ROOT";
+const SKILLS: usize = 8;
+
+/// `plan/<skill>` sets `delay` and `mode`; `calls` gets a line per model call
+/// and `requests` what each one was given, without the random delimiter.
+const FAKE: &str = r#"#!/bin/sh
+root='@ROOT@'
+case "$1" in
+--help) exec /bin/cat "$root/help" ;;
+--version) echo '2.1.319 (Claude Code)'; exit ;;
+esac
+text=$(/bin/cat)
+id=$(printf '%s\n' "$text" | /usr/bin/sed -n 's/^name: //p' | /usr/bin/head -1)
+echo "$id" >> "$root/calls"
+printf '%s\n%s\n' "$*" "$text" | /usr/bin/sed -E 's/skill-[0-9a-f]{32}/skill-X/g' > "$root/requests/$id"
+. "$root/plan/$id"
+say() { printf '%s\n' "$1"; }
+init='{"type":"system","subtype":"init","tools":["StructuredOutput"]}'
+bad() { say '{"type":"result","subtype":"success","is_error":false,"structured_output":{"category":"nowhere"}}'; }
+stop() { say "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"$1\"}"; exit 1; }
+if [ "$mode" = tree ]; then
+  # A helper in a session of its own, which only its own agent waits for.
+  /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); open F, ">>", $ARGV[0]; print F "$$\n"; close F; close STDIN; close STDOUT; close STDERR; sleep $ARGV[2]; open F, ">", $ARGV[1]; sleep 60' "$root/pids" "$root/helped-$id" "$delay" &
+  echo $$ >> "$root/pids"
+  say "$init"
+  while [ ! -e "$root/helped-$id" ]; do /bin/sleep 0.02; done
+  delay=0
+else
+  say "$init"
+fi
+/bin/sleep "$delay"
+case "$mode" in
+fail) exit 1 ;;
+limit) stop "You've hit your limit" ;;
+login) stop 'Not logged in · Please run /login' ;;
+invalid) bad; exit ;;
+once) if [ ! -e "$root/once-$id" ]; then : > "$root/once-$id"; bad; exit; fi ;;
+flood) /usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\0' x; exit ;;
+esac
+say '{"type":"result","subtype":"success","is_error":false,"structured_output":{"category":"security","category_reason":"Fits '"$id"'.","stack":[],"stage":["review"],"tags":["'"$id"'"],"role":"Role of '"$id"'","when_to_use":"Now","when_not":"Never","improved_description":"Better '"$id"'.","overlaps_with":["1"],"confidence":0.9,"description_support":[]}}'
+"#;
+
+/// Runs `test` of this file again with the fake as the only agent.
+fn in_child(test: &str, extra: &[(&str, &str)]) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("kinana-ahead-{}-{test}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for directory in ["bin", "home", "plan", "requests"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    fs::write(
+        root.join("help"),
+        include_str!("../../../../../tests/fixtures/classification/claude-help.txt"),
+    )
+    .unwrap();
+    let fake = root.join("bin/claude");
+    fs::write(&fake, FAKE.replace("@ROOT@", root.to_str().unwrap())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(format!("classify::ahead::tests::{test}"))
+        .env(
+            "PATH",
+            std::env::join_paths([&root.join("bin"), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap(),
+        )
+        .env("HOME", root.join("home"))
+        .env(ROOT, &root)
+        .envs(extra.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+fn root() -> Option<PathBuf> {
+    std::env::var_os(ROOT).map(PathBuf::from)
+}
+
+fn id(n: usize) -> String {
+    format!("s{n:02}")
+}
+
+fn vault(root: &Path, skills: usize) -> Vault {
+    let vault = Vault::new(root.join("vault"), root.join("state/index.db"));
+    vault.init(false).unwrap();
+    for n in 0..skills {
+        let source = root.join("sources").join(id(n));
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            format!(
+                "---\nname: {0}\ndescription: Review {0}\n---\n# {0}\n",
+                id(n)
+            ),
+        )
+        .unwrap();
+        crate::import::add(
+            &vault,
+            source.to_str().unwrap(),
+            &root.join("scratch").join(id(n)),
+            &crate::ImportOptions::default(),
+        )
+        .unwrap();
+    }
+    vault
+}
+
+fn plan(root: &Path, n: usize, mode: &str, delay: f64) {
+    let _ = fs::remove_file(root.join(format!("once-{}", id(n))));
+    fs::write(
+        root.join("plan").join(id(n)),
+        format!("mode={mode}\ndelay={delay:.2}\n"),
+    )
+    .unwrap();
+}
+
+fn all(agent: &str) -> ClassifyOptions {
+    ClassifyOptions {
+        all: true,
+        agent: agent.into(),
+        confirmed: true,
+        claude_events: true,
+        ..Default::default()
+    }
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn git(vault: &Vault, args: &[&str]) -> String {
+    let output = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&vault.root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// What one run left: the report without its times, and the commit. The
+/// vault is then put back.
+struct Ran {
+    report: serde_json::Value,
+    commit: String,
+    calls: Vec<String>,
+    requests: BTreeMap<String, String>,
+}
+
+fn run(root: &Path, vault: &Vault, agent: &str, at_once: usize) -> Ran {
+    let _ = fs::remove_file(root.join("calls"));
+    for n in 0..SKILLS {
+        let _ = fs::remove_file(root.join("requests").join(id(n)));
+        let _ = fs::remove_file(root.join(format!("once-{}", id(n))));
+    }
+    let head = git(vault, &["rev-parse", "HEAD"]);
+    AT_ONCE.set(Some(at_once));
+    let control = ClassifyControl::default();
+    let report = classify_with_control(vault, &all(agent), &control).unwrap();
+    AT_ONCE.set(None);
+    let progress = control.progress();
+    assert_eq!(progress.total, SKILLS);
+    assert_eq!(progress.completed, report.items.len());
+    assert_eq!(progress.skipped, report.skipped.len());
+    let mut report = serde_json::to_value(report).unwrap();
+    for skipped in report["skipped"].as_array_mut().into_iter().flatten() {
+        skipped.as_object_mut().unwrap().remove("skipped_at");
+    }
+    let commit = git(
+        vault,
+        &["log", "--format=%T %s", &format!("{}..HEAD", head.trim())],
+    );
+    git(vault, &["reset", "-q", "--hard", head.trim()]);
+    assert_eq!(git(vault, &["status", "--porcelain"]), "");
+    let temporary = root.join("state/tmp");
+    assert_eq!(fs::read_dir(temporary).unwrap().count(), 0);
+    Ran {
+        report,
+        commit,
+        calls: lines(&root.join("calls")),
+        requests: fs::read_dir(root.join("requests"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The same answers, in whatever order they arrive, leave the same report,
+/// commit and tree as one skill at a time. Only the calls spent on skills
+/// after a stop differ: they are counted, and there is a most.
+#[test]
+fn any_order_of_answers_gives_the_result_of_one_at_a_time_for_claude() {
+    match root() {
+        Some(root) => compare_with_one_at_a_time(&root, "claude"),
+        None => in_child(
+            "any_order_of_answers_gives_the_result_of_one_at_a_time_for_claude",
+            &[],
+        ),
+    }
+}
+
+#[test]
+fn any_order_of_answers_gives_the_result_of_one_at_a_time_for_auto() {
+    match root() {
+        Some(root) => compare_with_one_at_a_time(&root, "auto"),
+        None => in_child(
+            "any_order_of_answers_gives_the_result_of_one_at_a_time_for_auto",
+            &[],
+        ),
+    }
+}
+
+fn compare_with_one_at_a_time(root: &Path, agent: &str) {
+    let vault = vault(root, SKILLS);
+    // xorshift: the same plans on every run.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let faults = ["", "", "invalid", "once", "flood", "fail", "limit", "login"];
+    let mut stops = 0;
+    for (round, fault) in faults.into_iter().enumerate() {
+        let other = faults[random(8) as usize];
+        let (at, then) = (random(SKILLS as u64), random(SKILLS as u64));
+        for n in 0..SKILLS {
+            let mode = match n as u64 {
+                n if n == at && !fault.is_empty() => fault,
+                n if n == then && round % 3 == 0 && !other.is_empty() => other,
+                _ => "ok",
+            };
+            plan(root, n, mode, 0.0);
+        }
+        let one = run(root, &vault, agent, 1);
+        for n in 0..SKILLS {
+            let path = root.join("plan").join(id(n));
+            let text = fs::read_to_string(&path).unwrap();
+            let delay = format!("delay=0.{:02}", random(30));
+            fs::write(path, text.replace("delay=0.00", &delay)).unwrap();
+        }
+        let at_once = [2, CLAUDE_SKILLS_AT_ONCE, 8][round % 3];
+        let mut many = run(root, &vault, agent, at_once);
+
+        let context = format!("round {round}: {fault} at {at}, {other} at {then}");
+        assert_eq!(many.commit, one.commit, "{context}");
+        for (id, request) in &one.requests {
+            assert_eq!(&many.requests[id], request, "{context}");
+        }
+        let (calls, expected) = (
+            many.report["agent_calls"].clone(),
+            &one.report["agent_calls"],
+        );
+        let extra = calls.as_u64().unwrap() - expected.as_u64().unwrap();
+        // A call stopped before the fake wrote its line still counts.
+        assert!(
+            many.calls.len() as u64 <= calls.as_u64().unwrap(),
+            "{context}"
+        );
+        if one.report.get("stopped").is_some() {
+            stops += 1;
+            assert!(extra <= 2 * (at_once as u64 - 1), "{context}: {extra}");
+            let events = one.report["claude_events"].as_array().unwrap().len();
+            many.report["claude_events"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(events);
+            many.report["agent_calls"] = expected.clone();
+        } else {
+            assert_eq!(many.calls.len(), one.calls.len(), "{context}");
+        }
+        assert_eq!(many.report, one.report, "{context}");
+    }
+    assert!(stops >= 3, "{stops}");
+}
+
+/// After a failed call every further skill is asked alone, in order.
+#[test]
+fn a_failed_call_ends_the_asking_ahead() {
+    let Some(root) = root() else {
+        return in_child("a_failed_call_ends_the_asking_ahead", &[]);
+    };
+    let vault = vault(&root, SKILLS);
+    for n in 0..SKILLS {
+        plan(&root, n, "ok", 0.3);
+    }
+    // Its first answer is refused at once, long before the others arrive.
+    plan(&root, 1, "once", 0.0);
+    let ran = run(&root, &vault, "claude", 4);
+    assert_eq!(ran.report["agent_calls"], SKILLS + 1);
+    let mut first = ran.calls[..5].to_vec();
+    first.sort();
+    assert_eq!(first, [id(0), id(1), id(1), id(2), id(3)]);
+    assert_eq!(ran.calls[5..], (4..SKILLS).map(id).collect::<Vec<_>>());
+}
+
+/// Each agent detaches a helper and answers only after its helper has worked.
+/// Agents that end first must leave the helpers of the others alone; a cancel
+/// ends every agent and helper, and the completed skills are saved.
+#[test]
+fn agents_keep_their_own_helpers_and_a_cancel_ends_them_all() {
+    let Some(root) = root() else {
+        return in_child(
+            "agents_keep_their_own_helpers_and_a_cancel_ends_them_all",
+            &[],
+        );
+    };
+    let vault = vault(&root, SKILLS);
+    for n in 0..SKILLS {
+        plan(&root, n, "tree", if n < 4 { n as f64 } else { 50.0 });
+    }
+    let control = ClassifyControl::default();
+    let report = std::thread::scope(|scope| {
+        let run = scope.spawn(|| classify_with_control(&vault, &all("claude"), &control));
+        // Four answered and four more agents run, each with its helper.
+        let limit = Instant::now() + Duration::from_secs(60);
+        while control.progress().completed < 4 || lines(&root.join("pids")).len() < 16 {
+            assert!(Instant::now() < limit, "{:?}", lines(&root.join("pids")));
+            assert!(!run.is_finished());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(control.progress().current_id, Some(id(4)));
+        assert!(control.cancel());
+        run.join().unwrap().unwrap()
+    });
+    assert_eq!(report.stopped.unwrap().reason_code, "CANCELLED");
+    assert_eq!(report.items.len(), 4);
+    assert!(report.committed);
+    assert_eq!(report.agent_calls, 8);
+    for pid in lines(&root.join("pids")) {
+        let state = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        assert!(
+            state.trim().is_empty() || state.starts_with('Z'),
+            "{pid}: {state}"
+        );
+    }
+}
+
+/// The time limit belongs to a skill and counts from its own start: one that
+/// never answers is skipped alone, and an answer that waited for its turn
+/// longer than the limit is still used.
+#[test]
+fn a_skill_that_times_out_is_skipped_and_the_others_are_kept() {
+    let Some(root) = root() else {
+        return in_child(
+            "a_skill_that_times_out_is_skipped_and_the_others_are_kept",
+            &[("KINANA_TEST_SKILL_TIMEOUT_MS", "8000")],
+        );
+    };
+    let vault = vault(&root, SKILLS);
+    for n in 0..SKILLS {
+        plan(&root, n, "ok", 0.0);
+    }
+    plan(&root, 0, "ok", 60.0);
+    let ran = run(&root, &vault, "claude", 4);
+    assert_eq!(ran.report["skipped"][0]["id"], id(0));
+    assert_eq!(ran.report["skipped"][0]["reason_code"], "AGENT_TIMEOUT");
+    assert_eq!(ran.report["items"].as_array().unwrap().len(), SKILLS - 1);
+    assert_eq!(ran.report["agent_calls"], SKILLS);
+    assert!(ran.report.get("stopped").is_none());
+}
