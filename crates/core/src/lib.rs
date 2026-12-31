@@ -22,6 +22,7 @@ pub mod eval_guide;
 pub mod evals;
 pub mod executables;
 pub mod frontmatter;
+mod git_process;
 pub mod gitlog;
 pub mod groups;
 pub mod hash;
