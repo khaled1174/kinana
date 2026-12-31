@@ -18,8 +18,7 @@ use support::Sandbox;
 
 const HOSTILE: &str = "a\u{1b}[31mb\u{1b}]0;t\u{7}c\u{9b}2Jd\u{7f}e\u{8}f\rg\u{202e}h\u{2066}i\u{200f}j\u{200b}k\u{2060}l\u{2028}m";
 const SHOWN: &str = "a\\u{1b}[31mb\\u{1b}]0;t\\u{7}c\\u{9b}2Jd\\u{7f}e\\u{8}f\\u{d}g\\u{202e}h\\u{2066}i\\u{200f}j\\u{200b}k\\u{2060}l\\u{2028}m";
-const ORDINARY: &str =
-    "مراجعة العقود 👩\u{200d}💻 ❤\u{fe0f} می\u{200c}خواهم C:\\temp\nsecond line\tcolumn";
+const ORDINARY: &str = "مراجعة العقود 👩\u{200d}💻 ❤\u{fe0f} می\u{200c}خواهم 1\u{200f}/1\u{200f}/2027 1445\u{200d}ه C:\\temp\nsecond line\tcolumn";
 
 fn assert_clean(what: &str, bytes: &[u8]) {
     let text = std::str::from_utf8(bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -154,10 +153,16 @@ fn text_from_others_cannot_act_on_the_terminal_and_json_keeps_it() {
 #[test]
 fn ordinary_text_is_shown_as_it_is() {
     let s = vault_with(ORDINARY);
+    let one_line = ORDINARY.replace('\n', " ");
     for args in READS {
         let output = s.run(args);
         let shown = String::from_utf8(output.stdout).unwrap();
-        assert!(shown.contains(ORDINARY), "{args:?}: {shown}");
+        // One row for each skill or bundle; the views of one keep its lines.
+        let row = matches!(args[..], ["list"] | ["search", _] | ["bundle", "list"]);
+        assert!(
+            shown.contains(if row { &one_line } else { ORDINARY }),
+            "{args:?}: {shown}"
+        );
         assert!(!shown.contains("\\u{"), "{args:?}: {shown}");
     }
     // The whole of `show`, with the line ends and byte order mark of a file
@@ -169,6 +174,102 @@ fn ordinary_text_is_shown_as_it_is() {
     // The mark itself shows as nothing, printed or not.
     let shown = shown.replace('\u{feff}', "");
     assert!(shown.ends_with(&format!("\n\n{raw}\n")), "{shown:?}");
+}
+
+#[test]
+fn a_description_or_title_never_starts_a_row_of_its_own() {
+    let s = Sandbox::new();
+    s.initialize();
+    add(&s, "one", "Plain\ntrusted\tsecurity\r\nForged", "Body");
+    bundle(&s, "Title\nForged");
+    let project = s.root.join("project");
+    fs::create_dir(&project).unwrap();
+    let category = s.run(&["category", "one", "web-frontend"]);
+    assert!(category.status.success(), "{category:?}");
+    fs::write(
+        project.join("package.json"),
+        "{\"dependencies\":{\"next\":\"1\"}}",
+    )
+    .unwrap();
+    let project = project.to_str().unwrap();
+    for (args, row) in [
+        (&["list"][..], "Plain trusted\tsecurity Forged\n"),
+        (&["search", "one"], "Plain trusted\tsecurity Forged\n"),
+        (
+            &["suggest", "--project", project],
+            "Plain trusted\tsecurity Forged\n",
+        ),
+        (&["suggest", "--project", project], "\tTitle Forged\n"),
+        (&["bundle", "list"], "set\tTitle Forged\t"),
+    ] {
+        let shown = text(&format!("{args:?}"), s.run(args));
+        assert!(shown.contains(row), "{args:?}: {shown}");
+    }
+    let list = json(s.run(&["list", "--json"]));
+    assert_eq!(list[0]["description"], "Plain\ntrusted\tsecurity\r\nForged");
+}
+
+#[test]
+fn a_project_folder_is_shown_as_a_name() {
+    let s = Sandbox::new();
+    s.initialize();
+    add(&s, "one", "Plain", "Body");
+    // The mark would be ordinary in a sentence; in a name it is hidden.
+    let project = s.root.join("مشروع\u{200f}أ");
+    fs::create_dir(&project).unwrap();
+    let project = project.to_str().unwrap();
+    let on = |args: &[&str]| s.run(&[args, &["--project", project]].concat());
+    for args in [
+        &["use", "one", "--agent", "claude", "--mode", "copy"][..],
+        &["status"],
+        &["network-project"],
+        &["unuse", "one", "--agent", "claude"],
+    ] {
+        let output = on(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains("مشروع\\u{200f}أ"), "{args:?}: {shown}");
+        assert!(!shown.contains('\u{200f}'), "{args:?}: {shown}");
+    }
+
+    // A line break in the folder's name, and in a warning that names it.
+    let project = s.root.join("p\nWarning: forged");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(project.join("package.json")).unwrap();
+    let project = project.to_str().unwrap();
+    for args in [&["status"][..], &["network-project"], &["suggest"]] {
+        let shown = text(
+            &format!("{args:?}"),
+            s.run(&[args, &["--project", project]].concat()),
+        );
+        assert!(shown.contains("Warning: forged"), "{args:?}: {shown}");
+        assert!(
+            !shown
+                .lines()
+                .any(|line| line.starts_with("Warning: forged")),
+            "{args:?}: {shown}"
+        );
+    }
+}
+
+/// `output.rs` cleans what it writes, so nothing else may write: a warning
+/// printed beside it would reach the terminal as it came.
+#[test]
+fn only_output_rs_writes_to_the_terminal() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut read = 0;
+    for entry in fs::read_dir(source).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() == "output.rs" {
+            continue;
+        }
+        let code = fs::read_to_string(&path).unwrap();
+        for direct in ["print!(", "println!(", "stdout()", "stderr()", "dbg!("] {
+            assert!(!code.contains(direct), "{}: {direct}", path.display());
+        }
+        read += 1;
+    }
+    assert!(read >= 3);
 }
 
 /// Serves the one GitHub address below from a local repository; with a file

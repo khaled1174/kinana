@@ -40,10 +40,23 @@ pub fn visible(text: &str) -> String {
 ///
 /// Joiners and variation selectors stay where writing needs them (joined
 /// emoji, Persian, Indic scripts, keycaps), and so do the tags of a flag
-/// emoji. JSON is never passed through this.
+/// emoji. A line of right-to-left text also keeps a single direction mark,
+/// as Arabic dates, amounts and percentages are written with one, and a
+/// joiner after a digit (`1445` and the sign for the Hijri year). JSON is
+/// never passed through this.
 pub fn terminal(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
-    let mut rest = text.chars();
+    for line in text.split_inclusive('\n') {
+        terminal_line(line, &mut shown);
+    }
+    shown
+}
+
+/// Reads each character of `line` a fixed number of times.
+fn terminal_line(line: &str, shown: &mut String) {
+    let right_to_left = line.chars().any(right_to_left);
+    let mut previous = None;
+    let mut rest = line.chars();
     // Whether a joiner, or a variation selector, may follow: at most one of
     // each belongs to a character, so a run of them is hidden text.
     let (mut joins, mut varies) = (false, false);
@@ -53,9 +66,16 @@ pub fn terminal(text: &str) -> String {
             '\r' => rest.as_str().starts_with('\n'),
             ' '..='~' => true,
             '\u{200c}' | '\u{200d}' => joins,
+            _ if direction_mark(character) => {
+                // Two in a row are hidden text, not writing.
+                right_to_left
+                    && !previous.is_some_and(direction_mark)
+                    && !rest.clone().next().is_some_and(direction_mark)
+            }
             _ if variation_selector(character) => varies,
             _ => !character.is_control() && !hidden_on_a_terminal(character),
         };
+        previous = Some(character);
         if !kept {
             shown.extend(character.escape_unicode());
             (joins, varies) = (false, false);
@@ -65,20 +85,37 @@ pub fn terminal(text: &str) -> String {
         if variation_selector(character) {
             varies = false;
         } else {
-            joins = !character.is_ascii()
+            let visible = !character.is_ascii()
                 && !character.is_whitespace()
+                && !direction_mark(character)
                 && !matches!(character, '\u{200c}' | '\u{200d}');
+            joins = visible || (right_to_left && character.is_ascii_digit());
             // Digits, `#` and `*` start a keycap emoji.
-            varies = joins || matches!(character, '0'..='9' | '#' | '*');
+            varies = visible || matches!(character, '0'..='9' | '#' | '*');
         }
         if character == '\u{1f3f4}'
-            && let Some(tags) = flag_tags(rest.as_str())
+            && let Some(tags) = flag_tags(rest.clone())
         {
-            shown.push_str(tags);
-            rest = rest.as_str()[tags.len()..].chars();
+            shown.extend(rest.by_ref().take(tags));
         }
     }
-    shown
+}
+
+/// The marks that give the text beside them a direction, and nothing more.
+/// Embeddings, overrides and isolates reorder a whole passage: never kept.
+fn direction_mark(character: char) -> bool {
+    matches!(character, '\u{200e}' | '\u{200f}' | '\u{61c}')
+}
+
+/// A letter of a right-to-left script, or an Arabic-Indic digit.
+fn right_to_left(character: char) -> bool {
+    use icu_properties::{CodePointMapData, props::BidiClass};
+    !character.is_ascii()
+        && !direction_mark(character)
+        && matches!(
+            CodePointMapData::<BidiClass>::new().get(character),
+            BidiClass::RightToLeft | BidiClass::ArabicLetter | BidiClass::ArabicNumber
+        )
 }
 
 fn variation_selector(character: char) -> bool {
@@ -88,17 +125,19 @@ fn variation_selector(character: char) -> bool {
     )
 }
 
-/// The tag characters of a flag emoji (England, Scotland, Wales) at the start
-/// of `text`: a region code of at most six letters or digits and the closing
-/// tag. Any other run of tags is hidden text.
-fn flag_tags(text: &str) -> Option<&str> {
-    let end = text.find('\u{e007f}')?;
-    let region = &text[..end];
-    let valid = (1..=6).contains(&region.chars().count())
-        && region
-            .chars()
-            .all(|tag| matches!(tag, '\u{e0030}'..='\u{e0039}' | '\u{e0061}'..='\u{e007a}'));
-    valid.then(|| &text[..end + '\u{e007f}'.len_utf8()])
+/// How many of the next characters are the tags of a flag emoji (England,
+/// Scotland, Wales): a region code of at most six letters or digits and the
+/// closing tag. Any other run of tags is hidden text. Reads at most seven
+/// characters, whatever follows, so a text full of flags stays cheap.
+fn flag_tags(next: impl Iterator<Item = char>) -> Option<usize> {
+    for (region, tag) in next.take(7).enumerate() {
+        match tag {
+            '\u{e007f}' => return (region > 0).then_some(region + 1),
+            '\u{e0030}'..='\u{e0039}' | '\u{e0061}'..='\u{e007a}' => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Unlike [`hidden_or_reordering`], the rule for names, this leaves spaces of
@@ -127,7 +166,7 @@ pub(crate) fn hidden_or_reordering(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{terminal, visible};
+    use super::{flag_tags, terminal, visible};
 
     /// Review 2026-11-17 (sixth round), F3: these passed through unescaped and
     /// made a name display as another.
@@ -221,5 +260,52 @@ mod tests {
         // Tags that are not a flag's region code.
         assert_eq!(terminal("🏴\u{e0041}\u{e007f}"), "🏴\\u{e0041}\\u{e007f}");
         assert_eq!(terminal("end\r"), "end\\u{d}");
+    }
+
+    #[test]
+    fn terminal_text_keeps_arabic_dates_amounts_and_years() {
+        for text in [
+            // As Node formats them for `ar`, `ar-SA` and `ar-EG`.
+            "تاريخ الإصدار: 1\u{200f}/1\u{200f}/2027",
+            "١\u{200f}/١\u{200f}/٢٠٢٧",
+            "السعر: \u{200f}1,234.50 ر.س.\u{200f} شامل الضريبة",
+            "\u{200f}١٬٢٣٤٫٥٠ ر.س.\u{200f}",
+            "الفرق \u{200e}-5 والنسبة 50\u{200e}%\u{200e}",
+            "\u{61c}-٥ و٥٠٪\u{61c}",
+            "عام 1445\u{200d}ه الموافق ١٤٤٥\u{200d}ه",
+            "تعمل مع React\u{200f}، و TypeScript\u{200e} (الإصدار 5).",
+            "עברית\u{200f}!",
+        ] {
+            assert_eq!(terminal(text), text);
+        }
+        for (text, shown) in [
+            // A line without right-to-left text has no use for them.
+            ("a\u{200f}b\nعربي", "a\\u{200f}b\nعربي"),
+            ("1\u{200d}2", "1\\u{200d}2"),
+            ("\u{200f}", "\\u{200f}"),
+            // A run is hidden text, and so is a joiner on a mark.
+            ("ع\u{200f}\u{200e}ب", "ع\\u{200f}\\u{200e}ب"),
+            ("ع\u{200f}\u{200d}ب", "ع\u{200f}\\u{200d}ب"),
+            ("ع 5\u{200d}\u{200d}ه", "ع 5\u{200d}\\u{200d}ه"),
+            // What reorders a passage stays out of Arabic too.
+            ("ع\u{202e}ب\u{2066}", "ع\\u{202e}ب\\u{2066}"),
+        ] {
+            assert_eq!(terminal(text), shown);
+        }
+        // Names keep the stricter rule.
+        assert_eq!(visible("ع\u{200f}ب"), "ع\\u{200f}ب");
+    }
+
+    /// Independent review: each flag used to read the whole text after it.
+    #[test]
+    fn a_flag_reads_a_fixed_number_of_the_characters_after_it() {
+        for next in ['\u{e0061}', 'a', '\u{1f3f4}'] {
+            let mut read = 0;
+            let tags = flag_tags(std::iter::repeat_n(next, 10_000).inspect(|_| read += 1));
+            assert_eq!(tags, None);
+            assert!(read <= 7, "{next:?}: {read}");
+        }
+        let flags = "🏴\u{6bf}".repeat(20_000);
+        assert_eq!(terminal(&flags), flags);
     }
 }
