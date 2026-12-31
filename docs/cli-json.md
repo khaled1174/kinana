@@ -95,7 +95,7 @@ The following schema is JSON Schema Draft 2020-12. Extract the fence contents be
   "x-released-in": "0.2.0",
   "x-current-release": { "contract": 11, "released-in": "0.3.0" },
   "x-development-contract": 13,
-  "x-development-release": "0.12.0-beta",
+  "x-development-release": "0.12.1-beta",
   "x-commands": {
     "init": {
       "$ref": "#/$defs/Init"
