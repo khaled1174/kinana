@@ -506,14 +506,14 @@ fn run(args: &Args) -> Result<u8> {
                     page.map_or(1, |page| page as usize),
                 )?;
                 for warning in &report.warnings {
-                    eprintln!("Warning: {warning}");
+                    let _ = output::warning(warning);
                 }
                 output::emit(&report, args.json, &brief_text(&report))?;
                 return Ok(0);
             }
             let report = kinana_core::catalog::list(&vault, &filter)?;
             for warning in &report.warnings {
-                eprintln!("Warning: {warning}");
+                let _ = output::warning(warning);
             }
             let records = report
                 .items
@@ -1158,16 +1158,24 @@ fn run(args: &Args) -> Result<u8> {
                 report.built_audit.level
             );
             for file in &report.files {
+                // The source names the file: a line break in it must not
+                // start a line of its own in what the user confirms.
+                let path = file.path.display().to_string();
+                let shown = kinana_core::names::visible(&path);
                 text.push_str(&format!(
                     "\n{} {}\nold={:?}\nnew={:?}",
-                    file.change,
-                    file.path.display(),
-                    file.old,
-                    file.new
+                    file.change, shown, file.old, file.new
                 ));
                 if let Some(diff) = &file.unified_diff {
                     text.push('\n');
-                    text.push_str(diff);
+                    let header = |path: &str| format!("--- a/{path}\n+++ b/{path}\n");
+                    match diff.strip_prefix(&header(&path)) {
+                        Some(lines) => {
+                            text.push_str(&header(&shown));
+                            text.push_str(lines);
+                        }
+                        None => text.push_str(diff),
+                    }
                 }
                 if file.truncated {
                     text.push_str("\nWARNING: text omitted because the preview size limit was reached; hashes remain available.");
