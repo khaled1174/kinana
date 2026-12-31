@@ -52,7 +52,9 @@ pub(crate) fn reject_source_executable(root: &Path, source_roots: &[PathBuf]) ->
 /// `git remote-<name>` for it, so the name must fit no program: with its
 /// prefix it is longer than a file name can be, and `_` cannot be in the name
 /// of an alias (`help.autocorrect=0` keeps Git from taking a similar one).
-/// An ordinary word or an empty list could be defined by the vault.
+/// An ordinary word or an empty list could be defined by the vault. Git 2.54
+/// and later accept any alias name in a second form; there
+/// `GIT_NO_LAZY_FETCH` is what stops the fetch.
 fn no_protocol() -> String {
     "_".repeat(255)
 }
