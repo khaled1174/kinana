@@ -1264,10 +1264,12 @@ struct HistorySilence {
 
 /// Measured on an M4 Mac with four times more runnable processes than cores:
 /// an answer took at most 0.21 s, and a `log` with nothing to show was silent
-/// for 3.3 s in 200,000 commits, both on the efficiency cores.
+/// for 3.3 s in 200,000 packed commits, both on the efficiency cores. But a
+/// vault is never repacked (`gc.auto=0`): where opening a file takes 5 ms,
+/// 2,000 loose commits were silent for 75 s. 600 s allow about 16,000.
 const HISTORY_SILENCE: HistorySilence = HistorySilence {
     answer: Duration::from_secs(30),
-    walk: Duration::from_secs(120),
+    walk: Duration::from_secs(600),
 };
 
 /// The output of a Git that is ended after `silence` without a sign of life.
@@ -3049,6 +3051,47 @@ mod silent_git_tests {
         assert_eq!(answer.unwrap_err().code, "GIT_ERROR");
         assert!(took < SOON, "{took:?}");
         none_left("");
+    }
+
+    /// Git suspends Kinana for longer than the limit, as a computer that
+    /// sleeps does, and answers a moment after it goes on.
+    #[test]
+    fn time_spent_suspended_is_not_silence() {
+        if !in_child("time_spent_suspended_is_not_silence") {
+            return;
+        }
+        write_git(
+            "/bin/kill -STOP $PPID; /bin/sleep 2.5; /bin/kill -CONT $PPID; \
+             /bin/sleep 0.3; echo answer",
+        );
+        let mut command = Command::new(fake().join("bin/git"));
+        let (answer, took) = timed(|| answered(&mut command, None, SILENCE));
+        assert_eq!(answer.unwrap().stdout, b"answer\n");
+        assert!(took > SILENCE + Duration::from_millis(500), "{took:?}");
+    }
+
+    /// Children started while the others are looked up would be left behind
+    /// by a Git that was not suspended first.
+    #[test]
+    fn a_git_that_goes_on_starting_children_leaves_none() {
+        if !in_child("a_git_that_goes_on_starting_children_leaves_none") {
+            return;
+        }
+        for _ in 0..3 {
+            write_git("n=0; while [ $n -lt 600 ]; do sleep_below; n=$((n + 1)); done; wait");
+            let mut command = Command::new(fake().join("bin/git"));
+            let running = Running::default();
+            std::thread::scope(|scope| {
+                let answer = scope.spawn(|| running.output(&mut command, None, SOON));
+                let started = || fs::read_to_string(fake().join("pids")).unwrap_or_default();
+                while started().lines().count() < 20 && !answer.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                running.stop();
+                assert!(matches!(answer.join().unwrap(), Err(Unanswered::Stopped)));
+            });
+            none_left("");
+        }
     }
 
     #[test]

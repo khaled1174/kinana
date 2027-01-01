@@ -77,13 +77,12 @@ impl Running {
         // pipe would make that one look silent too.
         let mut child =
             crate::sources::spawn(command.stdout(Stdio::piped())).map_err(Unanswered::Failed)?;
-        let answer = answer(&mut child, input, silence, &sender, &events);
+        let waited_for = answer(&mut child, input, silence, &sender, &events);
         self.state().waiting = None;
-        // An answer means that the child was waited for; otherwise it was not.
-        if answer.is_err() {
+        waited_for.unwrap_or_else(|unanswered| {
             end(child);
-        }
-        answer
+            Err(unanswered)
+        })
     }
 }
 
@@ -91,13 +90,15 @@ impl Running {
 /// suspended meanwhile costs one part and not the whole limit.
 const PARTS: u32 = 10;
 
+/// The outer error means that the child was not waited for, so it must still be
+/// ended. After the inner one its process ID may be another process's.
 fn answer(
     child: &mut Child,
     input: Option<String>,
     silence: Duration,
     sender: &mpsc::Sender<Event>,
     events: &mpsc::Receiver<Event>,
-) -> Result<Output, Unanswered> {
+) -> Result<Result<Output, Unanswered>, Unanswered> {
     let mut open = 0;
     let mut start = |work: Box<dyn FnOnce(mpsc::Sender<Event>) + Send>| {
         let sender = sender.clone();
@@ -126,11 +127,16 @@ fn answer(
     let mut quiet = Duration::ZERO;
     let mut pause = FIRST_PAUSE;
     loop {
-        if open == 0
-            && let Some(status) = child.try_wait().map_err(Unanswered::Failed)?
-        {
-            let [stdout, stderr] = bytes;
-            return finished(status, stdout, stderr, failure);
+        if open == 0 {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    let [stdout, stderr] = bytes;
+                    return Ok(finished(status, stdout, stderr, failure));
+                }
+                // The system knows no such child any more.
+                Err(error) => return Ok(Err(Unanswered::Failed(error))),
+            }
         }
         // With its pipes closed only the exit is missing, normally within
         // microseconds.
@@ -208,8 +214,11 @@ fn next_pause(waited: Duration) -> Duration {
 const ENDING: Duration = Duration::from_secs(1);
 
 /// Ends a child that was not waited for, with everything below it, and waits
-/// for it. A process below it whose own parent has already ended is not found.
+/// for it. A process below it whose own parent has already ended is not found;
+/// when the processes cannot be listed, only the child itself is ended.
 fn end(mut child: Child) {
+    #[cfg(all(test, unix))]
+    tests::ENDED.with(|ended| ended.set(ended.get() + 1));
     #[cfg(unix)]
     end_tree(child.id());
     let _ = child.kill();
@@ -235,26 +244,71 @@ fn end(mut child: Child) {
 #[cfg(unix)]
 fn end_tree(root: u32) {
     const DEEPEST: usize = 16;
-    let signal = |name: &str, pids: &[u32]| {
-        let _ = Command::new("/bin/kill")
-            .args([name, "--"])
-            .args(pids.iter().map(u32::to_string))
+    const SIGKILL: i32 = 9;
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let mut found = vec![root];
+    let mut level = found.clone();
+    for _ in 0..DEEPEST {
+        let suspended = Command::new("/bin/kill")
+            .args(["-STOP", "--"])
+            .args(level.iter().map(u32::to_string))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-    };
-    let mut found = vec![root];
-    let mut level = found.clone();
-    for _ in 0..DEEPEST {
-        signal("-STOP", &level);
+        // Below a parent that still runs no process ID is certain.
+        if suspended.is_err() {
+            break;
+        }
         level = crate::agent_runner::children_of(&level);
         if level.is_empty() {
             break;
         }
         found.extend(&level);
     }
-    found.reverse();
-    signal("-KILL", &found);
+    // Not through another program: if that could not start, the suspended
+    // processes would stay so.
+    for pid in found.into_iter().rev() {
+        if let Ok(pid) = i32::try_from(pid) {
+            // SAFETY: kill takes two integers and touches no memory. `pid` is
+            // above 1: a child of Kinana, or listed by `children_of`.
+            unsafe { kill(pid, SIGKILL) };
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The children this thread ended by signals.
+        pub(super) static ENDED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Git ends without reading a list longer than a pipe holds.
+    #[test]
+    fn a_broken_input_pipe_is_a_failure_and_signals_nothing() {
+        let run = |script: &str| {
+            let input = "x".repeat(4 * 1024 * 1024);
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).stderr(Stdio::piped());
+            Running::default().output(&mut command, Some(input), Duration::from_secs(20))
+        };
+        for _ in 0..5 {
+            let Err(Unanswered::Failed(error)) = run("exit 0") else {
+                panic!("a list that was not read passed for a whole answer");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            // Its own failure says more than the pipe.
+            let output = run("echo why >&2; exit 3").unwrap();
+            assert_eq!(output.status.code(), Some(3));
+            assert_eq!(output.stderr, b"why\n");
+        }
+        assert_eq!(ENDED.with(Cell::get), 0);
+    }
 }
