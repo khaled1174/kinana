@@ -163,8 +163,8 @@ fn run(args: &Args) -> Result<u8> {
         let mut text = format!(
             "{}: {} -> {}\nChanged: {} | Preview: {}\nConfirmation: {}",
             report.action,
-            report.source_state.display(),
-            report.target_state.display(),
+            output::path(&report.source_state),
+            output::path(&report.target_state),
             report.changed,
             report.dry_run,
             report.preview_token
@@ -173,12 +173,12 @@ fn run(args: &Args) -> Result<u8> {
             text.push_str(&format!(
                 "\n{} {} ({}, {:o}) -> {}",
                 item.operation,
-                item.from.display(),
+                output::path(&item.from),
                 item.kind,
                 item.mode,
                 item.to
                     .as_ref()
-                    .map(|p| p.display().to_string())
+                    .map(|p| output::path(p))
                     .unwrap_or_else(|| "retained".into())
             ));
         }
@@ -186,8 +186,8 @@ fn run(args: &Args) -> Result<u8> {
             text.push_str(&format!(
                 "\nProject [{}]: {} -> {}",
                 item.state,
-                item.from.display(),
-                item.to.display()
+                output::path(&item.from),
+                output::path(&item.to)
             ));
         }
         for item in &report.routers {
@@ -195,15 +195,15 @@ fn run(args: &Args) -> Result<u8> {
                 "\nRouter {} [{}]: {} -> {}",
                 item.agent,
                 item.state,
-                item.from.display(),
-                item.to.display()
+                output::path(&item.from),
+                output::path(&item.to)
             ));
         }
         for path in &report.control_paths {
-            text.push_str(&format!("\nControl/recovery path: {}", path.display()));
+            text.push_str(&format!("\nControl/recovery path: {}", output::path(path)));
         }
         for warning in &report.warnings {
-            text.push_str(&format!("\nWarning: {warning}"));
+            text.push_str(&format!("\n{}", output::note(warning)));
         }
         output::emit(&report, args.json, &text)?;
         return Ok(if report.changed && report.dry_run && !args.dry_run {
@@ -371,8 +371,8 @@ fn run(args: &Args) -> Result<u8> {
                 } else {
                     "Existing"
                 },
-                report.vault.display(),
-                report.index.display(),
+                output::path(&report.vault),
+                output::path(&report.index),
                 report
                     .agents
                     .iter()
@@ -386,12 +386,12 @@ fn run(args: &Args) -> Result<u8> {
                     text.push_str(&format!(
                         "\nRouter {}: {} ({})",
                         target.agent,
-                        target.path.display(),
+                        output::path(&target.path),
                         target.action
                     ));
                 }
                 for warning in &router.warnings {
-                    text.push_str(&format!("\nWarning: {warning}"));
+                    text.push_str(&format!("\n{}", output::note(warning)));
                 }
             }
             output::emit(&report, args.json, &text)?;
@@ -506,14 +506,14 @@ fn run(args: &Args) -> Result<u8> {
                     page.map_or(1, |page| page as usize),
                 )?;
                 for warning in &report.warnings {
-                    eprintln!("Warning: {warning}");
+                    let _ = output::warning(warning);
                 }
                 output::emit(&report, args.json, &brief_text(&report))?;
                 return Ok(0);
             }
             let report = kinana_core::catalog::list(&vault, &filter)?;
             for warning in &report.warnings {
-                eprintln!("Warning: {warning}");
+                let _ = output::warning(warning);
             }
             let records = report
                 .items
@@ -525,7 +525,7 @@ fn run(args: &Args) -> Result<u8> {
             } else {
                 records
                     .iter()
-                    .map(|s| format!("{}\t{}\t{}", s.id, s.category, s.description))
+                    .map(|s| format!("{}\t{}\t{}", s.id, s.category, output::row(&s.description)))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
@@ -569,7 +569,7 @@ fn run(args: &Args) -> Result<u8> {
                     "Applied"
                 },
                 report.items.len(),
-                report.project.display()
+                output::path(&report.project)
             );
             for item in &report.items {
                 text.push_str(&format!(
@@ -585,7 +585,7 @@ fn run(args: &Args) -> Result<u8> {
                 text.push_str(&format!("\nSuggested .gitignore entry: {suggestion}"));
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             output::emit(&report, args.json, &text)?;
         }
@@ -601,7 +601,7 @@ fn run(args: &Args) -> Result<u8> {
             };
             let text = format!(
                 "{}\nNetwork volume: {}\nConsent: {}{}",
-                report.project.display(),
+                output::path(&report.project),
                 report.volume.as_deref().unwrap_or("no"),
                 if report.consented {
                     "given"
@@ -622,17 +622,20 @@ fn run(args: &Args) -> Result<u8> {
             for project in &report.projects {
                 text.push_str(&format!(
                     "{}\t{}\n",
-                    project.project.display(),
+                    output::path(&project.project),
                     project.state
                 ));
                 for item in &project.items {
                     text.push_str(&format!(
                         "{}\t{}\t{}\t{}\n",
-                        item.id, item.agent, item.state, item.message
+                        item.id,
+                        item.agent,
+                        item.state,
+                        output::row(&item.message)
                     ));
                 }
                 for warning in &project.warnings {
-                    text.push_str(&format!("Warning: {warning}\n"));
+                    text.push_str(&format!("{}\n", output::note(warning)));
                 }
             }
             output::emit(&report, args.json, text.trim_end())?;
@@ -667,13 +670,13 @@ fn run(args: &Args) -> Result<u8> {
                     "Removed"
                 },
                 report.removed.len(),
-                report.project.display()
+                output::path(&report.project)
             );
             for path in &report.removed {
-                text.push_str(&format!("\n{}", path.display()));
+                text.push_str(&format!("\n{}", output::path(path)));
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             output::emit(&report, args.json, &text)?;
         }
@@ -724,11 +727,11 @@ fn run(args: &Args) -> Result<u8> {
                     candidate.reason
                 ));
                 if let Some(target) = &candidate.link_to {
-                    text.push_str(&format!("  Link to: {}\n", target.display()));
+                    text.push_str(&format!("  Link to: {}\n", output::path(target)));
                 }
             }
             if let Some(warning) = consent_warning {
-                text.push_str(&format!("Warning: {warning}\n"));
+                text.push_str(&format!("{}\n", output::note(&warning)));
             }
             output::emit(&report, args.json, text.trim_end())?;
         }
@@ -819,7 +822,7 @@ fn run(args: &Args) -> Result<u8> {
                 report
                     .items
                     .iter()
-                    .map(|s| format!("{}\t{}\t{}", s.id, s.category, s.description))
+                    .map(|s| format!("{}\t{}\t{}", s.id, s.category, output::row(&s.description)))
                     .collect::<Vec<_>>()
                     .join("\n")
             };
@@ -835,17 +838,21 @@ fn run(args: &Args) -> Result<u8> {
             for bundle in &report.bundles {
                 text.push_str(&format!(
                     "\n{}\t{} category match(es)\t{}",
-                    bundle.bundle.name, bundle.match_count, bundle.bundle.title
+                    bundle.bundle.name,
+                    bundle.match_count,
+                    output::row(&bundle.bundle.title)
                 ));
             }
             for skill in &report.skills {
                 text.push_str(&format!(
                     "\n{}\t{}\t{}",
-                    skill.id, skill.category, skill.description
+                    skill.id,
+                    skill.category,
+                    output::row(&skill.description)
                 ));
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             output::emit(&report, args.json, &text)?;
         }
@@ -912,11 +919,11 @@ fn run(args: &Args) -> Result<u8> {
                     item.id, item.category, item.classified_by
                 ));
                 for warning in &item.warnings {
-                    text.push_str(&format!("\nWarning: {warning}"));
+                    text.push_str(&format!("\n{}", output::note(warning)));
                 }
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             if let Some(stopped) = &report.stopped {
                 output::warning(&format!(
@@ -1121,7 +1128,8 @@ fn run(args: &Args) -> Result<u8> {
                         item.new_commit.as_deref().unwrap_or("-"),
                         item.error.as_ref().map_or(String::new(), |error| format!(
                             "\n  {}: {}",
-                            error.reason_code, error.message
+                            error.reason_code,
+                            output::row(&error.message)
                         ))
                     )
                 })
@@ -1158,16 +1166,24 @@ fn run(args: &Args) -> Result<u8> {
                 report.built_audit.level
             );
             for file in &report.files {
+                // The source names the file: a line break in it must not
+                // start a line of its own in what the user confirms.
+                let path = file.path.display().to_string();
+                let shown = kinana_core::names::visible(&path);
                 text.push_str(&format!(
                     "\n{} {}\nold={:?}\nnew={:?}",
-                    file.change,
-                    file.path.display(),
-                    file.old,
-                    file.new
+                    file.change, shown, file.old, file.new
                 ));
                 if let Some(diff) = &file.unified_diff {
                     text.push('\n');
-                    text.push_str(diff);
+                    let header = |path: &str| format!("--- a/{path}\n+++ b/{path}\n");
+                    match diff.strip_prefix(&header(&path)) {
+                        Some(lines) => {
+                            text.push_str(&header(&shown));
+                            text.push_str(lines);
+                        }
+                        None => text.push_str(diff),
+                    }
                 }
                 if file.truncated {
                     text.push_str("\nWARNING: text omitted because the preview size limit was reached; hashes remain available.");
@@ -1274,7 +1290,7 @@ fn run(args: &Args) -> Result<u8> {
                 text.push_str("No same-function candidates.");
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             output::emit(&report, args.json, &text)?;
         }
@@ -1296,7 +1312,7 @@ fn run(args: &Args) -> Result<u8> {
                         format!(
                             "{}\t{}\t{} skills ({} risky)",
                             bundle.name,
-                            bundle.title,
+                            output::row(&bundle.title),
                             bundle.skills.len(),
                             bundle.risky_members
                         )
@@ -1322,7 +1338,7 @@ fn run(args: &Args) -> Result<u8> {
                         "\n{}\t{}\t{}\t{}",
                         skill.member.id,
                         skill.member.role,
-                        skill.member.group.as_deref().unwrap_or(""),
+                        output::row(skill.member.group.as_deref().unwrap_or("")),
                         skill.audit_level
                     ));
                 }
@@ -1430,11 +1446,14 @@ fn run(args: &Args) -> Result<u8> {
                     rebuild.activations
                 ));
                 if let Some(backup) = &rebuild.backup {
-                    text.push_str(&format!("\nPreserved previous index: {}", backup.display()));
+                    text.push_str(&format!(
+                        "\nPreserved previous index: {}",
+                        output::path(backup)
+                    ));
                 }
             }
             for warning in &report.warnings {
-                text.push_str(&format!("\nWarning: {warning}"));
+                text.push_str(&format!("\n{}", output::note(warning)));
             }
             output::emit(&report, args.json, &text)?;
             return Ok(if report.healthy || (*rebuild_index && args.dry_run) {
@@ -1658,7 +1677,7 @@ fn import_text(report: &ImportReport) -> String {
         ));
     }
     for warning in &report.warnings {
-        text.push_str(&format!("\nWarning: {warning}"));
+        text.push_str(&format!("\n{}", output::note(warning)));
     }
     text
 }
@@ -1669,12 +1688,12 @@ fn bundle_text(report: &kinana_core::BundleSaveReport) -> String {
         if report.dry_run { "Would" } else { "Bundle" },
         report.operation,
         report.bundle.name,
-        report.path.display(),
+        output::path(&report.path),
         report.changed,
         report.committed
     );
     for warning in &report.warnings {
-        text.push_str(&format!("\nWarning: {warning}"));
+        text.push_str(&format!("\n{}", output::note(warning)));
     }
     text
 }
@@ -1732,7 +1751,7 @@ fn update_blocked_text(linked: &[std::path::PathBuf]) -> String {
         .iter()
         .map(|path| {
             path.file_name().map_or_else(
-                || path.display().to_string(),
+                || output::path(path),
                 |name| kinana_core::names::visible(&name.to_string_lossy()),
             )
         })

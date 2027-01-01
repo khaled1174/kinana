@@ -149,7 +149,11 @@ pub(crate) fn show(vault: &Vault, id: &str, json: bool) -> Result<()> {
         detail.skill.id,
         detail.skill.category,
         detail.skill.content_hash,
-        detail.raw_skill_md
+        // A byte order mark is not part of the text and shows as nothing.
+        detail
+            .raw_skill_md
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&detail.raw_skill_md)
     );
     let dir = kinana_core::skill_health::health_skill_dir(vault, id)?;
     let mut value = json_value(&detail)?;
