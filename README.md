@@ -4,12 +4,12 @@
 
 **Kinana — a quiver for your AI agent skills.**
 
-[![Version 0.12.0 beta](https://img.shields.io/badge/version-0.12.0--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta)
+[![Version 0.12.1 beta](https://img.shields.io/badge/version-0.12.1--beta-0F5C4A)](https://github.com/khaled1174/kinana/releases/tag/v0.12.1-beta)
 [![Platform macOS arm64](https://img.shields.io/badge/macOS-arm64-334155)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-334155)](LICENSE)
-[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.12.0-beta.md)
+[![Beta release](https://img.shields.io/badge/status-beta-9A5B16)](RELEASE_NOTES_0.12.1-beta.md)
 
-[Download 0.12 beta](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta) · [Quick start](#quick-start) · [Documentation](#documentation) · [Known issues](#known-issues)
+[Download 0.12.1 beta](https://github.com/khaled1174/kinana/releases/tag/v0.12.1-beta) · [Quick start](#quick-start) · [Documentation](#documentation) · [Known issues](#known-issues)
 
 ## What is Kinana?
 
@@ -17,7 +17,9 @@ Skills tend to pile up across agent folders and project repositories. Kinana bri
 
 ## Latest updates
 
-**Kinana 0.12 beta** adds vaults on SMB shares. Keep your skills and Git history on the share, activate copies in projects, and continue using those copies when the vault is disconnected. [Read the release notes](RELEASE_NOTES_0.12.0-beta.md).
+**Kinana 0.12.1 beta** is faster in large vaults. It checks sources for updates without downloading the unchanged ones, fetches only the needed folders of a large repository, and asks Claude Code about up to four skills at the same time. It also hardens the command line's output and the way Kinana runs Git on a vault. [Read the release notes](RELEASE_NOTES_0.12.1-beta.md).
+
+**Kinana 0.12 beta** added vaults on SMB shares. Keep your skills and Git history on the share, activate copies in projects, and continue using those copies when the vault is disconnected. [Read the 0.12 release notes](RELEASE_NOTES_0.12.0-beta.md).
 
 **English documentation:** The installation and migration guides, product specification, and CLI JSON contract are now available in English. [Browse the documentation](#documentation).
 
@@ -102,7 +104,7 @@ Captured in the English desktop app with synthetic skills and projects.
 
 Kinana requires **Apple Silicon (`arm64`)** and **macOS 27.0 or later**. The signed beta was verified on **macOS 27.2.1**.
 
-1. From the [0.12.0 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta), download `Kinana-0.12.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
+1. From the [0.12.1 beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.12.1-beta), download `Kinana-0.12.1-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md`. Keep them together and run `shasum -a 256 -c SHA256.txt` from that folder to verify the downloads.
 2. Open the disk image, drag **Kinana.app** to **Applications**, and eject the image.
 3. Open Kinana from **Applications**. The beta is Developer ID signed and notarized. macOS may ask you to confirm the first launch of a downloaded app. If it instead reports that the app is damaged or the developer cannot be verified, recheck the download and keep Gatekeeper enabled. [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
@@ -133,7 +135,7 @@ Codex and the Cursor editor share the project’s `.agents/skills/` directory. B
 | [Migration](docs/migration.md) | Moving from Skills Box to Kinana, recovery, and index compatibility. |
 | [Product specification](docs/SPEC.md) | Workflows, security rules, and product behavior. |
 | [CLI JSON contract](docs/cli-json.md) | Commands, output schemas, and error codes. |
-| [0.12 beta release notes](RELEASE_NOTES_0.12.0-beta.md) | Changes in this release and cumulative known issues. |
+| [0.12.1 beta release notes](RELEASE_NOTES_0.12.1-beta.md) | Changes in this release and cumulative known issues. |
 
 ## CLI
 
@@ -153,6 +155,19 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 
 ## Known issues
 
+### New in 0.12.1
+
+- **Bulk classification with Claude Code was tested with a stand-in agent only.** Kinana now asks about up to four skills at the same time, with one separate request per skill. Real Claude Code calls side by side, real usage limits and a sign-in refresh during such a run were not tested. After any failed call Kinana continues one skill at a time. When a run stops early, up to seven calls that were already made can be lost.
+- **The product specification still says that bulk classification runs in sequence.** Its text was not changed for this release.
+- **Ending `kinana` with Ctrl-C during a bulk classification can leave up to four agent processes running**, instead of one before. **Cancel** in the app ends them.
+- **A Git process that hangs while the approval history is read is ended only after 10 minutes of silence.** A scanned folder's source hint is given up after 10 seconds. Saving, undo, repair and status still have no time limit.
+- **An update check gives up a source whose server sends nothing for 30 seconds.** Behind a proxy that removes Git's newer protocol, a very long branch list on a slow line can be cut off by this limit.
+- **A repository that changed costs one more request in an update check.** Skills imported by Kinana 0.10 or older are downloaded at every check until they are updated once.
+- **A medium repository can take longer to add from a link.** In one measurement a 5 MB repository took 3.4 s instead of 2.5 s. When the short route is itself too large, up to about 260 MiB can be downloaded in total before the repository is refused.
+- **Text output of the command line shows some characters in escaped form.** A backslash or a joined emoji inside a path is escaped, and a direction mark on a line with Latin digits only is shown as text. Piped text output is cleaned too. Use `--json` for exact content. A path with a line break inside an error message still starts a new line.
+- **Hooks set in a vault's Git configuration no longer run**, like hook files before. In a vault that is a partial clone, `undo` and the automatic-approval check refuse when history is missing, instead of downloading it. Git older than 2.45 was simulated for this change, not run.
+- **The speed changes were measured on synthetic vaults and repositories on one Apple M4 Mac.** They were not measured on SMB vaults, against the real GitHub, or with real agents.
+
 ### Network vaults and projects
 
 - Only one Mac can open an SMB vault at a time. Close Kinana and finish any CLI previews before switching Macs. A failed detach can leave the vault locked. Reconnect from the original Mac first.
@@ -165,7 +180,7 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 ### Install from a GitHub link
 
 - **A skill installed from a commit link never shows an update in the app.** Links to one commit (`tree/<commit>`, and GitHub's "Copy permalink" form) are saved as pinned to that commit, so a source update check always finds the skill unchanged. Only the CLI (`kinana update <id> --ref <ref>`) can change what the skill follows.
-- **The limits count the whole repository**, even for a link to one folder. A small skill in a very large repository is refused.
+- **The limits on entry count and paths count the whole repository**, even for a link to one folder. The size limit counts what Kinana downloads: a repository over 128 MiB, refused before, is accepted when its commit data and the folders of the needed skills fit.
 - **Git LFS content is never downloaded.** The preview only warns, and a pointer file of 1,024 bytes or more is not named.
 - **A branch or tag name containing `/` cannot be used.** Write the commit SHA instead.
 - **The preview of a very large skill has no time limit after the download.** **Cancel** works during it.
@@ -205,9 +220,9 @@ Kinana has no account system or telemetry. Your vault lives in `~/KinanaVault` b
 - The skill health line for Claude Code is experimental, and its live acceptance test has not run yet.
 - If Claude replies that an input is too long, Kinana can show it as a used-up usage limit, which stops the batch. A fix needs real Claude Code error messages.
 - The quote check reads only the copied sentence. A restriction or a condition in another sentence of the skill, for example "Only when the user asks." just above it, does not stop the automatic approval and gives no hint. This is one reason automatic approval is off by default. Use the **Approved automatically, not reviewed** filter if you turn it on.
-- Windows is not part of this release. Kinana 0.12 is for Apple Silicon Macs only.
+- Windows is not part of this release. Kinana 0.12.1 is for Apple Silicon Macs only.
 
-[Full 0.12.0 beta release notes](RELEASE_NOTES_0.12.0-beta.md)
+[Full 0.12.1 beta release notes](RELEASE_NOTES_0.12.1-beta.md)
 
 ## Roadmap
 

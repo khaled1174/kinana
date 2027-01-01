@@ -1,8 +1,8 @@
-# Installing Kinana 0.12.0-beta on macOS
+# Installing Kinana 0.12.1-beta on macOS
 
 The signed package is for Apple Silicon devices. The package requires macOS 27.0 or later and was verified on macOS 27.2.1.
 
-1. From the [0.12.0-beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.12.0-beta), download `Kinana-0.12.0-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md` into one folder.
+1. From the [0.12.1-beta release page](https://github.com/khaled1174/kinana/releases/tag/v0.12.1-beta), download `Kinana-0.12.1-beta-arm64.dmg`, `SHA256.txt`, and `THIRD_PARTY_NOTICES.md` into one folder.
 2. In the download folder, run the following command. It should report OK for the disk image and the notices file.
 
    ~~~sh
