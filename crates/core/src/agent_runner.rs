@@ -1569,6 +1569,18 @@ fn descendants(root: u32, table: &[Process]) -> Vec<(u32, Started)> {
     found
 }
 
+/// The processes whose parent is in `parents`, now. Never the first process
+/// or Kinana itself, as in [`descendants`].
+#[cfg(unix)]
+pub(crate) fn children_of(parents: &[u32]) -> Vec<u32> {
+    let refused = [0, 1, std::process::id()];
+    process_table::snapshot(None)
+        .into_iter()
+        .filter(|process| parents.contains(&process.parent) && !refused.contains(&process.pid))
+        .map(|process| process.pid)
+        .collect()
+}
+
 /// Which of the processes below the agent to stop, given the table `now`:
 /// those just found (`live`), unless their PID is now another process, and
 /// those recorded while it ran (`seen`) that are still the same process.

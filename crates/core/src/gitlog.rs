@@ -1,11 +1,13 @@
+use crate::git_process::{Running, Unanswered};
 use crate::{Error, Result, SkillMetadata, SourceInfo, UndoReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, mpsc};
+use std::sync::mpsc;
+use std::time::Duration;
 
 // info/attributes has higher priority than imported .gitattributes. In
 // particular, disabling a configured filter by name would miss new drivers
@@ -209,12 +211,17 @@ struct Repository {
 
 impl Repository {
     fn open(root: &Path) -> Result<Self> {
-        Self::open_checked(root, false)
+        Self::open_checked(root, false, None)
     }
 
     /// [`Self::open`]; `walked` when the caller has just walked all of `.git`
-    /// and found only files and directories.
-    fn open_checked(root: &Path, walked: bool) -> Result<Self> {
+    /// and found only files and directories. With `silence`, a Git that says
+    /// nothing for that long is ended ([`answered`]).
+    fn open_checked(root: &Path, walked: bool, silence: Option<Duration>) -> Result<Self> {
+        let started = |command: &mut Command| match silence {
+            Some(silence) => answered(command, None, silence),
+            None => started(command),
+        };
         let git_executable = git_for(root)?;
         let root = crate::index::validate_path(root)?;
         if !fs::symlink_metadata(&root)?.is_dir() {
@@ -1313,6 +1320,52 @@ pub(crate) fn automatic_approval_times_of(root: &Path, id: &str) -> Result<BTree
 /// kept. The skill is not put in the pathspec: Git simplifies merges by the
 /// pathspec, so a narrower one could walk other commits.
 fn approval_times(root: &Path, only: Option<&str>) -> Result<ApprovalTimes> {
+    approval_times_within(root, only, HISTORY_SILENCE)
+}
+
+/// How long each Git that reads the approval history may write nothing.
+#[derive(Clone, Copy)]
+struct HistorySilence {
+    /// `config`, `rev-parse` and `cat-file`, which answer at once.
+    answer: Duration,
+    /// `log`, which is silent between two automatic approvals, and all the
+    /// way when there is none.
+    walk: Duration,
+}
+
+/// Measured on an M4 Mac with four times more runnable processes than cores:
+/// an answer took at most 0.21 s, and a `log` with nothing to show was silent
+/// for 3.3 s in 200,000 packed commits, both on the efficiency cores. But a
+/// vault is never repacked (`gc.auto=0`): where opening a file takes 5 ms,
+/// 2,000 loose commits were silent for 75 s. 600 s allow about 16,000.
+const HISTORY_SILENCE: HistorySilence = HistorySilence {
+    answer: Duration::from_secs(30),
+    walk: Duration::from_secs(600),
+};
+
+/// The output of a Git that is ended after `silence` without a sign of life.
+/// That is a `GIT_ERROR`, as for a Git that fails: a part of the history is
+/// never taken for all of it.
+fn answered(command: &mut Command, input: Option<String>, silence: Duration) -> Result<Output> {
+    Running::default()
+        .output(command.stderr(Stdio::piped()), input, silence)
+        .map_err(|unanswered| match unanswered {
+            Unanswered::Failed(error) => error.into(),
+            Unanswered::Silent | Unanswered::Stopped => Error::new(
+                "GIT_ERROR",
+                format!(
+                    "Git did not respond for {} seconds and was stopped; the approval history was not read",
+                    silence.as_secs()
+                ),
+            ),
+        })
+}
+
+fn approval_times_within(
+    root: &Path,
+    only: Option<&str>,
+    silence: HistorySilence,
+) -> Result<ApprovalTimes> {
     // The same lookup as every Git run, so a missing or unsafe Git is still
     // refused when the answer is known.
     let git = git_for(root)?;
@@ -1324,7 +1377,8 @@ fn approval_times(root: &Path, only: Option<&str>) -> Result<ApprovalTimes> {
     {
         return Ok(times.clone());
     }
-    let times = read_approval_times(Repository::open_checked(root, state.is_some())?, only)?;
+    let repository = Repository::open_checked(root, state.is_some(), Some(silence.answer))?;
+    let times = read_approval_times(repository, only, silence)?;
     if let (Some(state), None) = (state, only) {
         *last_approval_times() = small_enough(&times).then(|| (state, times.clone()));
     }
@@ -1402,32 +1456,35 @@ fn git_state(_: &Path, _: &Path) -> Option<blake3::Hash> {
     None
 }
 
-fn read_approval_times(repository: Repository, only: Option<&str>) -> Result<ApprovalTimes> {
-    let log = checked(
-        repository
-            .command()
-            .args([
-                "log",
-                // Only the approval commits get a diff: the subject is
-                // checked again below, --grep merely skips the others.
-                // --grep matches the message line by line, so a commit whose
-                // subject ran over two lines with the prefix split between
-                // them would be skipped. Kinana writes this subject as one
-                // line (the `format!` of the automatic approval message in
-                // review.rs), so its own commits are all found (round 3, R3-3).
-                "--fixed-strings",
-                "--grep",
-                AUTOMATIC_APPROVAL_SUBJECT,
-                "--format=%x00%s",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                "HEAD",
-                "--",
-                "meta",
-            ])
-            .output()?,
-    )?;
+fn read_approval_times(
+    repository: Repository,
+    only: Option<&str>,
+    silence: HistorySilence,
+) -> Result<ApprovalTimes> {
+    let log = checked(answered(
+        repository.command().args([
+            "log",
+            // Only the approval commits get a diff: the subject is
+            // checked again below, --grep merely skips the others.
+            // --grep matches the message line by line, so a commit whose
+            // subject ran over two lines with the prefix split between
+            // them would be skipped. Kinana writes this subject as one
+            // line (the `format!` of the automatic approval message in
+            // review.rs), so its own commits are all found (round 3, R3-3).
+            "--fixed-strings",
+            "--grep",
+            AUTOMATIC_APPROVAL_SUBJECT,
+            "--format=%x00%s",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "HEAD",
+            "--",
+            "meta",
+        ]),
+        None,
+        silence.walk,
+    )?)?;
     // Each commit: "\0<subject>", then raw lines
     // ":<mode> <mode> <old blob> <new blob> <status>\t<path>".
     let mut blobs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1466,27 +1523,15 @@ fn read_approval_times(repository: Repository, only: Option<&str>) -> Result<App
     if blobs.is_empty() {
         return Ok(times);
     }
-    let mut child = repository
-        .command()
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::new("GIT_ERROR", "Git did not accept the object list"))?;
     let input = blobs
         .keys()
         .map(|blob| format!("{blob}\n"))
         .collect::<String>();
-    // Write from another thread: Git answers while it still reads the list.
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let output = checked(child.wait_with_output()?)?;
-    writer
-        .join()
-        .map_err(|_| Error::new("GIT_ERROR", "Git object list writer failed"))??;
+    let output = checked(answered(
+        repository.command().args(["cat-file", "--batch"]),
+        Some(input),
+        silence.answer,
+    )?)?;
     let mut rest = output.stdout.as_slice();
     while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
         let header = String::from_utf8_lossy(&rest[..end]).to_string();
@@ -2051,60 +2096,17 @@ pub(crate) fn public_remote(raw: &str) -> Option<String> {
 
 pub fn remote_hint(path: &Path) -> SourceInfo {
     containing_repository(path)
-        .and_then(|repository| Provenance::read(path, &repository, &[], 1, &Running::default()))
+        .and_then(|repository| {
+            let running = Running::default();
+            Provenance::read(path, &repository, &[], 1, &running, HINT_SILENCE)
+        })
         .map_or_else(SourceInfo::default, |provenance| provenance.hint(path))
 }
 
-/// The Git process one thread waits for, so that another thread can end it.
-#[derive(Default)]
-struct Running(Mutex<RunningState>);
-#[derive(Default)]
-struct RunningState {
-    stopped: bool,
-    child: Option<Child>,
-}
-
-impl Running {
-    fn state(&self) -> MutexGuard<'_, RunningState> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// The status and standard output, or nothing once stopped.
-    fn output(&self, command: &mut Command) -> Option<(ExitStatus, Vec<u8>)> {
-        use std::io::Read;
-        let mut stdout = {
-            let mut state = self.state();
-            if state.stopped {
-                return None;
-            }
-            let mut child = command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let stdout = child.stdout.take();
-            state.child = Some(child);
-            stdout?
-        };
-        let mut bytes = Vec::new();
-        let read = stdout.read_to_end(&mut bytes);
-        // The child stays in place until it has been waited for, so `stop`
-        // never signals a process ID that was given to another process.
-        let mut state = self.state();
-        let status = state.child.as_mut()?.wait().ok()?;
-        state.child = None;
-        read.ok()?;
-        Some((status, bytes))
-    }
-
-    fn stop(&self) {
-        let mut state = self.state();
-        state.stopped = true;
-        if let Some(child) = &mut state.child {
-            let _ = child.kill();
-        }
-    }
-}
+/// How long a Git asked for a source hint may write nothing. These commands
+/// took at most 0.21 s on the efficiency cores of a busy M4 Mac; a hint is not
+/// worth a longer wait.
+const HINT_SILENCE: Duration = Duration::from_secs(10);
 
 /// What Git says about the repository it finds from a folder.
 struct Provenance {
@@ -2115,13 +2117,15 @@ struct Provenance {
 
 impl Provenance {
     /// Runs Git in `directory`, whose nearest `.git` is in `repository`. A
-    /// failed command is run up to `attempts` times.
+    /// failed command is run up to `attempts` times; after one that was silent
+    /// for `silence` nothing more is asked, and there is no answer.
     fn read(
         directory: &Path,
         repository: &Path,
         excluded_roots: &[PathBuf],
         attempts: usize,
         running: &Running,
+        silence: Duration,
     ) -> Option<Self> {
         if git_metadata_has_links(repository) {
             return None;
@@ -2132,18 +2136,22 @@ impl Provenance {
         // The command runs inside the selected repository, but no executable
         // from it or from another selected scan root may be launched.
         let git = crate::executables::git(&excluded_roots).ok()?;
+        // The outer `None` ends the reading, the inner one is no answer.
         let answer = |arguments: &[&str]| {
             for _ in 0..attempts {
-                match running.output(command_with(&git, directory).args(arguments)) {
-                    Some((status, stdout)) if status.success() => {
-                        return Some(String::from_utf8_lossy(&stdout).into_owned());
+                let mut command = command_with(&git, directory);
+                command.args(arguments).stderr(Stdio::null());
+                match running.output(&mut command, None, silence) {
+                    Ok(output) if output.status.success() => {
+                        return Some(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
                     }
                     // `git config` found no remote: an answer, not a failure.
-                    Some((status, _)) if status.code() == Some(1) => return None,
-                    _ => {}
+                    Ok(output) if output.status.code() == Some(1) => return Some(None),
+                    Ok(_) | Err(Unanswered::Failed(_)) => {}
+                    Err(Unanswered::Silent | Unanswered::Stopped) => return None,
                 }
             }
-            None
+            Some(None)
         };
         let text = answer(&[
             "config",
@@ -2152,7 +2160,7 @@ impl Provenance {
             "--null",
             "--get-regexp",
             r"^remote\..*\.url$",
-        ])?;
+        ])??;
         let mut remotes = text
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
@@ -2162,10 +2170,10 @@ impl Provenance {
         let (_, url) = remotes.first()?;
         Some(Self {
             url: public_remote(url),
-            commit: answer(&["rev-parse", "HEAD"])
+            commit: answer(&["rev-parse", "HEAD"])?
                 .map(|commit| commit.trim().to_owned())
                 .filter(|commit| !commit.is_empty()),
-            root: answer(&["rev-parse", "--show-toplevel"]).map(|root| root.trim().to_owned()),
+            root: answer(&["rev-parse", "--show-toplevel"])?.map(|root| root.trim().to_owned()),
         })
     }
 
@@ -2230,6 +2238,17 @@ pub(crate) fn remote_hints_excluding(
     excluded_roots: &[PathBuf],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<SourceInfo>> {
+    remote_hints_within(paths, excluded_roots, check, HINT_SILENCE)
+}
+
+/// [`remote_hints_excluding`]. A repository whose Git is silent for `silence`
+/// gives no hint and is not asked again; the others keep theirs.
+fn remote_hints_within(
+    paths: &[PathBuf],
+    excluded_roots: &[PathBuf],
+    check: &dyn Fn() -> Result<()>,
+    silence: Duration,
+) -> Result<Vec<SourceInfo>> {
     struct Question {
         directory: PathBuf,
         repository: PathBuf,
@@ -2272,7 +2291,7 @@ pub(crate) fn remote_hints_excluding(
             let sender = sender.clone();
             let (questions, next) = (&questions, &next);
             scope.spawn(move || {
-                while !running.state().stopped
+                while !running.stopped()
                     && let Some(question) = questions.get(next.fetch_add(1, Ordering::Relaxed))
                 {
                     // One passing failure must not cost every folder its hint.
@@ -2283,6 +2302,7 @@ pub(crate) fn remote_hints_excluding(
                         excluded_roots,
                         attempts,
                         running,
+                        silence,
                     );
                     if sender.send((question, answer)).is_err() {
                         break;
@@ -2292,7 +2312,7 @@ pub(crate) fn remote_hints_excluding(
         }
         drop(sender);
         loop {
-            match answers.recv_timeout(std::time::Duration::from_millis(50)) {
+            match answers.recv_timeout(Duration::from_millis(50)) {
                 Ok((question, Some(provenance))) => {
                     for &index in &question.folders {
                         hints[index] = provenance.hint(&paths[index]);
@@ -2865,5 +2885,375 @@ mod stored_files_tests {
             fs::remove_file(root.join(".git").join(name)).unwrap();
         }
         remove(&root);
+    }
+}
+
+/// A fake `git` that hangs. Each test runs in a process of its own, where that
+/// Git is the only one on PATH and which is ended after a fixed time.
+#[cfg(all(test, unix))]
+mod silent_git_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    const SILENCE: Duration = Duration::from_secs(3);
+    const HISTORY: HistorySilence = HistorySilence {
+        answer: SILENCE,
+        walk: SILENCE,
+    };
+    /// Far under the real limits, so a test cannot pass by waiting for them.
+    const SOON: Duration = Duration::from_secs(8);
+    const TEST_LIMIT: Duration = Duration::from_secs(120);
+
+    /// The ways to hang; `sleep` writes its process ID first.
+    const HANGS: [(&str, &str); 6] = [
+        ("before output", "exec_sleep"),
+        ("mid-output", "printf 'half an ans'; exec_sleep"),
+        ("after closing its output", "exec >&- 2>&-; exec_sleep"),
+        ("in a child it waits for", "sleep_below; wait"),
+        ("in a grandchild", "(sleep_below; wait) & wait"),
+        ("in a child it left behind", "sleep_below; exit 0"),
+    ];
+    const HELPERS: &str = "exec_sleep() { echo $$ >> \"$KINANA_FAKE/pids\"; exec /bin/sleep 300; }\n\
+         sleep_below() { /bin/sleep 300 & echo $! >> \"$KINANA_FAKE/pids\"; }\n";
+
+    fn fake() -> PathBuf {
+        std::env::var_os("KINANA_FAKE").unwrap().into()
+    }
+
+    fn write_git(script: &str) {
+        let git = fake().join("bin/git");
+        let next = fake().join("bin/next");
+        let log = "printf '%s\\n' \"$*\" >> \"$KINANA_FAKE/log\"\n";
+        fs::write(&next, format!("#!/bin/sh\n{HELPERS}{log}{script}\n")).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(next, git).unwrap();
+        let _ = fs::remove_file(fake().join("log"));
+        let _ = fs::remove_file(fake().join("pids"));
+    }
+
+    /// Hangs with `hang` when its arguments match `pattern`, else runs Git.
+    fn hang_on(pattern: &str, hang: &str) {
+        write_git(&format!(
+            "case \"$*\" in {pattern}) {hang};; *) exec \"$KINANA_REAL_GIT\" \"$@\";; esac"
+        ));
+    }
+
+    fn asked() -> Vec<String> {
+        let log = fs::read_to_string(fake().join("log")).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
+    }
+
+    fn alive(pid: &str) -> bool {
+        let mut ps = Command::new("/bin/ps");
+        let output = ps.args(["-o", "stat=", "-p", pid]).output().unwrap();
+        // A zombie of ours would be listed too: it was not waited for.
+        !output.stdout.is_empty()
+    }
+
+    /// Every process that hung is gone; one left behind by a parent that had
+    /// ended cannot be found, and the test ends it.
+    fn none_left(hang: &str) {
+        let pids = fs::read_to_string(fake().join("pids")).unwrap();
+        assert!(!pids.is_empty());
+        for pid in pids.lines() {
+            if hang.ends_with("exit 0") {
+                Command::new("/bin/kill").arg(pid).status().unwrap();
+                continue;
+            }
+            // One below Git is waited for by the system, a moment later.
+            let start = Instant::now();
+            while alive(pid) && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive(pid), "{hang}: {pid} still runs");
+        }
+        let own = std::process::id().to_string();
+        let mut ps = Command::new("/bin/ps");
+        let table = ps.args(["-A", "-o", "ppid=,stat="]).output().unwrap();
+        let table = String::from_utf8(table.stdout).unwrap();
+        let zombies = table.lines().filter(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some(&own) && fields.next().is_some_and(|stat| stat.starts_with('Z'))
+        });
+        assert_eq!(zombies.count(), 0, "{hang}: not waited for");
+    }
+
+    /// True inside the process where the test runs.
+    fn in_child(name: &str) -> bool {
+        if std::env::var_os("KINANA_FAKE").is_some() {
+            return true;
+        }
+        let folder = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kinana-silent-{name}-{}", std::process::id()));
+        fs::create_dir_all(folder.join("bin")).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("gitlog::silent_git_tests::{name}")])
+            .arg("--nocapture")
+            .env("KINANA_FAKE", &folder)
+            .env("KINANA_REAL_GIT", crate::executables::git(&[]).unwrap())
+            .env("PATH", folder.join("bin"))
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed() > TEST_LIMIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Whatever a failed test left.
+        for pid in fs::read_to_string(folder.join("pids"))
+            .unwrap_or_default()
+            .lines()
+        {
+            if status.is_none_or(|status| !status.success()) {
+                let _ = Command::new("/bin/kill").args(["-KILL", pid]).status();
+            }
+        }
+        let _ = fs::remove_dir_all(&folder);
+        assert!(status.expect("the test took too long").success());
+        false
+    }
+
+    fn git(root: &Path, arguments: &[&str]) {
+        let output = command_with(
+            Path::new(&std::env::var_os("KINANA_REAL_GIT").unwrap()),
+            root,
+        )
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(arguments)
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+    }
+
+    /// A repository with an `origin` and one automatic approval.
+    fn repository(name: &str) -> PathBuf {
+        let root = fake().join(name);
+        fs::create_dir_all(root.join("meta")).unwrap();
+        git(&root, &["init", "--quiet", "--template="]);
+        let origin = format!("https://example.com/{name}.git");
+        git(&root, &["remote", "add", "origin", &origin]);
+        fs::write(
+            root.join("meta/skill.toml"),
+            "[description]\napproved_at = \"2026-12-01T10:00:00Z\"\n",
+        )
+        .unwrap();
+        git(&root, &["add", "meta"]);
+        let subject = format!("{AUTOMATIC_APPROVAL_SUBJECT}1 clean skill: skill");
+        git(&root, &["commit", "--quiet", "-m", &subject]);
+        root
+    }
+
+    fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+        let start = Instant::now();
+        (work(), start.elapsed())
+    }
+
+    #[test]
+    fn a_silent_git_makes_the_approval_history_an_error_that_is_not_kept() {
+        if !in_child("a_silent_git_makes_the_approval_history_an_error_that_is_not_kept") {
+            return;
+        }
+        let root = repository("vault");
+        let ask = |only| approval_times_within(&root, only, HISTORY);
+        // Each command of the path, in the order it starts them.
+        let commands = [
+            ("*' config '*", &HANGS[..1]),
+            ("*--is-inside-work-tree*", &HANGS[..1]),
+            ("*' log '*", &HANGS[..]),
+            ("*' cat-file '*", &HANGS[..]),
+        ];
+        for (index, (command, hangs)) in commands.iter().enumerate() {
+            for (when, hang) in *hangs {
+                hang_on(command, hang);
+                let only = (index % 2 == 0).then_some("skill");
+                let (answer, took) = timed(|| ask(only));
+                let error = answer.expect_err(when);
+                assert_eq!(error.code, "GIT_ERROR", "{command} {when}");
+                assert!(error.message.contains("did not respond"), "{error}");
+                assert!(took >= SILENCE && took < SOON, "{when}: {took:?}");
+                assert_eq!(asked().len(), index + 1, "no retry");
+                none_left(hang);
+                assert!(last_approval_times().is_none(), "{command} {when}");
+            }
+        }
+        hang_on("nothing", "");
+        let known = ask(None).unwrap();
+        assert_eq!(known["skill"].len(), 1);
+        assert!(last_approval_times().is_some());
+        // A known answer needs no Git, but another Git is another state.
+        hang_on("*", "exec_sleep");
+        assert_eq!(ask(None).unwrap_err().code, "GIT_ERROR");
+    }
+
+    #[test]
+    fn a_git_that_goes_on_writing_is_not_cut_off() {
+        if !in_child("a_git_that_goes_on_writing_is_not_cut_off") {
+            return;
+        }
+        let root = repository("vault");
+        hang_on(
+            "*' log '*",
+            "for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do printf '\\000Other\\n'; /bin/sleep 0.5; done; \
+             exec \"$KINANA_REAL_GIT\" \"$@\"",
+        );
+        let (times, took) = timed(|| approval_times_within(&root, None, HISTORY));
+        assert_eq!(times.unwrap()["skill"].len(), 1);
+        assert!(took > SILENCE * 2 - Duration::from_millis(100), "{took:?}");
+    }
+
+    /// The object list is longer than a pipe holds, and Git never reads it.
+    #[test]
+    fn a_git_that_does_not_read_its_input_is_ended() {
+        if !in_child("a_git_that_does_not_read_its_input_is_ended") {
+            return;
+        }
+        write_git("exec_sleep");
+        let mut command = Command::new(fake().join("bin/git"));
+        let input = "x".repeat(4 * 1024 * 1024);
+        let (answer, took) = timed(|| answered(&mut command, Some(input), SILENCE));
+        assert_eq!(answer.unwrap_err().code, "GIT_ERROR");
+        assert!(took < SOON, "{took:?}");
+        none_left("");
+    }
+
+    /// Git suspends Kinana for longer than the limit, as a computer that
+    /// sleeps does, and answers a moment after it goes on.
+    #[test]
+    fn time_spent_suspended_is_not_silence() {
+        if !in_child("time_spent_suspended_is_not_silence") {
+            return;
+        }
+        write_git(
+            "/bin/kill -STOP $PPID; /bin/sleep 4; /bin/kill -CONT $PPID; \
+             /bin/sleep 0.3; echo answer",
+        );
+        let mut command = Command::new(fake().join("bin/git"));
+        let (answer, took) = timed(|| answered(&mut command, None, SILENCE));
+        assert_eq!(answer.unwrap().stdout, b"answer\n");
+        assert!(took > SILENCE + Duration::from_millis(500), "{took:?}");
+    }
+
+    /// Children started while the others are looked up would be left behind
+    /// by a Git that was not suspended first.
+    #[test]
+    fn a_git_that_goes_on_starting_children_leaves_none() {
+        if !in_child("a_git_that_goes_on_starting_children_leaves_none") {
+            return;
+        }
+        for _ in 0..3 {
+            write_git("n=0; while [ $n -lt 600 ]; do sleep_below; n=$((n + 1)); done; wait");
+            let mut command = Command::new(fake().join("bin/git"));
+            let running = Running::default();
+            std::thread::scope(|scope| {
+                let answer = scope.spawn(|| running.output(&mut command, None, SOON));
+                let started = || fs::read_to_string(fake().join("pids")).unwrap_or_default();
+                while started().lines().count() < 20 && !answer.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                running.stop();
+                assert!(matches!(answer.join().unwrap(), Err(Unanswered::Stopped)));
+            });
+            none_left("");
+        }
+    }
+
+    #[test]
+    fn a_silent_repository_gives_no_hint_and_the_others_keep_theirs() {
+        if !in_child("a_silent_repository_gives_no_hint_and_the_others_keep_theirs") {
+            return;
+        }
+        // Two folders in one repository: a failed Git would be run again.
+        let names = ["silent", "fine", "good"];
+        let paths = names
+            .iter()
+            .flat_map(|name| {
+                let root = repository(name);
+                ["a", "b"].map(|skill| {
+                    let path = root.join(skill);
+                    fs::create_dir(&path).unwrap();
+                    path
+                })
+            })
+            .collect::<Vec<_>>();
+        let commands = [
+            ("config", &HANGS[..]),
+            ("rev-parse HEAD", &HANGS[..1]),
+            ("--show-toplevel", &HANGS[..1]),
+        ];
+        for (index, (command, hangs)) in commands.iter().enumerate() {
+            for (when, hang) in *hangs {
+                hang_on(&format!("*/silent*'{command}'*"), hang);
+                let (hints, took) =
+                    timed(|| remote_hints_within(&paths, &[], &|| Ok(()), SILENCE).unwrap());
+                assert!(took < SOON, "{command} {when}: {took:?}");
+                for (path, hint) in paths.iter().zip(&hints) {
+                    let silent = path.starts_with(fake().join("silent"));
+                    assert_eq!(hint.url.is_none(), silent, "{command} {when} {path:?}");
+                    assert_eq!(hint.commit.is_none(), silent, "{command} {when} {path:?}");
+                }
+                let asked = asked();
+                let of_silent = asked.iter().filter(|asked| asked.contains("/silent"));
+                assert_eq!(of_silent.count(), index + 1, "no retry: {asked:?}");
+                none_left(hang);
+            }
+        }
+    }
+
+    #[test]
+    fn many_silent_repositories_are_ended_side_by_side() {
+        if !in_child("many_silent_repositories_are_ended_side_by_side") {
+            return;
+        }
+        let paths = (0..HINT_WORKERS * 2)
+            .map(|index| repository(&format!("r{index}")))
+            .collect::<Vec<_>>();
+        hang_on("*", "exec_sleep");
+        let (hints, took) =
+            timed(|| remote_hints_within(&paths, &[], &|| Ok(()), SILENCE).unwrap());
+        assert!(hints.iter().all(|hint| hint.url.is_none()));
+        assert_eq!(asked().len(), paths.len());
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let rounds = paths.len().div_ceil(workers.min(HINT_WORKERS)) as u32;
+        assert!(took < SILENCE * rounds + SOON, "{took:?}");
+        none_left("");
+    }
+
+    /// With the real limit: only the cancelling can end these in time.
+    #[test]
+    fn cancelling_ends_a_silent_git_at_once() {
+        if !in_child("cancelling_ends_a_silent_git_at_once") {
+            return;
+        }
+        let paths = [repository("one"), repository("two")];
+        for (when, hang) in HANGS {
+            hang_on("*", hang);
+            let cancelled = Cell::new(None);
+            let error = remote_hints_excluding(&paths, &[], &|| {
+                let pids = fs::read_to_string(fake().join("pids")).unwrap_or_default();
+                if pids.lines().count() < paths.len() {
+                    return Ok(());
+                }
+                // Long enough for the output to be closed too.
+                std::thread::sleep(Duration::from_millis(200));
+                cancelled.set(Some(Instant::now()));
+                Err(Error::new("CANCELLED", "stop"))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "CANCELLED", "{when}");
+            let took = cancelled.get().unwrap().elapsed();
+            assert!(took < HINT_SILENCE / 3, "{when}: {took:?}");
+            none_left(hang);
+        }
     }
 }
