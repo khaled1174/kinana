@@ -2823,7 +2823,7 @@ mod silent_git_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
-    const SILENCE: Duration = Duration::from_millis(1500);
+    const SILENCE: Duration = Duration::from_secs(3);
     const HISTORY: HistorySilence = HistorySilence {
         answer: SILENCE,
         walk: SILENCE,
@@ -3030,7 +3030,7 @@ mod silent_git_tests {
         let root = repository("vault");
         hang_on(
             "*' log '*",
-            "for n in 1 2 3 4 5 6; do printf '\\000Other\\n'; /bin/sleep 0.5; done; \
+            "for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do printf '\\000Other\\n'; /bin/sleep 0.5; done; \
              exec \"$KINANA_REAL_GIT\" \"$@\"",
         );
         let (times, took) = timed(|| approval_times_within(&root, None, HISTORY));
@@ -3061,7 +3061,7 @@ mod silent_git_tests {
             return;
         }
         write_git(
-            "/bin/kill -STOP $PPID; /bin/sleep 2.5; /bin/kill -CONT $PPID; \
+            "/bin/kill -STOP $PPID; /bin/sleep 4; /bin/kill -CONT $PPID; \
              /bin/sleep 0.3; echo answer",
         );
         let mut command = Command::new(fake().join("bin/git"));
