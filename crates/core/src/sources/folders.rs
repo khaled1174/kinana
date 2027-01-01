@@ -70,28 +70,16 @@ pub(super) fn download(
         url: url.into(),
     });
     match run(partial) {
-        Err(error)
-            if !matches!(
-                error.code.as_str(),
-                "CANCELLED" | "SOURCE_DOWNLOAD_TOO_LARGE"
-            ) =>
-        {
-            run(whole)
-        }
+        // Too large as well. Two answers may be larger than one, so this does
+        // not prove that the whole download is.
+        // This error stays the reason when no time is left to find out.
+        Err(error) if error.code == "SOURCE_DOWNLOAD_TOO_LARGE" => match run(whole) {
+            Err(late) if late.code == "SOURCE_FETCH_TIMEOUT" => Err(error),
+            finished => finished,
+        },
+        Err(error) if error.code != "CANCELLED" => run(whole),
         finished => finished,
     }
-}
-
-/// `git_command` for a step that must not use the network. In a partial
-/// repository Git downloads a missing file by itself when a command reads it;
-/// `GIT_NO_LAZY_FETCH` stops that, and a Git too old to know it (before 2.45)
-/// finds no transport it may use.
-fn offline(executable: &Path, checkout: &Path) -> Command {
-    let mut command = git_command(executable, checkout);
-    command
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["-c", "protocol.https.allow=never"]);
-    command
 }
 
 /// Ends the partial attempt; `download` never shows it.
@@ -113,9 +101,71 @@ fn within(folders: &BTreeSet<String>, path: &str) -> bool {
             .any(|(end, _)| folders.contains(&path[..end]))
 }
 
-/// One spelling for the names a disk that ignores case may take as the same.
-fn folded(path: &str) -> String {
-    path.to_uppercase().to_lowercase()
+/// One spelling for the names a disk that ignores case takes as the same.
+/// Lower case comes first for `ẞ`, which has no other upper case: it becomes
+/// `ß`, and that `ss`, as on APFS.
+fn folded(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
+}
+
+/// Whether a disk may take `name` for an ASCII one that is not written like
+/// it: a letter outside ASCII stays one, but signs such as U+037E (`;`) or
+/// U+1FEF (`` ` ``) are other spellings, and some are ignored.
+fn doubtful(name: &str) -> bool {
+    let name = folded(name);
+    !name.is_ascii() && !name.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
+/// The names of the chosen folders and their parents, by the folder they are
+/// in (`""` for the top).
+#[derive(Default)]
+struct Names<'a> {
+    exact: HashSet<&'a str>,
+    folded: HashMap<String, usize>,
+}
+
+fn names(folders: &BTreeSet<String>) -> HashMap<&str, Names<'_>> {
+    let mut levels = HashMap::<&str, Names<'_>>::new();
+    for folder in folders {
+        let mut start = 0;
+        for end in folder
+            .match_indices('/')
+            .map(|(end, _)| end)
+            .chain([folder.len()])
+        {
+            let level = levels.entry(&folder[..start.max(1) - 1]).or_default();
+            let name = &folder[start..end];
+            if level.exact.insert(name) {
+                *level.folded.entry(folded(name)).or_default() += 1;
+            }
+            start = end + 1;
+        }
+    }
+    levels
+}
+
+/// Whether a disk may write `entry` where a chosen folder or a parent of one
+/// goes, under another spelling or as something else than a folder. The disk
+/// then keeps the name, or the content, of the one written first.
+fn clashes(levels: &HashMap<&str, Names<'_>>, entry: &Entry<'_>) -> bool {
+    let mut start = 0;
+    while let Some(level) = levels.get(&entry.path[..start.max(1) - 1]) {
+        let end = entry.path[start..]
+            .find('/')
+            .map_or(entry.path.len(), |length| start + length);
+        let name = &entry.path[start..end];
+        if !level.exact.contains(name) {
+            return doubtful(name) || level.folded.contains_key(&folded(name));
+        }
+        if level.folded[&folded(name)] > 1 {
+            return true;
+        }
+        if end == entry.path.len() {
+            return entry.kind != "tree";
+        }
+        start = end + 1;
+    }
+    false
 }
 
 /// The needed folders, when a checkout of them alone writes what a whole
@@ -137,25 +187,16 @@ fn needed_folders(entries: &[Entry<'_>], needed: &Needed) -> Result<BTreeSet<Str
         .filter(|entry| entry.kind == "tree")
         .map(|entry| entry.path)
         .collect::<HashSet<_>>();
-    let spelled = folders
-        .iter()
-        .map(|folder| folded(folder))
-        .collect::<BTreeSet<_>>();
-    let parents = spelled
-        .iter()
-        .flat_map(|folder| folder.match_indices('/').map(|(end, _)| &folder[..end]))
-        .collect::<HashSet<_>>();
-    let clash = |entry: &Entry<'_>| {
-        let path = folded(entry.path);
-        (within(&spelled, &path) && !within(&folders, entry.path))
-            || (entry.kind != "tree" && parents.contains(path.as_str()))
-    };
+    let levels = names(&folders);
+    let mut written = HashSet::new();
     if folders.is_empty()
-        || spelled.len() != folders.len()
         || !folders
             .iter()
             .all(|folder| folder.is_ascii() && trees.contains(folder.as_str()))
-        || entries.iter().any(clash)
+        || entries.iter().any(|entry| {
+            clashes(&levels, entry)
+                || (within(&folders, entry.path) && !written.insert(folded(entry.path)))
+        })
     {
         return Err(unsuitable());
     }
@@ -212,7 +253,6 @@ pub(super) fn checkout(
                 "-t",
                 "-z",
                 "--full-tree",
-                "--format=%(objecttype) %(objectname) %(path)",
                 commit,
             ]),
             fetch,
@@ -220,24 +260,22 @@ pub(super) fn checkout(
             fetch
                 .limits
                 .files
-                .saturating_mul(MAX_MEMBER_PATH_BYTES)
+                .saturating_mul(MAX_MEMBER_PATH_BYTES + LISTED_FIELDS)
                 .max(OUTPUT_LIMIT),
         )?,
         "Could not list source files",
     )?;
-    let listing = String::from_utf8(listing.stdout).map_err(|_| unsuitable())?;
-    let entries = listing
-        .split_terminator('\0')
+    let text = |bytes| std::str::from_utf8(bytes).map_err(|_| unsuitable());
+    let entries = listed(&listing.stdout)
         .map(|entry| {
-            let mut fields = entry.splitn(3, ' ');
-            Some(Entry {
-                kind: fields.next()?,
-                object: fields.next()?,
-                path: fields.next()?,
+            let entry = entry?;
+            Ok(Entry {
+                kind: text(entry.kind)?,
+                object: text(entry.object)?,
+                path: text(entry.path)?,
             })
         })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(unsuitable)?;
+        .collect::<Result<Vec<_>>>()?;
     let mut known = downloaded(executable, checkout, fetch)?;
     let files = |entry: &&Entry<'_>| entry.kind == "blob";
     if entries
@@ -372,6 +410,97 @@ impl Fetch<'_> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_spelling_of_a_chosen_folder_is_a_clash() {
+        let folders = ["skills/class", "skills/a;b`c", "skills/deep/x/y"]
+            .map(String::from)
+            .into();
+        let levels = names(&folders);
+        let clash = |kind, path| {
+            let object = "";
+            clashes(&levels, &Entry { kind, object, path })
+        };
+        for path in [
+            "Skills",
+            "Skills/readme.md",
+            "skills/CLASS/extra.md",
+            "skills/cla\u{df}/extra.md",
+            "skills/cla\u{1e9e}/extra.md",
+            "s\u{212a}ills/extra.md",
+            "\u{17f}kills/extra.md",
+            "skills/a\u{37e}b`c/extra.md",
+            "skills/a;b\u{1fef}c/extra.md",
+            "skills/cl\u{200d}ass/extra.md",
+            "skills/deep/X",
+        ] {
+            assert!(clash("tree", path), "{path}");
+        }
+        for path in ["skills", "skills/class", "skills/deep"] {
+            assert!(!clash("tree", path), "{path}");
+            assert!(clash("blob", path), "{path}");
+            assert!(clash("commit", path), "{path}");
+        }
+        for path in [
+            "docs/Skills/class",
+            "skills/other/CLASS",
+            "skills/class/CLASS",
+            "skills/\u{645}\u{647}\u{627}\u{631}\u{629}/SKILL.md",
+            "skills/clas\u{e9}",
+        ] {
+            assert!(!clash("blob", path), "{path}");
+        }
+        // Two chosen folders the disk may take as one.
+        let folders = ["skills/demo", "skills/Demo"].map(String::from).into();
+        let (kind, object) = ("tree", "");
+        let path = "skills/demo";
+        assert!(clashes(&names(&folders), &Entry { kind, object, path }));
+    }
+
+    #[test]
+    fn too_large_stays_the_reason_when_the_time_is_up() {
+        let control = crate::import::ImportControl::default();
+        let large = "SOURCE_DOWNLOAD_TOO_LARGE";
+        for (last, expected) in [
+            ("SOURCE_FETCH_TIMEOUT", large),
+            ("SOURCE_PATH_TOO_DEEP", "SOURCE_PATH_TOO_DEEP"),
+        ] {
+            let runs = Cell::new(0);
+            let needed = Needed::Skills;
+            let result = download(&control, FetchLimits::default(), "", needed, &|_| {
+                runs.set(runs.get() + 1);
+                Err(Error::new(if runs.get() < 3 { large } else { last }, ""))
+            });
+            assert_eq!(result.err().unwrap().code, expected);
+            assert_eq!(runs.get(), 3);
+        }
+    }
+
+    /// Each attempt ends by the time the first would have.
+    #[test]
+    fn all_attempts_share_one_time_limit() {
+        let control = crate::import::ImportControl::default();
+        let limits = FetchLimits {
+            time: Duration::from_secs(60),
+            ..FetchLimits::default()
+        };
+        let ends = std::cell::RefCell::new(Vec::new());
+        let codes = Cell::new(["SOURCE_DOWNLOAD_TOO_LARGE", "SOURCE_GIT_ERROR", "LAST"].iter());
+        let result = download(&control, limits, "", Needed::Skills, &|fetch| {
+            ends.borrow_mut().push(fetch.deadline.get());
+            std::thread::sleep(Duration::from_millis(300));
+            let mut left = codes.take();
+            let code = left.next().unwrap();
+            codes.set(left);
+            Err(Error::new(code, ""))
+        });
+        assert_eq!(result.err().unwrap().code, "LAST");
+        let ends = ends.into_inner();
+        assert_eq!(ends.len(), 3);
+        // Less than the shortest wait between two attempts.
+        let latest = ends[0] + Duration::from_millis(200);
+        assert!(ends.iter().all(|end| *end <= latest), "{ends:?}");
+    }
 
     /// Git reads a missing file by downloading it; an offline step must not,
     /// with a Git that knows `GIT_NO_LAZY_FETCH` or one that does not.

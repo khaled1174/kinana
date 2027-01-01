@@ -918,7 +918,7 @@ fn listing_too_long(executable: &Path, checkout: &Path, commit: &str, fetch: &Fe
         .saturating_mul(8)
         .max(OUTPUT_LIMIT);
     let output = controlled_output_bounded(
-        git_command(executable, checkout).args([
+        offline(executable, checkout).args([
             "ls-tree",
             "-r",
             "-t",
@@ -962,23 +962,23 @@ fn listing_too_long(executable: &Path, checkout: &Path, commit: &str, fetch: &Fe
 /// have at most 64 parts and 1024 bytes (sec1-3, 0.11 review; «قراءة
 /// المنفّذ، تنتظر المالك»).
 fn check_tree(executable: &Path, checkout: &Path, commit: &str, fetch: &Fetch<'_>) -> Result<()> {
-    // An entry takes at most its path, a type, a size and three separators,
-    // so a listing longer than this names more entries than the limit or a
-    // path longer than the ZIP allows.
+    // An entry takes at most its path and `LISTED_FIELDS`, so a listing longer
+    // than this names more entries than the limit or a path longer than the
+    // ZIP allows.
     let listing_limit = fetch
         .limits
         .files
         .saturating_add(1)
-        .saturating_mul(MAX_MEMBER_PATH_BYTES + 32)
+        .saturating_mul(MAX_MEMBER_PATH_BYTES + LISTED_FIELDS)
         .max(OUTPUT_LIMIT);
     let output = controlled_output_bounded(
-        git_command(executable, checkout).args([
+        offline(executable, checkout).args([
             "ls-tree",
             "-r",
             "-t",
             "-z",
             "--full-tree",
-            "--format=%(objecttype) %(objectsize) %(path)",
+            "-l",
             commit,
         ]),
         fetch,
@@ -995,16 +995,10 @@ fn check_tree(executable: &Path, checkout: &Path, commit: &str, fetch: &Fetch<'_
     let output = successful(output, "Could not list source files")?;
     let mut entries = 0_usize;
     let mut bytes = 0_u64;
-    for entry in output.stdout.split(|byte| *byte == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let unreadable = || Error::new("SOURCE_GIT_ERROR", "Git listed an unreadable entry");
-        let mut fields = entry.splitn(3, |byte| *byte == b' ');
-        let (Some(kind), Some(size), Some(path)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(unreadable());
-        };
+    for entry in listed(&output.stdout) {
+        let Listed {
+            kind, size, path, ..
+        } = entry?;
         // The depth and length of the path's bytes, as a ZIP member's name.
         if path.len() > MAX_MEMBER_PATH_BYTES
             || path.split(|byte| *byte == b'/').count() > MAX_MEMBER_DEPTH
@@ -1089,7 +1083,7 @@ fn checkout_commit(
     check_tree(executable, checkout, commit, fetch)?;
     successful(
         controlled_output(
-            git_command(executable, checkout)
+            offline(executable, checkout)
                 .args(["checkout", "--quiet", "--force", "--detach", commit, "--"]),
             fetch,
             Watch::Checkout(checkout),
@@ -1971,6 +1965,56 @@ fn git_command(executable: &Path, directory: &Path) -> Command {
     command
 }
 
+/// `git_command` for a step that must not use the network: everything but the
+/// downloads, which are watched. After a download that left files out, Git
+/// fetches a missing object by itself when a command needs it.
+/// `GIT_NO_LAZY_FETCH` stops that, and a Git too old to know it (before 2.45)
+/// finds no transport it may use: `protocol.allow` is `never` and this undoes
+/// the exception for https. Unlike `GIT_ALLOW_PROTOCOL`, that leaves no
+/// protocol name a remote could have. The repository's own configuration
+/// could name one, but Git and Kinana alone write it here.
+fn offline(executable: &Path, checkout: &Path) -> Command {
+    let mut command = git_command(executable, checkout);
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["-c", "protocol.https.allow=never"]);
+    command
+}
+
+/// The room one entry of `git ls-tree -z -l` takes beside its path.
+const LISTED_FIELDS: usize = 128;
+
+/// An entry of `git ls-tree -z`, with `-l` or not. Its `--format` would quote
+/// unusual names even with `-z`; this form gives the bytes of the path.
+struct Listed<'a> {
+    kind: &'a [u8],
+    object: &'a [u8],
+    /// `-` for all but files, and empty without `-l`.
+    size: &'a [u8],
+    path: &'a [u8],
+}
+
+fn listed(output: &[u8]) -> impl Iterator<Item = Result<Listed<'_>>> {
+    output
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let unreadable = || Error::new("SOURCE_GIT_ERROR", "Git listed an unreadable entry");
+            let tab = entry.iter().position(|byte| *byte == b'\t');
+            let (fields, path) = entry.split_at(tab.ok_or_else(unreadable)?);
+            let mut fields = fields
+                .split(|byte| *byte == b' ')
+                .filter(|field| !field.is_empty())
+                .skip(1);
+            Ok(Listed {
+                kind: fields.next().ok_or_else(unreadable)?,
+                object: fields.next().ok_or_else(unreadable)?,
+                size: fields.next().unwrap_or_default(),
+                path: &path[1..],
+            })
+        })
+}
+
 fn successful(output: Output, operation: &str) -> Result<Output> {
     if output.status.success() {
         return Ok(output);
@@ -2070,7 +2114,7 @@ fn download_github(
     crate::hash::checked_absolute_path(&checkout)?;
     let output = successful(
         controlled_output(
-            git_command(&executable, &checkout).args(["rev-parse", "--verify", "HEAD"]),
+            offline(&executable, &checkout).args(["rev-parse", "--verify", "HEAD"]),
             &fetch,
             Watch::Nothing,
         )?,
@@ -2086,7 +2130,7 @@ fn download_github(
     let tracking_kind = if source.branch.is_none() {
         "default"
     } else if controlled_output(
-        git_command(&executable, &checkout).args(["symbolic-ref", "-q", "HEAD"]),
+        offline(&executable, &checkout).args(["symbolic-ref", "-q", "HEAD"]),
         &fetch,
         Watch::Nothing,
     )?
@@ -2427,11 +2471,7 @@ fn download_github_ref(
     )?;
     let output = successful(
         controlled_output(
-            git_command(&executable, &checkout).args([
-                "rev-parse",
-                "--verify",
-                "FETCH_HEAD^{commit}",
-            ]),
+            offline(&executable, &checkout).args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]),
             fetch,
             Watch::Nothing,
         )?,

@@ -38,7 +38,17 @@ for argument do
     --no-write-fetch-head) operation=files ;;
   esac
 done
-[ -n "$operation" ] || exec "$KINANA_FAKE_REAL_GIT" "$@"
+if [ -z "$operation" ]; then
+  # In a repository with files left out, only the downloads may use the
+  # network, whether or not Git knows GIT_NO_LAZY_FETCH.
+  if grep -qs promisor .git/config; then
+    case "${GIT_NO_LAZY_FETCH-} $*" in
+      "1 "*protocol.https.allow=always*protocol.https.allow=never*) ;;
+      *) echo "online $*" >> "$root/operations" ;;
+    esac
+  fi
+  exec "$KINANA_FAKE_REAL_GIT" "$@"
+fi
 if [ "$operation" != question ]; then echo "$operation" >> "$root/operations"; fi
 last=
 count=$#
@@ -59,6 +69,14 @@ case "$operation-$mode" in
     if [ "$(wc -l < "$root/operations")" -eq 1 ]; then
       head -c 2097152 /dev/zero > arrived; exec /bin/sleep 60
     fi ;;
+  partial-sends-tag)
+    # The annotated tag that was asked for, and nothing it points at.
+    "$KINANA_FAKE_REAL_GIT" "$@"
+    tag=$("$KINANA_FAKE_REAL_GIT" rev-parse FETCH_HEAD)
+    "$KINANA_FAKE_REAL_GIT" cat-file tag "$tag" > "$root/tag"
+    rm -rf .git/objects/pack/*
+    "$KINANA_FAKE_REAL_GIT" hash-object -t tag -w "$root/tag" > /dev/null
+    exit 0 ;;
   partial-stalls-early) exec /bin/sleep 60 ;;
   partial-moves|files-moves)
     # The branch moves before each of the two requests.
@@ -78,9 +96,12 @@ case "$operation-$mode" in
   files-stalls) echo $$ > "$root/pid.tmp"; mv "$root/pid.tmp" "$root/pid"; exec /bin/sleep 60 ;;
 esac
 if [ "$operation" = whole ]; then
-  # Slower than one look at its size, so a large download is seen running.
   "$KINANA_FAKE_REAL_GIT" "$@" || exit $?
-  exec /bin/sleep 0.5
+  # The first download of a large repository runs until it is stopped, so
+  # that it is seen running however busy the machine is.
+  if [ "$mode" != outdated ] && [ "$(wc -l < "$root/operations")" -eq 1 ] &&
+    [ "$(du -sk . | cut -f1)" -gt 4096 ]; then exec /bin/sleep 60; fi
+  exit 0
 fi
 exec "$KINANA_FAKE_REAL_GIT" "$@"
 "#;
@@ -536,10 +557,10 @@ fn the_download_limit_counts_what_is_downloaded() -> Result<()> {
             assert_eq!(f.operations()?, ["whole", "partial", "files"]);
             let big = format!("{URL}/tree/main/skills/big");
             assert_eq!(code(f.prepare(&big, limits)), "SOURCE_DOWNLOAD_TOO_LARGE");
-            assert_eq!(f.operations()?, ["whole", "partial", "files"]);
+            assert_eq!(f.operations()?, ["whole", "partial", "files", "whole"]);
             f.mode("ignores-filter")?;
             assert_eq!(code(f.prepare(&demo, limits)), "SOURCE_DOWNLOAD_TOO_LARGE");
-            assert_eq!(f.operations()?, ["whole", "partial"]);
+            assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
             f.assert_no_scratch()
         },
     )
@@ -598,6 +619,14 @@ fn what_a_whole_download_refuses_is_still_refused() -> Result<()> {
                 ("case", "100644", "Skills/Demo/extra.md"),
                 ("alias", "120000", "alias"),
                 ("caselink", "120000", "Skills"),
+                ("topcase", "100644", "Skills/readme.md"),
+                ("inner", "100644", "skills/demo/IDENT.txt"),
+                ("deep", "100644", &format!("{}f", "d/".repeat(70))),
+                (
+                    "long",
+                    "100644",
+                    &format!("{}f", format!("{}/", "d".repeat(200)).repeat(6)),
+                ),
             ] {
                 git(&repo, &["read-tree", "main"])?;
                 if branch == "dotgit" {
@@ -643,6 +672,11 @@ fn what_a_whole_download_refuses_is_still_refused() -> Result<()> {
                 "case/skills/demo",
                 "alias/alias",
                 "caselink/skills/demo",
+                "topcase",
+                "topcase/skills/demo",
+                "inner/skills/demo",
+                "deep/skills/demo",
+                "long/skills/demo",
                 "main/skills/missing",
                 "main/docs/large.bin",
                 "main/Skills/demo",
@@ -725,7 +759,9 @@ fn an_import_and_an_update_leave_no_partial_repository_in_the_vault() -> Result<
             assert_eq!(f.operations()?, ["whole", "partial", "files"]);
             assert!(vault.join("skills/demo/new.md").is_file());
             // `outdated` downloads everything or nothing, never folders.
+            f.mode("outdated")?;
             assert!(source_updates::outdated(&vault_of(f), None)?.complete);
+            f.mode("")?;
             assert!(f.operations()?.iter().all(|download| download == "whole"));
 
             // A folder the source no longer has: the error of a whole download.
@@ -739,6 +775,122 @@ fn an_import_and_an_update_leave_no_partial_repository_in_the_vault() -> Result<
             assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
             assert_ne!(whole, "updated");
             assert_eq!(folder, whole);
+            Ok(())
+        },
+    )
+}
+
+/// Names Git would quote: the skills and files a whole download gives.
+#[test]
+fn unusual_names_give_what_a_whole_download_gives() -> Result<()> {
+    const NAMES: [(&str, &str); 5] = [
+        ("arabic", "مهارة"),
+        ("quote", "a\"b"),
+        ("backslash", "a\\b"),
+        ("newline", "a\nb"),
+        ("glob", "*"),
+    ];
+    with_fake_git(
+        "unusual_names_give_what_a_whole_download_gives",
+        |root| {
+            repository(root, LARGE)?;
+            let repo = root.join("repo");
+            let file = git(&repo, &["rev-parse", "HEAD:skills/demo/SKILL.md"])?;
+            let large = git(&repo, &["rev-parse", "HEAD:docs/large.bin"])?;
+            write(root, "other", "Another file\n")?;
+            let other = root.join("other");
+            let other = git(&repo, &["hash-object", "-w", &other.to_string_lossy()])?;
+            for (branch, name) in NAMES {
+                git(&repo, &["read-tree", "main"])?;
+                for entry in [
+                    format!("100644,{file},skills/{name}/SKILL.md"),
+                    // A file with such a name in a folder with a plain one.
+                    format!("100644,{other},skills/demo/{name}.md"),
+                    // No skill, and not downloaded; the pattern `*` takes it.
+                    format!("100644,{large},skills/x/data.md"),
+                ] {
+                    git(&repo, &["update-index", "--add", "--cacheinfo", &entry])?;
+                }
+                let top = git(&repo, &["write-tree"])?;
+                let commit = git(&repo, &["commit-tree", &top, "-m", branch])?;
+                git(&repo, &["branch", branch, &commit])?;
+            }
+            Ok(())
+        },
+        |f| {
+            for (branch, name) in NAMES {
+                let part = ["whole", "partial", "files"];
+                let input = format!("{URL}/tree/{branch}");
+                let whole = f.whole(&input)?;
+                let prepared = f.prepare(&input, FetchLimits::default())?;
+                // Only ASCII folders are chosen; any other needs everything.
+                let everything = ["whole", "partial", "whole"];
+                let expected = if name.is_ascii() { part } else { everything };
+                assert_eq!(f.operations()?, expected, "{branch}");
+                let file = Path::new("skills").join(name).join("SKILL.md");
+                assert!(prepared.root.join(file).is_file(), "{branch}");
+                for folder in [name, "demo", "second [a]*"] {
+                    let folder = Path::new("skills").join(folder);
+                    assert_eq!(
+                        tree(&prepared.root.join(&folder))?,
+                        tree(&whole.root.join(&folder))?,
+                        "{branch}"
+                    );
+                }
+                let input = format!("{input}/skills/demo");
+                let whole = f.whole(&input)?;
+                let prepared = f.prepare(&input, FetchLimits::default())?;
+                assert_eq!(f.operations()?, part, "{branch}");
+                let written = tree(&prepared.root)?;
+                assert_eq!(written, tree(&whole.root)?, "{branch}");
+                assert!(written.contains_key(Path::new(&format!("{name}.md"))));
+            }
+            f.assert_no_scratch()
+        },
+    )
+}
+
+/// Git would download the commit by itself, without a limit.
+#[test]
+fn a_tag_without_its_commit_ends_in_the_whole_download() -> Result<()> {
+    with_fake_git(
+        "a_tag_without_its_commit_ends_in_the_whole_download",
+        |root| {
+            repository(root, LARGE)?;
+            let repo = root.join("repo");
+            git(&repo, &["tag", "-a", "v1", "-m", "v1", "main"]).map(drop)
+        },
+        |f| {
+            f.mode("sends-tag")?;
+            let tag = git(&f.root.join("repo"), &["rev-parse", "refs/tags/v1"])?;
+            let input = format!("{URL}/tree/{tag}/skills/demo");
+            let prepared = f.prepare(&input, FetchLimits::default())?;
+            assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
+            let whole = f.whole(&input)?;
+            assert_eq!(tree(&prepared.root)?, tree(&whole.root)?);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn more_files_than_a_command_line_holds_need_the_whole_download() -> Result<()> {
+    with_fake_git(
+        "more_files_than_a_command_line_holds_need_the_whole_download",
+        |root| {
+            repository(root, LARGE)?;
+            let repo = root.join("repo");
+            for file in 0..5_001 {
+                write(&repo, &format!("skills/demo/many/{file}"), file.to_string())?;
+            }
+            git(&repo, &["add", "skills/demo/many"])?;
+            commit(&repo).map(drop)
+        },
+        |f| {
+            let input = format!("{URL}/tree/main/skills/demo");
+            let prepared = f.prepare(&input, FetchLimits::default())?;
+            assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
+            assert!(prepared.root.join("many/5000").is_file());
             Ok(())
         },
     )
