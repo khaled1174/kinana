@@ -48,6 +48,17 @@ pub(crate) fn reject_source_executable(root: &Path, source_roots: &[PathBuf]) ->
     Ok(())
 }
 
+/// The one protocol Git may use, and none has this name. Git would start
+/// `git remote-<name>` for it, so the name must fit no program: with its
+/// prefix it is longer than a file name can be, and `_` cannot be in the name
+/// of an alias (`help.autocorrect=0` keeps Git from taking a similar one).
+/// An ordinary word or an empty list could be defined by the vault. Git 2.54
+/// and later accept any alias name in a second form; there
+/// `GIT_NO_LAZY_FETCH` is what stops the fetch.
+fn no_protocol() -> String {
+    "_".repeat(255)
+}
+
 fn command_with(git: &Path, root: &Path) -> Command {
     // A relative PATH entry such as '.' could otherwise execute an imported
     // file named git merely because the caller's cwd is inside a skill. An
@@ -71,6 +82,11 @@ fn command_with(git: &Path, root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
+        // A partial clone would ask its own remote for what it lacks, through
+        // the programs its configuration names, and write it into the vault.
+        // Git before 2.45 knows only the second one.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", no_protocol())
         .stdin(Stdio::null());
     crate::executables::set_child_locale(&mut command);
     for setting in [
@@ -86,6 +102,9 @@ fn command_with(git: &Path, root: &Path) -> Command {
         "core.pager=cat".into(),
         "commit.gpgSign=false".into(),
         "tag.gpgSign=false".into(),
+        // `git log` would start the configured signature program.
+        "log.showSignature=false".into(),
+        "help.autocorrect=0".into(),
         "gc.auto=0".into(),
         "maintenance.auto=false".into(),
         "submodule.recurse=false".into(),
@@ -183,6 +202,9 @@ struct Repository {
     git: PathBuf,
     name: String,
     email: String,
+    /// Hooks the vault's own configuration defines; Git runs these even with
+    /// `core.hooksPath` turned off.
+    hooks: BTreeSet<String>,
 }
 
 impl Repository {
@@ -229,10 +251,18 @@ impl Repository {
         )?)?;
         let mut name = "Kinana".to_string();
         let mut email = "kinana@localhost".to_string();
+        let mut hooks = BTreeSet::new();
         for entry in config.stdout.split(|byte| *byte == 0) {
             let entry = std::str::from_utf8(entry)
                 .map_err(|_| unsafe_repository("Vault Git configuration must be valid Unicode"))?;
             let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+            // `hook.<name>.<setting>`: the name keeps its case and may have dots.
+            if let Some((hook, _)) = key
+                .strip_prefix("hook.")
+                .and_then(|rest| rest.rsplit_once('.'))
+            {
+                hooks.insert(hook.to_string());
+            }
             let key = key.to_ascii_lowercase();
             if key == "include.path"
                 || key.starts_with("includeif.")
@@ -273,6 +303,7 @@ impl Repository {
             git: git_executable,
             name,
             email,
+            hooks,
         };
         checked(started(
             repository
@@ -283,13 +314,29 @@ impl Repository {
     }
 
     fn command(&self) -> Command {
-        let mut command = command_with(&self.git, &self.root);
+        self.command_in(&self.root)
+    }
+
+    /// Git on the vault's repository with `worktree` as its files.
+    fn command_in(&self, worktree: &Path) -> Command {
+        let mut command = command_with(&self.git, worktree);
+        // Each configured hook is turned off by its name: Git before 2.55 has
+        // no wider switch. Not with `-c`, which ends the key at the first `=`.
+        command.env("GIT_CONFIG_COUNT", self.hooks.len().to_string());
+        for (index, hook) in self.hooks.iter().enumerate() {
+            command
+                .env(
+                    format!("GIT_CONFIG_KEY_{index}"),
+                    format!("hook.{hook}.enabled"),
+                )
+                .env(format!("GIT_CONFIG_VALUE_{index}"), "false");
+        }
         // Pin both paths; a vault operation must not discover an enclosing repo.
         command
             .arg("--git-dir")
             .arg(self.root.join(".git"))
             .arg("--work-tree")
-            .arg(&self.root);
+            .arg(worktree);
         command
     }
 
@@ -867,7 +914,8 @@ pub fn undo_expecting(root: &Path, dry_run: bool, expected: Option<&str>) -> Res
             .args([
                 "diff-tree",
                 "--no-commit-id",
-                "--name-only",
+                "--raw",
+                "--no-abbrev",
                 "--no-renames",
                 "-r",
                 "-z",
@@ -876,12 +924,37 @@ pub fn undo_expecting(root: &Path, dry_run: bool, expected: Option<&str>) -> Res
             ])
             .output()?,
     )?;
-    let changed_paths = nul_paths(&changed.stdout)?;
+    let changes = raw_changes(&changed.stdout)?;
+    let changed_paths: Vec<_> = changes.iter().map(|(_, path)| *path).collect();
     if changed_paths.iter().any(|path| !is_managed(path)) {
         return Err(Error::decision(
             "UNDO_UNMANAGED_COMMIT",
             "The latest commit changes files outside Kinana's managed paths",
         ));
+    }
+    // Git changes files, or even commits the revert, before it finds that a
+    // version is not in the vault, as in a partial clone.
+    let versions = changes
+        .iter()
+        .flat_map(|(change, _)| {
+            // The old and the new mode, then the old and the new blob.
+            let fields: Vec<_> = change.split(' ').collect();
+            [(0, 2), (1, 3)].map(|(mode, blob)| Some((*fields.get(mode)?, *fields.get(blob)?)))
+        })
+        .flatten()
+        .filter(|(mode, _)| !matches!(*mode, "000000" | "160000"))
+        .map(|(_, blob)| format!("{blob}\n"))
+        .collect::<String>();
+    let present = checked(output_unless(
+        repository.command().args(["cat-file", "--batch-check"]),
+        versions,
+        &|| Ok(()),
+    )?)?;
+    if String::from_utf8_lossy(&present.stdout)
+        .lines()
+        .any(|line| line.ends_with(" missing"))
+    {
+        return Err(unsafe_repository("The vault's Git history is incomplete"));
     }
     let resulting_commit = if dry_run {
         None
@@ -1088,12 +1161,8 @@ pub(crate) fn prepare_repair(
     }
     let repository = Repository::open(root)?;
     repository.install_attribute_guard()?;
-    let mut command = command_with(&repository.git, worktree);
+    let mut command = repository.command_in(worktree);
     command
-        .arg("--git-dir")
-        .arg(repository.root.join(".git"))
-        .arg("--work-tree")
-        .arg(worktree)
         .env("GIT_INDEX_FILE", index)
         .arg("--literal-pathspecs")
         .arg("restore")
@@ -1183,6 +1252,8 @@ pub(crate) fn history_records_locations(root: &Path) -> Result<bool> {
             [_, "blob", size] => size
                 .parse::<usize>()
                 .map_err(|_| Error::new("GIT_ERROR", "Invalid Git object size"))?,
+            // A version that is not in the vault may have recorded one.
+            [_, "missing"] => return Ok(true),
             _ => continue,
         };
         let bytes = rest
@@ -1426,6 +1497,10 @@ fn read_approval_times(repository: Repository, only: Option<&str>) -> Result<App
                 size.parse::<usize>()
                     .map_err(|_| Error::new("GIT_ERROR", "Invalid Git object size"))?,
             ),
+            // Without it an automatic approval would pass for a manual one.
+            [_, "missing"] => {
+                return Err(unsafe_repository("The vault's Git history is incomplete"));
+            }
             _ => continue,
         };
         let bytes = rest
@@ -1692,13 +1767,7 @@ pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Im
     }
     let git = |args: &[&str], input: String| {
         checked(output_unless(
-            // A partial clone would ask its own remote for what it lacks and
-            // write it into the vault. Older Git knows only the second one.
-            repository
-                .command()
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .env("GIT_ALLOW_PROTOCOL", "none")
-                .args(args),
+            repository.command().args(args),
             input,
             check,
         )?)
@@ -1723,6 +1792,8 @@ pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Im
         "--root",
         // The vault's attributes make every file binary, which `-G` skips.
         "--text",
+        // `-G` would search what a configured converter makes of a file.
+        "--no-textconv",
     ];
     let mut every = log.to_vec();
     every.extend(["-m", "HEAD", "--", ":(top,literal)skills"]);
@@ -2290,6 +2361,9 @@ pub(crate) fn configure_remote(root: &Path, url: &str) -> Result<()> {
 }
 
 #[cfg(all(test, unix))]
+mod settings_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -2331,7 +2405,7 @@ mod tests {
     fn git(root: &Path, arguments: &[&str]) {
         let output = command_with(&crate::executables::git(&[]).unwrap(), root)
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(["-c", "protocol.file.allow=always"])
+            .env("GIT_ALLOW_PROTOCOL", "file")
             .args(arguments)
             .output()
             .unwrap();
