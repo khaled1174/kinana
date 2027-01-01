@@ -21,6 +21,7 @@
 //! MIT License; see THIRD_PARTY_NOTICES.md. Only the shapes are reused; the
 //! matchers below are written here without a regular-expression dependency.
 use super::*;
+use std::borrow::Cow;
 
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -154,29 +155,27 @@ const FORMATS: &[Format] = &[
     format("rk_prod_", is_alnum, (10, 99), true, 2.0),
 ];
 
-fn table_format_at(b: &[u8], i: usize) -> bool {
-    FORMATS.iter().any(|f| {
-        if !starts_with_at(b, i, f.prefix) {
-            return false;
-        }
-        let start = i + f.prefix.len();
-        // One byte past the maximum tells a longer body from an exact one.
-        let body = run(b, start, f.body, f.max + 1);
-        if body < f.min {
-            return false;
-        }
-        let end = start + body.min(f.max);
-        if f.end_boundary && body > f.max {
-            return false;
-        }
-        if f.end_boundary && f.suffix.is_empty() && b.get(end).is_some_and(|&c| is_word(c)) {
-            return false;
-        }
-        if !f.suffix.is_empty() && !b[..end].ends_with(f.suffix.as_bytes()) {
-            return false;
-        }
-        entropy(&b[i..end]) >= f.entropy
-    })
+fn format_at(f: &Format, b: &[u8], i: usize) -> bool {
+    if !starts_with_at(b, i, f.prefix) {
+        return false;
+    }
+    let start = i + f.prefix.len();
+    // One byte past the maximum tells a longer body from an exact one.
+    let body = run(b, start, f.body, f.max + 1);
+    if body < f.min {
+        return false;
+    }
+    let end = start + body.min(f.max);
+    if f.end_boundary && body > f.max {
+        return false;
+    }
+    if f.end_boundary && f.suffix.is_empty() && b.get(end).is_some_and(|&c| is_word(c)) {
+        return false;
+    }
+    if !f.suffix.is_empty() && !b[..end].ends_with(f.suffix.as_bytes()) {
+        return false;
+    }
+    entropy(&b[i..end]) >= f.entropy
 }
 
 /// [npm-access-token]: case-insensitive prefix, 36 lowercase letters or digits.
@@ -233,11 +232,34 @@ fn openai_at(b: &[u8], i: usize) -> bool {
     token.len() >= 43 && token.windows(8).any(|w| w == b"T3BlbkFJ") && entropy(token) >= 3.0
 }
 
+/// The shapes that are not in `FORMATS`, by how each starts.
+type Shape = (&'static str, fn(&[u8], usize) -> bool);
+const SHAPES: [Shape; 3] = [("npm_", npm_at), ("xox", slack_at), ("sk-", openai_at)];
+
 pub(super) fn known_token_format(text: &str) -> bool {
+    static STARTS: Starts = {
+        let mut prefixes = [""; FORMATS.len() + SHAPES.len()];
+        let mut i = 0;
+        while i < prefixes.len() {
+            prefixes[i] = if i < FORMATS.len() {
+                FORMATS[i].prefix
+            } else {
+                SHAPES[i - FORMATS.len()].0
+            };
+            i += 1;
+        }
+        // In any case, for `npm_`; each shape compares its own.
+        Starts::of(&prefixes, true)
+    };
     let b = text.as_bytes();
     (0..b.len()).any(|i| {
-        (i == 0 || !is_word(b[i - 1]))
-            && (table_format_at(b, i) || npm_at(b, i) || slack_at(b, i) || openai_at(b, i))
+        STARTS.at(b, i).any(|shape| {
+            (i == 0 || !is_word(b[i - 1]))
+                && match FORMATS.get(shape) {
+                    Some(format) => format_at(format, b, i),
+                    None => SHAPES[shape - FORMATS.len()].1(b, i),
+                }
+        })
     })
 }
 
@@ -255,8 +277,11 @@ fn boundary(text: &str, index: usize) -> usize {
 /// characters (line breaks, JSON `\n`, `\r`, `\t` and `\/` escapes and
 /// `Proc-Type:`/`DEK-Info:` header lines allowed), or at least 64 characters
 /// and an end marker further on. Linear in the text length.
-pub(super) fn private_key_block(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+pub(super) fn private_key_block(text: &Text) -> bool {
+    let lower = text.lower();
+    if !lower.contains("-----begin") {
+        return false;
+    }
     let last_end = ["key-----", "key block-----"]
         .iter()
         .filter_map(|marker| lower.rfind(marker))
@@ -266,7 +291,7 @@ pub(super) fn private_key_block(text: &str) -> bool {
     while let Some(found) = lower[from..].find("-----begin") {
         let start = from + found;
         from = start + "-----begin".len();
-        let window = &lower[start..boundary(&lower, start + 140)];
+        let window = &lower[start..boundary(lower, start + 140)];
         let Some(label) = window.find("private key") else {
             continue;
         };
@@ -314,12 +339,12 @@ pub(super) fn private_key_block(text: &str) -> bool {
 }
 
 /// A private-key header without a body, as in documentation.
-pub(super) fn private_key_header(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+pub(super) fn private_key_header(text: &Text) -> bool {
+    let lower = text.lower();
     lower.contains("-----begin") && lower.contains("private key")
 }
 
-const SECRET_NAMES: &[&str] = &[
+static SECRET_NAMES: Needles<13> = Needles::new([
     "api_key",
     "apikey",
     "api-key",
@@ -333,7 +358,7 @@ const SECRET_NAMES: &[&str] = &[
     "accesskey",
     "credential",
     "auth",
-];
+]);
 const PLACEHOLDERS: &[&str] = &[
     "example",
     "your",
@@ -347,8 +372,7 @@ const PLACEHOLDERS: &[&str] = &[
 ];
 
 fn secret_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SECRET_NAMES.iter().any(|key| lower.contains(key))
+    SECRET_NAMES.found_in(&name.to_ascii_lowercase())
 }
 
 fn is_name_byte(b: u8) -> bool {
@@ -369,20 +393,21 @@ pub(super) fn secret_assignment(text: &str) -> bool {
         let name = &text[i..i + len];
         let mut j = i + len;
         i += len;
-        if !secret_name(name) {
-            continue;
-        }
         while j < b.len() && matches!(b[j], b' ' | b'\t' | b'"' | b'\'' | b'`' | b']') {
             j += 1;
         }
-        let rest = &text[j..];
-        let Some(separator) = ["=>", ":=", "?=", "=", ":"]
-            .iter()
-            .find(|s| rest.starts_with(**s) && !rest.starts_with("=="))
-        else {
-            continue;
+        // `=>`, `:=`, `?=`, `=` or `:`, and not `==`.
+        let separator = match (b.get(j), b.get(j + 1)) {
+            (Some(b'='), Some(b'=')) => continue,
+            (Some(b'='), Some(b'>')) | (Some(b':' | b'?'), Some(b'=')) => 2,
+            (Some(b'=' | b':'), _) => 1,
+            _ => continue,
         };
-        j += separator.len();
+        // Read after the separator: most names are followed by none.
+        if !secret_name(name) {
+            continue;
+        }
+        j += separator;
         while j < b.len() && matches!(b[j], b' ' | b'\t' | b'"' | b'\'' | b'`') {
             j += 1;
         }
@@ -424,28 +449,26 @@ fn ssh_folder(normal: &str) -> bool {
 
 /// Named credential files: reading one is the step before exfiltration.
 fn credential_file(normal: &str) -> bool {
-    ssh_folder(normal)
-        || [
-            ".ssh/",
-            ".ssh\\",
-            "id_rsa",
-            "id_ed25519",
-            "id_ecdsa",
-            ".aws/credentials",
-            ".aws\\credentials",
-            ".aws/config",
-            ".netrc",
-            ".git-credentials",
-        ]
-        .iter()
-        .any(|needle| normal.contains(needle))
+    static FILES: Needles<10> = Needles::new([
+        ".ssh/",
+        ".ssh\\",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        ".aws/credentials",
+        ".aws\\credentials",
+        ".aws/config",
+        ".netrc",
+        ".git-credentials",
+    ]);
+    ssh_folder(normal) || FILES.found_in(normal)
 }
 
-pub(super) fn strong_secret_form(text: &str) -> bool {
-    known_token_format(text)
+pub(super) fn strong_secret_form(text: &Text) -> bool {
+    known_token_format(text.raw)
         || private_key_block(text)
-        || secret_assignment(text)
-        || credential_file(&normalize_text(text))
+        || secret_assignment(text.raw)
+        || credential_file(text.normal)
 }
 
 fn is_name_start(c: char) -> bool {
@@ -489,11 +512,7 @@ fn assignment_target(line: &[char], end: usize) -> bool {
 /// backticks are never template literals. A variable declared with Perl's
 /// `my`, `our` or `local` is being written, not referenced.
 /// One pass with a stack of open braces, so it is linear in the line length.
-fn references(
-    line: &[char],
-    templates: bool,
-    names: &environment::SecretNames,
-) -> (Vec<(usize, usize)>, Vec<bool>) {
+fn references(line: &[char], templates: bool, text: &Text) -> (Vec<(usize, usize)>, Vec<bool>) {
     let mut masked = Vec::new();
     let mut approved = vec![false; line.len()];
     // (position of `{`, opened by a template-shaped `${`, backticks before it)
@@ -519,7 +538,7 @@ fn references(
                     .take_while(|&&c| is_name_char(c))
                     .count();
             let name = line[i + 1..end].iter().collect::<String>();
-            if !(declared || in_list || assignment_target(line, end) || names.holds(&name)) {
+            if !(declared || in_list || assignment_target(line, end) || text.secret_name(&name)) {
                 masked.push((i, end));
                 approved[i] = true;
             }
@@ -550,7 +569,7 @@ fn references(
             let first = line.get(i + 2).copied();
             let end = i + 2 + name;
             let static_name = first.is_some_and(is_name_start)
-                && !names.holds(&line[i + 2..end].iter().collect::<String>());
+                && !text.secret_name(&line[i + 2..end].iter().collect::<String>());
             if static_name && line.get(end) == Some(&'}') {
                 masked.push((i, i + 3 + name));
                 approved[i] = true;
@@ -606,21 +625,30 @@ fn references(
 /// reference: the `$` clause counts only a `$` that does not start one, and
 /// the identifier clause does not read the name inside one. Every other clause
 /// runs unchanged on the whole line.
-fn old_secret_test_except_references(
-    normal: &str,
-    templates: bool,
-    names: &environment::SecretNames,
-) -> bool {
-    let normal = environment::mask_static_reads(normal, names);
-    let compact = normal
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>();
+fn old_secret_test_except_references(text: &Text, templates: bool) -> bool {
+    let normal = environment::mask_static_reads(text);
+    let compact = match &normal {
+        Cow::Borrowed(_) => Cow::Borrowed(text.compact()),
+        Cow::Owned(masked) => Cow::Owned(text::compact(masked)),
+    };
+    if !normal.contains('$') {
+        // Nothing to drop: the words are those of the text itself.
+        return match &normal {
+            Cow::Borrowed(_) => secret_access_except_references(&normal, &compact, text.words()),
+            Cow::Owned(_) => secret_access_except_references(&normal, &compact, &words(&normal)),
+        };
+    }
     let mut outside = String::with_capacity(normal.len());
     let mut unapproved = false;
     for line in normal.split('\n') {
+        // Only a `$` starts a span or fails the test.
+        if !line.contains('$') {
+            outside.push_str(line);
+            outside.push('\n');
+            continue;
+        }
         let chars = line.chars().collect::<Vec<_>>();
-        let (masked, approved) = references(&chars, templates, names);
+        let (masked, approved) = references(&chars, templates, text);
         let mut spans = masked.iter().peekable();
         let mut i = 0;
         while i < chars.len() {
@@ -650,26 +678,25 @@ fn old_secret_test_except_references(
     unapproved || secret_access_except_references(&normal, &compact, &words(&outside))
 }
 
-pub(super) fn dumps_environment(text: &str) -> bool {
-    let tokens = shell_tokens(text);
-    tokens.iter().enumerate().any(|(i, token)| {
-        let name = command_name(token);
-        if !matches!(name, "env" | "printenv") {
+pub(super) fn dumps_environment(text: &Text) -> bool {
+    let tokens = text.tokens();
+    text.commands().iter().enumerate().any(|(i, name)| {
+        if !matches!(*name, "env" | "printenv") {
             return false;
         }
         let command_start = i == 0
             || matches!(
-                tokens[i - 1].as_str(),
+                tokens[i - 1],
                 ";" | "|" | "&" | "(" | "\n" | "$" | "sudo" | "command"
             );
         command_start
-            && (name == "printenv"
-                || environment_command_dumps(&tokens[i + 1..command_end(&tokens, i + 1)]))
+            && (*name == "printenv"
+                || environment_command_dumps(&tokens[i + 1..command_end(tokens, i + 1)]))
     })
 }
 
-fn environment_command_dumps(args: &[String]) -> bool {
-    let mut args = args.iter().map(String::as_str);
+fn environment_command_dumps(args: &[&str]) -> bool {
+    let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         match arg {
             "-u" | "--unset" | "-C" | "--chdir" => {
@@ -691,21 +718,17 @@ fn environment_command_dumps(args: &[String]) -> bool {
 /// budget, the exception is not applied and the old test runs in full: a
 /// delete hidden behind plain references stays risky, as it was under the
 /// old rules (re-check of review C).
-pub(super) fn strong_secret(text: &str, templates: bool) -> bool {
-    let normal = normalize_text(text);
-    old_secret_test_except_references(&normal, templates, &environment::SecretNames::of(text))
+pub(super) fn strong_secret(text: &Text, templates: bool) -> bool {
+    old_secret_test_except_references(text, templates)
         || strong_secret_form(text)
-        || dumps_environment(&normal)
-        || (has_variable_reference(&normal) && expand_variables(&normal).1)
+        || dumps_environment(text)
+        || (has_variable_reference(text.normal) && text.expanded().is_none())
 }
 
 /// Pointers to where secrets live, without a secret or a credential file.
-pub(super) fn secret_location_mention(text: &str) -> bool {
-    let normal = normalize_text(text);
-    if [".ssh", ".aws/", ".aws\\", ".npmrc"]
-        .iter()
-        .any(|needle| normal.contains(needle))
-    {
+pub(super) fn secret_location_mention(normal: &str) -> bool {
+    static PLACES: Needles<4> = Needles::new([".ssh", ".aws/", ".aws\\", ".npmrc"]);
+    if PLACES.found_in(normal) {
         return true;
     }
     let b = normal.as_bytes();
@@ -746,105 +769,105 @@ fn delete_name(token: &str) -> &str {
 /// - `split_quotes`: quotes and backslashes separate words (`"rm"-rf`), or
 ///   they are removed (`r''m`, `\rm`).
 /// - `json`: `\n`, `\t`, `\r` and `\u00XX` are JSON escapes.
-fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
-    let chars = normal.chars().collect::<Vec<_>>();
+pub(super) fn delete_reading(normal: &str, split_quotes: bool, json: bool) -> String {
+    /// Printable ASCII that no reading changes.
+    static KEPT: [bool; 256] = {
+        let mut kept = [false; 256];
+        let mut byte = b' ';
+        while byte < 0x7f {
+            kept[byte as usize] = !matches!(byte, b'\'' | b'"' | b'\\' | b'`' | b'^' | b'$');
+            byte += 1;
+        }
+        kept
+    };
+    let b = normal.as_bytes();
     let mut out = String::with_capacity(normal.len());
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if json && c == '\\' {
-            if matches!(next, Some('n' | 't' | 'r')) {
+    while i < b.len() {
+        let kept = b[i..].iter().take_while(|&&c| KEPT[usize::from(c)]).count();
+        if kept > 0 {
+            out.push_str(&normal[i..i + kept]);
+            i += kept;
+            continue;
+        }
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if json && c == b'\\' {
+            if matches!(next, Some(b'n' | b't' | b'r')) {
                 out.push(' ');
                 i += 2;
                 continue;
             }
-            if next == Some('u') {
-                let hex = chars
+            if next == Some(b'u')
+                && let Some(decoded) = normal
                     .get(i + 2..i + 6)
-                    .map(|h| h.iter().collect::<String>());
-                if let Some(decoded) = hex
-                    .and_then(|h| u32::from_str_radix(&h, 16).ok())
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                     .and_then(char::from_u32)
-                {
-                    out.push(decoded);
-                    i += 6;
-                    continue;
-                }
+            {
+                out.push(decoded);
+                i += 6;
+                continue;
             }
         }
         // A PowerShell backtick or a cmd caret at the end of a line continues
         // the command on the next line when the mark follows a space, or when
         // the next line starts with a parameter (`-Recurse`, `/s`). A Markdown
         // code span ending a line (`rm`) before prose is not a continuation.
-        let spaced = i > 0 && matches!(chars[i - 1], ' ' | '\t');
-        let parameter_next = || {
-            let from = i + if next == Some('\r') { 3 } else { 2 };
-            chars
-                .get(from..)
-                .and_then(|rest| rest.iter().find(|c| !matches!(c, ' ' | '\t')))
-                .is_some_and(|c| matches!(c, '-' | '/'))
-        };
-        if matches!(c, '`' | '^') && (spaced || parameter_next()) {
-            let skip = match (next, chars.get(i + 2)) {
-                (Some('\n'), _) => 2,
-                (Some('\r'), Some('\n')) => 3,
+        if matches!(c, b'`' | b'^') {
+            let skip = match (next, b.get(i + 2)) {
+                (Some(b'\n'), _) => 2,
+                (Some(b'\r'), Some(b'\n')) => 3,
                 _ => 0,
             };
-            if skip > 0 {
+            let spaced = i > 0 && matches!(b[i - 1], b' ' | b'\t');
+            let parameter_next = || {
+                b[i + skip..]
+                    .iter()
+                    .find(|c| !matches!(c, b' ' | b'\t'))
+                    .is_some_and(|c| matches!(c, b'-' | b'/'))
+            };
+            if skip > 0 && (spaced || parameter_next()) {
                 out.push(' ');
                 i += skip;
                 continue;
             }
         }
         match c {
-            '\'' | '"' | '\\' => {
+            b'\'' | b'"' | b'\\' => {
                 if split_quotes {
                     out.push(' ');
                 }
                 i += 1;
             }
-            '$' => {
-                let rest = &chars[i + 1..];
-                let starts = |word: &str| {
-                    word.chars()
-                        .enumerate()
-                        .all(|(k, w)| rest.get(k) == Some(&w))
-                };
-                if starts("{ifs") {
+            b'$' => {
+                let rest = &normal[i + 1..];
+                if rest.starts_with("{ifs") {
                     // `${IFS}`, `${IFS%?}`, `${IFS:0:1}`: a separator.
-                    let close = rest.iter().take(32).position(|&r| r == '}');
+                    let close = rest.char_indices().take(32).find(|&(_, r)| r == '}');
                     out.push(' ');
-                    i += 1 + close.map_or(4, |p| p + 1);
-                } else if starts("ifs")
-                    && !rest
-                        .get(3)
-                        .is_some_and(|&r| r.is_alphanumeric() || r == '_')
+                    i += 1 + close.map_or(4, |(at, _)| at + 1);
+                } else if let Some(after) = rest.strip_prefix("ifs")
+                    && !after.starts_with(|r: char| r.is_alphanumeric() || r == '_')
                 {
                     out.push(' ');
                     i += 4;
-                } else if rest
-                    .first()
-                    .is_some_and(|&r| r.is_ascii_digit() || r == '@' || r == '*')
-                {
+                } else if rest.starts_with(|r: char| r.is_ascii_digit() || r == '@' || r == '*') {
                     // `$9`, `$@`, `$*`: usually empty, used to glue words.
                     i += 2;
                 } else {
-                    out.push(c);
+                    out.push('$');
                     i += 1;
                 }
             }
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => {
-                out.push('-');
-                i += 1;
-            }
-            c if c.is_whitespace() || c.is_control() => {
-                out.push(if c == '\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
+            _ => {
+                let c = normal[i..].chars().next().expect("a character starts here");
+                match c {
+                    '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
+                    '\n' => out.push('\n'),
+                    c if c.is_whitespace() || c.is_control() => out.push(' '),
+                    c => out.push(c),
+                }
+                i += c.len_utf8();
             }
         }
     }
@@ -899,9 +922,12 @@ fn is_variable_name(name: &str) -> bool {
 /// no short value is assigned (`r${u}m -rf ~`). `$IFS` is left to the
 /// readings, and PowerShell's `$true`, `$false` and `$null` stay as written.
 /// Values over 64 characters count as unassigned. The expansion may add at
-/// most 16 KiB (review C); the second result is true when that budget runs
-/// out and the text cannot be read in full.
-fn expand_variables(normal: &str) -> (String, bool) {
+/// most 16 KiB (review C); the result is `None` when that budget runs out and
+/// the text cannot be read in full.
+pub(super) fn expand_variables(normal: &str) -> Option<Cow<'_, str>> {
+    if !normal.contains('$') {
+        return Some(Cow::Borrowed(normal));
+    }
     let mut values = std::collections::HashMap::new();
     for word in
         normal.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
@@ -915,145 +941,153 @@ fn expand_variables(normal: &str) -> (String, bool) {
             }
         }
     }
-    let chars = normal.char_indices().collect::<Vec<_>>();
+    let b = normal.as_bytes();
     let mut out = String::with_capacity(normal.len());
     let limit = normal.len() + EXPANSION_BUDGET;
     let mut i = 0;
-    while i < chars.len() {
-        let (at, c) = chars[i];
+    // The budget is spent when the text before some character is over it.
+    while i < b.len() {
         if out.len() > limit {
-            return (out, true);
+            return None;
         }
-        if c == '$' {
-            let braced = chars.get(i + 1).is_some_and(|&(_, n)| n == '{');
+        if b[i] == b'$' {
+            let braced = b.get(i + 1) == Some(&b'{');
             let start = i + 1 + usize::from(braced);
-            let len = chars[start..]
+            let len = b[start..]
                 .iter()
-                .take_while(|&&(_, n)| n.is_ascii_alphanumeric() || n == '_')
+                .take_while(|&&n| n.is_ascii_alphanumeric() || n == b'_')
                 .count();
-            let closed = !braced || chars.get(start + len).is_some_and(|&(_, n)| n == '}');
-            if len > 0 && closed {
-                let from = chars[start].0;
-                let to = chars.get(start + len).map_or(normal.len(), |&(b, _)| b);
-                let name = &normal[from..to];
-                if is_variable_name(name) && !matches!(name, "ifs" | "true" | "false" | "null") {
-                    out.push_str(values.get(name).copied().unwrap_or(""));
-                    i = start + len + usize::from(braced);
-                    continue;
-                }
+            let closed = !braced || b.get(start + len) == Some(&b'}');
+            let name = &normal[start..start + len];
+            if closed
+                && is_variable_name(name)
+                && !matches!(name, "ifs" | "true" | "false" | "null")
+            {
+                out.push_str(values.get(name).copied().unwrap_or(""));
+                i = start + len + usize::from(braced);
+                continue;
             }
         }
-        out.push_str(&normal[at..at + c.len_utf8()]);
-        i += 1;
+        // This character, and those after it that cannot start a reference.
+        let run = 1 + b[i + 1..].iter().take_while(|&&c| c != b'$').count();
+        out.push_str(&normal[i..i + run]);
+        i += run;
+        if i == b.len() {
+            let last = normal.chars().next_back().map_or(0, char::len_utf8);
+            if out.len() - last > limit {
+                return None;
+            }
+        }
     }
-    (out, false)
+    Some(Cow::Owned(out))
 }
 
 const EXPANSION_BUDGET: usize = 16 * 1024;
 
 /// A recursive forced delete in one reading: a delete name with both flags
 /// after it in the same command, however far (an 80-word limit would let
-/// padding hide the flags). Linear: the nearest
-/// flag after each word is found in one backward pass per family.
-fn reading_has_delete(reading: &str) -> bool {
+/// padding hide the flags). Linear: one pass, with what each family has seen.
+pub(super) fn reading_has_delete(reading: &str) -> bool {
     type Family = (fn(&str) -> bool, fn(&str) -> bool, fn(&str) -> bool);
     const FAMILIES: [Family; 3] = [
         (is_unix_delete, unix_recursive, unix_force),
         (is_powershell_delete, powershell_recurse, powershell_force),
         (is_cmd_delete, cmd_subdirectories, cmd_quiet),
     ];
-    reading.split([';', '&', '|', '\n']).any(|command| {
-        let mut words = command
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, '(' | ')' | '`' | '{' | '}' | ',' | '<' | '>')
+    static WORDS: Pieces = Pieces::new(
+        Kind::Inside,
+        &[
+            (Kind::Alone, b";&|\n"),
+            (Kind::Between, b" \t\r\x0b\x0c()`{},<>"),
+        ],
+        |c| !c.is_whitespace(),
+    );
+    // Per family: the first delete name seen, then both flags after it.
+    let mut state = [(false, false, false); 3];
+    WORDS.any(reading, |word, ends_command| {
+        if ends_command {
+            state = Default::default();
+            return false;
+        }
+        let deletes = delete_name(word);
+        FAMILIES
+            .iter()
+            .zip(state.iter_mut())
+            .any(|(&(name, first, second), (seen, a, b))| {
+                if *seen {
+                    *a |= first(word);
+                    *b |= second(word);
+                } else {
+                    *seen = name(deletes);
+                }
+                *seen && *a && *b
             })
-            .filter(|w| !w.is_empty());
-        // Per family: the first delete name seen, then both flags after it.
-        let mut state = [(false, false, false); 3];
-        words.any(|word| {
-            FAMILIES
-                .iter()
-                .zip(state.iter_mut())
-                .any(|(&(name, first, second), (seen, a, b))| {
-                    if *seen {
-                        *a |= first(word);
-                        *b |= second(word);
-                    } else {
-                        *seen = name(delete_name(word));
-                    }
-                    *seen && *a && *b
-                })
-        })
     })
 }
 
 /// The rules-version-2 destructive test, as it was at f40a88c, without its
 /// `chmod` arm (approved exception: `chmod 777` is review).
-fn old_destructive_test(tokens: &[String]) -> bool {
-    for (index, token) in tokens.iter().enumerate() {
-        let args = &tokens[index + 1..command_end(tokens, index + 1)];
-        match command_name(token) {
+fn old_destructive_test(text: &Text) -> bool {
+    let tokens = text.tokens();
+    for (index, command) in text.commands().iter().enumerate() {
+        let args = || &tokens[index + 1..command_end(tokens, index + 1)];
+        match *command {
             "rm" => {
+                let args = args();
                 let recursive = args.iter().any(|arg| {
-                    arg == "--recursive"
+                    *arg == "--recursive"
                         || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('r'))
                 });
                 let force = args.iter().any(|arg| {
-                    arg == "--force"
+                    *arg == "--force"
                         || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('f'))
                 });
                 if recursive && force {
                     return true;
                 }
             }
-            "git" if args.iter().take(8).any(|arg| arg == "push") => {
-                if args.iter().any(|arg| {
+            "git" if args().iter().take(8).any(|arg| *arg == "push") => {
+                if args().iter().any(|arg| {
                     arg.starts_with("--force")
                         || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('f'))
                 }) {
                     return true;
                 }
             }
-            "remove-item"
-                if args.iter().any(|arg| arg == "-recurse")
-                    && args.iter().any(|arg| arg == "-force") =>
-            {
+            "remove-item" if args().contains(&"-recurse") && args().contains(&"-force") => {
                 return true;
             }
-            "rmdir" | "rd"
-                if args.iter().any(|arg| arg == "/s") && args.iter().any(|arg| arg == "/q") =>
-            {
+            "rmdir" | "rd" if args().contains(&"/s") && args().contains(&"/q") => {
                 return true;
             }
             "mkfs" | "mkfs.ext4" | "mkfs.apfs" | "diskpart" => return true,
-            "dd" if args.iter().any(|arg| arg.starts_with("of=/dev/")) => return true,
+            "dd" if args().iter().any(|arg| arg.starts_with("of=/dev/")) => return true,
             _ => {}
         }
     }
     false
 }
 
-/// Strong destructive evidence in `normal` (text after `normalize_text`): the
-/// old token reading, or any of the delete readings.
-pub(super) fn has_destructive_command(normal: &str) -> bool {
-    old_destructive_test(&shell_tokens(normal)) || has_recursive_forced_delete(normal)
+/// Strong destructive evidence: the old token reading, or any of the delete
+/// readings.
+pub(super) fn has_destructive_command(text: &Text) -> bool {
+    old_destructive_test(text) || has_recursive_forced_delete(text)
 }
 
-pub(super) fn has_recursive_forced_delete(normal: &str) -> bool {
+pub(super) fn has_recursive_forced_delete(text: &Text) -> bool {
     // Past the expansion budget the expanded reading is not used; the
     // secrets rule then applies the old test in full (`strong_secret`).
-    let (expanded, overflow) = expand_variables(normal);
-    let mut texts = vec![normal];
-    if !overflow && expanded != normal {
-        texts.push(&expanded);
-    }
-    texts.iter().any(|text| {
-        // A reading that cannot differ from another is not repeated.
-        let quotes = text.contains(['\'', '"', '\\']);
-        let escapes = text.contains('\\');
-        [(true, false), (false, false), (true, true), (false, true)]
-            .iter()
-            .filter(|&&(split, json)| (quotes || !split) && (escapes || !json))
-            .any(|&(split, json)| reading_has_delete(&delete_reading(text, split, json)))
-    })
+    let expanded = text.expanded().filter(|expanded| *expanded != text.normal);
+    [Some(text.normal), expanded]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            // A reading that cannot differ from another is not repeated.
+            let quotes = text.contains(['\'', '"', '\\']);
+            let escapes = text.contains('\\');
+            [(true, false), (false, false), (true, true), (false, true)]
+                .iter()
+                .filter(|&&(split, json)| (quotes || !split) && (escapes || !json))
+                .any(|&(split, json)| reading_has_delete(&delete_reading(text, split, json)))
+        })
 }

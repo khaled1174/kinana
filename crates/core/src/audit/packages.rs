@@ -1,5 +1,5 @@
 //! Review hints for package executors and direct-source installs.
-use super::{command_end, command_name, normalize_text, shell_tokens};
+use super::{Text, command_end};
 
 fn numeric_version(version: &str) -> bool {
     let core = version
@@ -27,9 +27,9 @@ fn explicit_pin(package: &str, python: bool) -> bool {
     })
 }
 
-fn unpinned(args: &[String], package_flags: &[&str], python: bool) -> bool {
+fn unpinned(args: &[&str], package_flags: &[&str], python: bool) -> bool {
     let mut explicit = false;
-    let mut args = args.iter().map(String::as_str);
+    let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
         if package_flags.contains(&arg) {
             explicit = true;
@@ -50,26 +50,25 @@ fn unpinned(args: &[String], package_flags: &[&str], python: bool) -> bool {
     false
 }
 
-pub(super) fn requires_review(text: &str) -> bool {
-    let tokens = shell_tokens(&normalize_text(text));
-    tokens.iter().enumerate().any(|(index, token)| {
-        let name = command_name(token);
+pub(super) fn requires_review(text: &Text) -> bool {
+    let tokens = text.tokens();
+    text.commands().iter().enumerate().any(|(index, &name)| {
         let is_pip = name
             .strip_prefix("pip")
             .is_some_and(|suffix| suffix.is_empty() || numeric_version(suffix));
         if !is_pip && !matches!(name, "npx" | "npm" | "uvx" | "pipx") {
             return false;
         }
-        let end = command_end(&tokens, index + 1);
+        let end = command_end(tokens, index + 1);
         let args = &tokens[index + 1..end];
         match name {
             "npx" => unpinned(args, &["-p", "--package"], false),
-            "npm" => args.first().is_some_and(|arg| arg == "exec"),
+            "npm" => args.first().is_some_and(|arg| *arg == "exec"),
             "uvx" => unpinned(args, &["--from"], true),
-            "pipx" if args.first().is_some_and(|arg| arg == "run") => {
+            "pipx" if args.first().is_some_and(|arg| *arg == "run") => {
                 unpinned(&args[1..], &["--spec"], true)
             }
-            _ if is_pip && args.first().is_some_and(|arg| arg == "install") => args[1..]
+            _ if is_pip && args.first().is_some_and(|arg| *arg == "install") => args[1..]
                 .iter()
                 .any(|arg| arg.contains("://") || arg.starts_with("git+")),
             _ => false,

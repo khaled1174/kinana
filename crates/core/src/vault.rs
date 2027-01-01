@@ -1,6 +1,7 @@
 use crate::dimensions::{self, Dimension};
 use crate::{
-    BoxConfig, Error, InitReport, ListFilter, Result, SkillDetail, SkillMetadata, SkillRecord,
+    BoxConfig, Error, InitReport, ListFilter, Result, SkillDetail, SkillManifest, SkillMetadata,
+    SkillRecord,
 };
 use crate::{agents, frontmatter, gitlog, index};
 use std::collections::BTreeMap;
@@ -8,6 +9,16 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+#[cfg(target_os = "macos")]
+mod pass;
+#[cfg(all(test, target_os = "macos"))]
+mod pass_tests;
+#[cfg(test)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod probe;
+#[cfg(test)]
+mod read_tests;
 
 /// Inside the vault's `.git`: the revert commit of an undo whose refresh of
 /// `dist/` and the index failed (0.7 item 25).
@@ -399,7 +410,25 @@ impl Vault {
 
     /// Read the source files each time. The SQLite cache is never authoritative.
     pub fn records(&self) -> Result<Vec<SkillRecord>> {
+        let skills = self.read_all()?;
+        Ok(skills.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// Every skill in ID order, with the metadata its record was made from.
+    /// One command reads the vault once and passes this on; nothing keeps it
+    /// for the next command.
+    pub(crate) fn read_all(&self) -> Result<Vec<(SkillRecord, SkillMetadata)>> {
         self.config()?;
+        #[cfg(target_os = "macos")]
+        if let Some(skills) = pass::read_all(self) {
+            return Ok(skills);
+        }
+        self.read_all_by_path()
+    }
+
+    /// The same pass with every path checked from `/` before it is read: the
+    /// only one outside macOS, and there the one that names what is wrong.
+    fn read_all_by_path(&self) -> Result<Vec<(SkillRecord, SkillMetadata)>> {
         require_directory(&self.root.join("skills"))?;
         require_directory(&self.root.join("meta"))?;
         let mut ids = Vec::new();
@@ -418,9 +447,12 @@ impl Vault {
             ids.push(id);
         }
         ids.sort();
-        let mut records = Vec::with_capacity(ids.len());
+        let mut skills = Vec::with_capacity(ids.len());
         for id in &ids {
-            records.push(self.read_detail(id)?.skill);
+            #[cfg(test)]
+            probe::skill(id);
+            let detail = self.read_detail(id)?;
+            skills.push((detail.skill, detail.metadata));
         }
         // Metadata without a matching source is also inconsistent, rather than
         // silently disappearing from a file-backed inventory.
@@ -450,10 +482,16 @@ impl Vault {
                 ));
             }
         }
-        Ok(records)
+        Ok(skills)
     }
 
     pub fn list(&self, filter: &ListFilter) -> Result<Vec<SkillRecord>> {
+        self.check_filter(filter)?;
+        let listed = filtered(filter, self.read_all()?);
+        Ok(listed.into_iter().map(|(record, _)| record).collect())
+    }
+
+    pub(crate) fn check_filter(&self, filter: &ListFilter) -> Result<()> {
         if let Some(agent) = &filter.agent
             && !matches!(agent.as_str(), "claude" | "codex" | "cursor")
         {
@@ -478,32 +516,7 @@ impl Vault {
                 }
             }
         }
-        // All supported agents accept the common manifest; phase one has no activation data.
-        let mut records: Vec<_> = self
-            .records()?
-            .into_iter()
-            .filter(|record| {
-                (!filter.pinned || record.pinned)
-                    && filter
-                        .category
-                        .as_ref()
-                        .is_none_or(|category| &record.category == category)
-                    && filter
-                        .stack
-                        .as_ref()
-                        .is_none_or(|stack| record.stack.contains(stack))
-                    && filter
-                        .stage
-                        .as_ref()
-                        .is_none_or(|stage| record.stage.contains(stage))
-                    && filter
-                        .audit
-                        .as_ref()
-                        .is_none_or(|audit| &record.audit_level == audit)
-            })
-            .collect();
-        records.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.id.cmp(&b.id)));
-        Ok(records)
+        Ok(())
     }
 
     pub fn show(&self, id: &str) -> Result<SkillDetail> {
@@ -529,63 +542,9 @@ impl Vault {
         require_file(&skill_path)?;
         let metadata_path = self.root.join("meta").join(format!("{id}.toml"));
         require_file(&metadata_path)?;
-        let metadata: SkillMetadata = toml::from_str(&fs::read_to_string(metadata_path)?)?;
-        if metadata.id != id {
-            return Err(Error::new(
-                "METADATA_ID_MISMATCH",
-                format!("Metadata ID {} does not match filename {id}", metadata.id),
-            ));
-        }
-        let manifest = frontmatter::read_skill(&skill_path)?;
-        let raw_skill_md = fs::read_to_string(&skill_path)?;
-        let description = match metadata.description.active.as_str() {
-            "original" => manifest.description,
-            "improved"
-                if metadata
-                    .description
-                    .approved_at
-                    .as_ref()
-                    .is_none_or(|approved| approved.trim().is_empty()) =>
-            {
-                return Err(Error::new(
-                    "INVALID_METADATA",
-                    format!("Active improved description has no approval: {id}"),
-                ));
-            }
-            "improved" => metadata
-                .description
-                .improved
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(
-                        "INVALID_METADATA",
-                        format!("Active improved description is missing: {id}"),
-                    )
-                })?,
-            _ => {
-                return Err(Error::new(
-                    "INVALID_METADATA",
-                    format!("Unknown active description for {id}"),
-                ));
-            }
-        };
-        let skill = SkillRecord {
-            pinned: metadata.pinned,
-            id: id.into(),
-            name: manifest.name,
-            description,
-            category: metadata.classification.category.clone(),
-            stack: metadata.classification.stack.clone(),
-            stage: metadata.classification.stage.clone(),
-            audit_level: metadata.audit.level.clone(),
-            content_hash: metadata.content_hash.clone(),
-            source: metadata.source.clone(),
-            added_at: metadata.added_at.clone(),
-            role: metadata.classification.role.clone(),
-            tags: metadata.classification.tags.clone(),
-            when_to_use: metadata.classification.when_to_use.clone(),
-        };
+        let metadata = parse_metadata(id, &fs::read_to_string(metadata_path)?)?;
+        let (manifest, raw_skill_md) = frontmatter::read_skill_text(&skill_path)?;
+        let skill = record(id, &metadata, manifest)?;
         Ok(SkillDetail {
             skill,
             locations: metadata.source.found_in.clone(),
@@ -594,6 +553,99 @@ impl Vault {
             variants: Vec::new(),
         })
     }
+}
+
+/// The text of `meta/<id>.toml`, which must name the same ID.
+fn parse_metadata(id: &str, text: &str) -> Result<SkillMetadata> {
+    let metadata: SkillMetadata = toml::from_str(text)?;
+    if metadata.id != id {
+        return Err(Error::new(
+            "METADATA_ID_MISMATCH",
+            format!("Metadata ID {} does not match filename {id}", metadata.id),
+        ));
+    }
+    Ok(metadata)
+}
+
+/// The record of a skill from its two files.
+fn record(id: &str, metadata: &SkillMetadata, manifest: SkillManifest) -> Result<SkillRecord> {
+    let description = match metadata.description.active.as_str() {
+        "original" => manifest.description,
+        "improved"
+            if metadata
+                .description
+                .approved_at
+                .as_ref()
+                .is_none_or(|approved| approved.trim().is_empty()) =>
+        {
+            return Err(Error::new(
+                "INVALID_METADATA",
+                format!("Active improved description has no approval: {id}"),
+            ));
+        }
+        "improved" => metadata
+            .description
+            .improved
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    "INVALID_METADATA",
+                    format!("Active improved description is missing: {id}"),
+                )
+            })?,
+        _ => {
+            return Err(Error::new(
+                "INVALID_METADATA",
+                format!("Unknown active description for {id}"),
+            ));
+        }
+    };
+    Ok(SkillRecord {
+        pinned: metadata.pinned,
+        id: id.into(),
+        name: manifest.name,
+        description,
+        category: metadata.classification.category.clone(),
+        stack: metadata.classification.stack.clone(),
+        stage: metadata.classification.stage.clone(),
+        audit_level: metadata.audit.level.clone(),
+        content_hash: metadata.content_hash.clone(),
+        source: metadata.source.clone(),
+        added_at: metadata.added_at.clone(),
+        role: metadata.classification.role.clone(),
+        tags: metadata.classification.tags.clone(),
+        when_to_use: metadata.classification.when_to_use.clone(),
+    })
+}
+
+/// The skills that pass a checked `filter`, favorites first, then by ID.
+pub(crate) fn filtered(
+    filter: &ListFilter,
+    mut skills: Vec<(SkillRecord, SkillMetadata)>,
+) -> Vec<(SkillRecord, SkillMetadata)> {
+    // All supported agents accept the common manifest; phase one has no activation data.
+    skills.retain(|(record, _)| {
+        (!filter.pinned || record.pinned)
+            && filter
+                .category
+                .as_ref()
+                .is_none_or(|category| &record.category == category)
+            && filter
+                .stack
+                .as_ref()
+                .is_none_or(|stack| record.stack.contains(stack))
+            && filter
+                .stage
+                .as_ref()
+                .is_none_or(|stage| record.stage.contains(stage))
+            && filter
+                .audit
+                .as_ref()
+                .is_none_or(|audit| &record.audit_level == audit)
+    });
+    skills.sort_by(|(a, _), (b, _)| b.pinned.cmp(&a.pinned).then(a.id.cmp(&b.id)));
+    skills
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {

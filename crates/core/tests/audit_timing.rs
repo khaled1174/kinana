@@ -143,6 +143,9 @@ fn lines() -> Vec<(String, String)> {
         ("caret", "^ "),
         ("git push", "git push "),
         ("downloader", "curl https://x "),
+        ("downloader without a target", "curl "),
+        ("downloader with a short target", "wget -oa "),
+        ("downloader and scripts", "curl -o a sh "),
         ("pipe", "| "),
         ("quotes", "'\""),
     ] {
@@ -190,12 +193,17 @@ fn a_crafted_one_megabyte_line_is_audited_in_under_a_second() {
             "---\nname: timing\ndescription: Timing case.\n---\n",
         )
         .unwrap();
-        fs::write(skill.join("line.txt"), &line).unwrap();
         let elapsed = (0..3)
-            .map(|_| {
+            .map(|run| {
+                // A new name for each run: a file audited before is not
+                // audited again in one process.
+                let file = skill.join(format!("line-{run}.txt"));
+                fs::write(&file, &line).unwrap();
                 let start = Instant::now();
                 audit_skill(&skill).unwrap();
-                start.elapsed()
+                let elapsed = start.elapsed();
+                fs::remove_file(&file).unwrap();
+                elapsed
             })
             .min()
             .unwrap();

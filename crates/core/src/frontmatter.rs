@@ -106,9 +106,16 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 
 /// This function refuses a symlink in any component before opening the manifest.
 pub fn read_skill(path: &Path) -> Result<SkillManifest> {
+    read_skill_text(path).map(|(manifest, _)| manifest)
+}
+
+/// [`read_skill`] with the text the manifest was parsed from.
+pub(crate) fn read_skill_text(path: &Path) -> Result<(SkillManifest, String)> {
     let mut current = std::path::PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        #[cfg(test)]
+        crate::vault::probe::call();
         if fs::symlink_metadata(&current)?.file_type().is_symlink() {
             return Err(Error::new(
                 "SYMLINK_REJECTED",
@@ -116,5 +123,6 @@ pub fn read_skill(path: &Path) -> Result<SkillManifest> {
             ));
         }
     }
-    parse_skill(&fs::read_to_string(path)?)
+    let text = fs::read_to_string(path)?;
+    Ok((parse_skill(&text)?, text))
 }

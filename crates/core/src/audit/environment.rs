@@ -1,5 +1,6 @@
 //! Recognize the narrow static environment reads that do not name secrets.
-use std::{collections::HashSet, path::Path};
+use super::{Needles, Text};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 /// Whole parts that name a secret (owner, 2026-11-24, r7 item 4).
 const SECRET_PARTS: [&str; 11] = [
@@ -17,7 +18,7 @@ const SECRET_PARTS: [&str; 11] = [
 ];
 
 /// Words that name a secret anywhere in a name, without splitting it.
-const SECRET_INSIDE: [&str; 8] = [
+static SECRET_INSIDE: Needles<8> = Needles::new([
     "secret",
     "token",
     "password",
@@ -26,7 +27,7 @@ const SECRET_INSIDE: [&str; 8] = [
     "apikey",
     "privatekey",
     "accesskey",
-];
+]);
 
 /// The camelCase pieces of one part: `apiKey` → `api`, `Key`; `APIKey` →
 /// `API`, `Key`. A part with no case boundary is one piece.
@@ -61,7 +62,7 @@ fn camel_pieces(part: &str) -> Vec<&str> {
 ///   split, so a mixed-case `kEy` stays a secret as it was before r7.
 pub(super) fn secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if SECRET_INSIDE.iter().any(|word| lower.contains(word)) {
+    if SECRET_INSIDE.found_in(&lower) {
         return true;
     }
     let whole = |piece: &str| {
@@ -80,27 +81,13 @@ pub(super) fn secret_name(name: &str) -> bool {
 }
 
 /// The names that hold a secret in one text, read with their own case and
-/// kept lowercased. The old secret test and its exceptions read lowercased
-/// text (`normalize_text`), where `stageKey` (a secret: `stage`, `Key`) and
-/// `stagekey` (not one) look the same; a name these exceptions read there is
-/// a secret if [`secret_name`] says so or the set holds it.
-pub(super) struct SecretNames(HashSet<String>);
-
-impl SecretNames {
-    pub(super) fn of(text: &str) -> Self {
-        let kept = super::normalize_keep_case(text);
-        Self(
-            kept.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|name| !name.is_empty() && secret_name(name))
-                .map(str::to_ascii_lowercase)
-                .collect(),
-        )
-    }
-
-    /// `name` as it appears in lowercased text.
-    pub(super) fn holds(&self, name: &str) -> bool {
-        secret_name(name) || self.0.contains(name)
-    }
+/// kept lowercased ([`Text::secret_name`]).
+pub(super) fn secret_names(keep_case: &str) -> HashSet<String> {
+    keep_case
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|name| !name.is_empty() && secret_name(name))
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 fn identifier(byte: u8) -> bool {
@@ -171,11 +158,16 @@ fn static_read(bytes: &[u8], at: usize) -> Option<(usize, usize, usize)> {
 }
 
 fn looks_like_write(bytes: &[u8], end: usize) -> bool {
-    let rest = &bytes[end..];
-    let rest = &rest[rest
-        .iter()
-        .take_while(|b| b.is_ascii_whitespace() || **b == b')')
-        .count()..];
+    write_follows(&bytes[write_gap_end(bytes, end)..])
+}
+
+/// The end of the white space and closing parentheses at `at`.
+fn write_gap_end(bytes: &[u8], at: usize) -> usize {
+    let gap = |b: &&u8| b.is_ascii_whitespace() || **b == b')';
+    at + bytes[at..].iter().take_while(gap).count()
+}
+
+fn write_follows(rest: &[u8]) -> bool {
     rest.starts_with(b":")
         || [b"of".as_slice(), b"in"].iter().any(|prefix| {
             rest.strip_prefix(*prefix)
@@ -190,9 +182,9 @@ fn looks_like_write(bytes: &[u8], end: usize) -> bool {
         .any(|op| rest.starts_with(op.as_bytes()))
 }
 
-fn comments_as_space(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn comments_as_space(bytes: &[u8]) -> Cow<'_, [u8]> {
     if !bytes.windows(2).any(|pair| pair == b"//" || pair == b"/*") {
-        return std::borrow::Cow::Borrowed(bytes);
+        return Cow::Borrowed(bytes);
     }
     let mut view = bytes.to_vec();
     let mut at = 0;
@@ -223,22 +215,51 @@ fn comments_as_space(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             }
         }
     }
-    std::borrow::Cow::Owned(view)
+    Cow::Owned(view)
 }
 
-fn has_write_prefix(bytes: &[u8], at: usize) -> bool {
-    let prefix = &bytes[..at];
-    let tail = prefix
-        .iter()
-        .rev()
-        .take_while(|b| b.is_ascii_whitespace() || **b == b'(')
-        .count();
-    let prefix = &prefix[..prefix.len() - tail];
-    if prefix.ends_with(b"++") || prefix.ends_with(b"--") {
-        return true;
+/// Whether `prefix`, without the gap at its end, writes to what follows it.
+fn has_write_prefix(prefix: &[u8]) -> bool {
+    prefix.ends_with(b"++")
+        || prefix.ends_with(b"--")
+        || [b"delete".as_slice(), b"del"].iter().any(|word| {
+            prefix
+                .strip_suffix(*word)
+                .is_some_and(|before| before.last().is_none_or(|b| !identifier(*b)))
+        })
+}
+
+/// The gaps around the reads of one text, asked for from left to right. Each
+/// one is read once, so a long gap (a comment is one) that holds many reads
+/// costs its length and not its length for each of them.
+#[derive(Default)]
+struct Gaps {
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+impl Gaps {
+    /// The start of the white space and opening parentheses that end at `at`.
+    fn start_before(&mut self, bytes: &[u8], at: usize) -> usize {
+        let mut start = at;
+        while start > 0 && (bytes[start - 1].is_ascii_whitespace() || bytes[start - 1] == b'(') {
+            if (self.before.0..=self.before.1).contains(&start) {
+                start = self.before.0;
+                break;
+            }
+            start -= 1;
+        }
+        self.before = (start, at);
+        start
     }
-    let word = prefix.iter().rev().take_while(|&&b| identifier(b)).count();
-    matches!(&prefix[prefix.len() - word..], b"delete" | b"del")
+
+    /// [`write_gap_end`] of `at`.
+    fn end_after(&mut self, bytes: &[u8], at: usize) -> usize {
+        if !(self.after.0..=self.after.1).contains(&at) {
+            self.after = (at, write_gap_end(bytes, at));
+        }
+        self.after.1
+    }
 }
 
 fn destructuring_targets(bytes: &[u8]) -> Vec<(usize, usize)> {
@@ -269,19 +290,19 @@ fn destructuring_targets(bytes: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Mask only matched legacy evidence, never text used by literal-secret rules.
-pub(super) fn mask_static_reads(normal: &str, names: &SecretNames) -> String {
+pub(super) fn mask_static_reads<'a>(text: &Text<'a>) -> Cow<'a, str> {
+    static READS: Needles<3> = Needles::new(["process.env", "os.environ", "getenv"]);
+    let normal = text.normal;
+    if !READS.found_in(normal) {
+        return Cow::Borrowed(normal);
+    }
     let bytes = normal.as_bytes();
     let mut view = bytes.to_vec();
-    if !normal.contains("process.env")
-        && !normal.contains("os.environ")
-        && !normal.contains("getenv")
-    {
-        return normal.into();
-    }
     let write_view = comments_as_space(bytes);
     let targets = destructuring_targets(&write_view);
     let mut targets = targets.into_iter().peekable();
     let mut target_end = 0;
+    let mut gaps = Gaps::default();
     let mut at = 0;
     while at < bytes.len() {
         while targets.peek().is_some_and(|(start, _)| *start <= at) {
@@ -290,9 +311,9 @@ pub(super) fn mask_static_reads(normal: &str, names: &SecretNames) -> String {
         if (at == 0 || !identifier(bytes[at - 1]))
             && at >= target_end
             && let Some((name, end, finish)) = static_read(bytes, at)
-            && !names.holds(&normal[name..end])
-            && !looks_like_write(&write_view, finish)
-            && !has_write_prefix(&write_view, at)
+            && !text.secret_name(&normal[name..end])
+            && !write_follows(&write_view[gaps.end_after(&write_view, finish)..])
+            && !has_write_prefix(&write_view[..gaps.start_before(&write_view, at)])
         {
             view[at..finish].fill(b' ');
             at = finish;
@@ -300,7 +321,7 @@ pub(super) fn mask_static_reads(normal: &str, names: &SecretNames) -> String {
             at += 1;
         }
     }
-    String::from_utf8(view).expect("only ASCII spans are masked")
+    Cow::Owned(String::from_utf8(view).expect("only ASCII spans are masked"))
 }
 
 pub(super) fn is_ignore_file(path: &Path) -> bool {
@@ -547,7 +568,30 @@ pub(super) fn mask_templates(text: &str, tsx: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::secret_name;
+    use super::{Gaps, secret_name, write_gap_end};
+
+    /// Every place of every short text, asked for from left to right, some of
+    /// them left out.
+    #[test]
+    fn a_gap_read_once_has_the_ends_it_has_alone() {
+        const BYTES: &[u8] = b" (\t)a";
+        for number in 0..BYTES.len().pow(6) {
+            let text = (0..6)
+                .map(|place| BYTES[number / BYTES.len().pow(place) % BYTES.len()])
+                .collect::<Vec<_>>();
+            let mut gaps = Gaps::default();
+            for at in (1..=text.len()).filter(|at| (number + at) % 3 != 0) {
+                let before = |b: &&u8| b.is_ascii_whitespace() || **b == b'(';
+                let start = at - text[..at].iter().rev().take_while(before).count();
+                assert_eq!(gaps.start_before(&text, at), start, "{text:?} {at}");
+                assert_eq!(
+                    gaps.end_after(&text, at),
+                    write_gap_end(&text, at),
+                    "{text:?} {at}"
+                );
+            }
+        }
+    }
 
     /// Owner, 2026-11-24 (r7 item 4): these stay risky.
     #[test]

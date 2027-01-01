@@ -1,5 +1,5 @@
 //! Read-only overlap candidates. Confirmation and priorities belong to bundles.
-use crate::{GroupCandidate, GroupsReport, Result, SkillMetadata, edit, vault::Vault};
+use crate::{GroupCandidate, GroupsReport, Result, SkillMetadata, vault::Vault};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Pair = (String, String);
@@ -7,10 +7,11 @@ type Pair = (String, String);
 /// Discover candidate pairs from recorded overlaps and conservative role similarity.
 /// Reference strings are matched against known IDs and are never used as paths.
 pub fn discover(vault: &Vault) -> Result<GroupsReport> {
-    let mut metadata = BTreeMap::new();
-    for record in vault.records()? {
-        metadata.insert(record.id.clone(), edit::read_metadata(vault, &record.id)?);
-    }
+    let metadata = vault
+        .read_all()?
+        .into_iter()
+        .map(|(record, metadata)| (record.id, metadata))
+        .collect::<BTreeMap<_, _>>();
     let mut candidates: BTreeMap<Pair, BTreeSet<String>> = BTreeMap::new();
     let mut warnings = BTreeSet::new();
     for (id, skill) in &metadata {

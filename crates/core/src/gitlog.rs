@@ -1,9 +1,11 @@
-use crate::{Error, Result, SourceInfo, UndoReport};
+use crate::{Error, Result, SkillMetadata, SourceInfo, UndoReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, mpsc};
 
 // info/attributes has higher priority than imported .gitattributes. In
 // particular, disabling a configured filter by name would miss new drivers
@@ -185,13 +187,21 @@ struct Repository {
 
 impl Repository {
     fn open(root: &Path) -> Result<Self> {
+        Self::open_checked(root, false)
+    }
+
+    /// [`Self::open`]; `walked` when the caller has just walked all of `.git`
+    /// and found only files and directories.
+    fn open_checked(root: &Path, walked: bool) -> Result<Self> {
         let git_executable = git_for(root)?;
         let root = crate::index::validate_path(root)?;
         if !fs::symlink_metadata(&root)?.is_dir() {
             return Err(unsafe_repository("Vault must be a directory"));
         }
         let git = root.join(".git");
-        check_git_metadata(&git)?;
+        if !walked {
+            check_git_metadata(&git)?;
+        }
         for name in [
             "commondir",
             "config.worktree",
@@ -210,14 +220,13 @@ impl Repository {
                 "Vault .git/info/attributes contains rules not owned by Kinana",
             ));
         }
-        let config = checked(
+        let config = checked(started(
             command_with(&git_executable, &root)
                 .arg("config")
                 .arg("--file")
                 .arg(git.join("config"))
-                .args(["--no-includes", "--null", "--list"])
-                .output()?,
-        )?;
+                .args(["--no-includes", "--null", "--list"]),
+        )?)?;
         let mut name = "Kinana".to_string();
         let mut email = "kinana@localhost".to_string();
         for entry in config.stdout.split(|byte| *byte == 0) {
@@ -265,12 +274,11 @@ impl Repository {
             name,
             email,
         };
-        checked(
+        checked(started(
             repository
                 .command()
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .output()?,
-        )?;
+                .args(["rev-parse", "--is-inside-work-tree"]),
+        )?)?;
         Ok(repository)
     }
 
@@ -1215,8 +1223,115 @@ pub const AUTOMATIC_APPROVAL_SUBJECT: &str = "Approve descriptions automatically
 /// reachable from HEAD whose subject starts with
 /// [`AUTOMATIC_APPROVAL_SUBJECT`]. Reads Git objects only: no checkout,
 /// filter or conversion runs.
-pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let repository = Repository::open(root)?;
+///
+/// The window asks again at every search, filter and click, so the last
+/// answer is kept while nothing inside `.git` changes ([`git_state`]).
+pub fn automatic_approval_times(root: &Path) -> Result<ApprovalTimes> {
+    approval_times(root, None)
+}
+
+/// [`automatic_approval_times`] of one skill; empty when it has none.
+pub(crate) fn automatic_approval_times_of(root: &Path, id: &str) -> Result<BTreeSet<String>> {
+    Ok(approval_times(root, Some(id))?
+        .remove(id)
+        .unwrap_or_default())
+}
+
+/// With `only`, a known answer serves; if there is none, the same commits are
+/// walked but just that skill's metadata is read from them, and nothing is
+/// kept. The skill is not put in the pathspec: Git simplifies merges by the
+/// pathspec, so a narrower one could walk other commits.
+fn approval_times(root: &Path, only: Option<&str>) -> Result<ApprovalTimes> {
+    // The same lookup as every Git run, so a missing or unsafe Git is still
+    // refused when the answer is known.
+    let git = git_for(root)?;
+    // Taken before Git reads: a change meanwhile makes the next state differ.
+    let state = git_state(root, &git);
+    if let Some(state) = state
+        && let Some((known, times)) = &*last_approval_times()
+        && *known == state
+    {
+        return Ok(times.clone());
+    }
+    let times = read_approval_times(Repository::open_checked(root, state.is_some())?, only)?;
+    if let (Some(state), None) = (state, only) {
+        *last_approval_times() = small_enough(&times).then(|| (state, times.clone()));
+    }
+    Ok(times)
+}
+
+type ApprovalTimes = BTreeMap<String, BTreeSet<String>>;
+
+/// One answer is kept, for the vault asked about last, and only up to this
+/// size; a larger history is read every time.
+const KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+fn small_enough(times: &ApprovalTimes) -> bool {
+    // Each text is counted with room for its allocation and its place in the map.
+    let size = |text: &String| text.len() + 96;
+    let all = times
+        .iter()
+        .map(|(id, at)| size(id) + at.iter().map(size).sum::<usize>());
+    all.sum::<usize>() <= KEPT_BYTES
+}
+
+fn last_approval_times() -> std::sync::MutexGuard<'static, Option<(blake3::Hash, ApprovalTimes)>> {
+    static LAST: std::sync::Mutex<Option<(blake3::Hash, ApprovalTimes)>> =
+        std::sync::Mutex::new(None);
+    LAST.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// A digest of the Git in use and of every entry in the vault's `.git`: path,
+/// kind, identity, size and times. While it is the same, HEAD, the history and
+/// everything [`Repository::open`] refuses a vault for are the same. `None`
+/// when `.git` is not a directory of files and directories or cannot be read:
+/// then the repository is walked again, and refused with its own error.
+#[cfg(unix)]
+fn git_state(root: &Path, git: &Path) -> Option<blake3::Hash> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let root = crate::index::validate_path(root).ok()?;
+    let mut digest = blake3::Hasher::new();
+    let mut add = |path: &Path, found: &fs::Metadata| {
+        let path = path.as_os_str().as_bytes();
+        digest.update(&(path.len() as u64).to_le_bytes());
+        digest.update(path);
+        for value in [
+            u64::from(found.mode()),
+            found.dev(),
+            found.ino(),
+            found.size(),
+            found.mtime() as u64,
+            found.mtime_nsec() as u64,
+            found.ctime() as u64,
+            found.ctime_nsec() as u64,
+        ] {
+            digest.update(&value.to_le_bytes());
+        }
+    };
+    add(git, &fs::metadata(git).ok()?);
+    for entry in walkdir::WalkDir::new(root.join(".git"))
+        .follow_links(false)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry.ok()?;
+        let found = entry.metadata().ok()?;
+        // `.git` itself as a file would send Git to another repository.
+        if !found.is_dir() && (entry.depth() == 0 || !found.is_file()) {
+            return None;
+        }
+        add(entry.path(), &found);
+    }
+    Some(digest.finalize())
+}
+
+/// Without file identities and change times nothing is remembered.
+#[cfg(not(unix))]
+fn git_state(_: &Path, _: &Path) -> Option<blake3::Hash> {
+    None
+}
+
+fn read_approval_times(repository: Repository, only: Option<&str>) -> Result<ApprovalTimes> {
     let log = checked(
         repository
             .command()
@@ -1261,6 +1376,7 @@ pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet
             .strip_prefix("meta/")
             .and_then(|name| name.strip_suffix(".toml"))
             .filter(|id| crate::vault::validate_id(id).is_ok())
+            .filter(|id| only.is_none_or(|only| only == *id))
         else {
             continue;
         };
@@ -1337,27 +1453,136 @@ pub fn automatic_approval_times(root: &Path) -> Result<BTreeMap<String, BTreeSet
     Ok(times)
 }
 
-/// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
-/// entry. Raw object bytes: no filter or conversion runs.
-pub(crate) fn index_file(root: &Path, path: &str, saved_index: &Path) -> Result<Option<Vec<u8>>> {
-    let repository = Repository::open(root)?;
-    let output = repository
-        .command()
-        .env("GIT_INDEX_FILE", saved_index)
-        .args(["cat-file", "blob", &format!(":0:{path}")])
-        .output()?;
-    Ok(output.status.success().then_some(output.stdout))
+/// Reads files one after another from the last commit, or from a saved copy of
+/// Git's index, with the repository opened once for the whole list and not
+/// once a file. Raw object bytes: no filter, conversion or checkout runs.
+pub(crate) struct StoredFiles<'a> {
+    root: &'a Path,
+    saved_index: Option<&'a Path>,
+    reader: Option<StoredReader>,
 }
 
-/// The bytes of `path` in the last commit, or `None` when it has none.
-/// Reads the object only: no filter, conversion or checkout runs.
-pub(crate) fn head_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
-    let repository = Repository::open(root)?;
-    let output = repository
-        .command()
-        .args(["cat-file", "blob", &format!("HEAD:{path}")])
-        .output()?;
-    Ok(output.status.success().then_some(output.stdout))
+/// One `git cat-file --batch`, stopped when dropped.
+struct StoredReader {
+    child: std::process::Child,
+    names: std::process::ChildStdin,
+    objects: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl<'a> StoredFiles<'a> {
+    /// The files of the last commit.
+    pub(crate) fn head(root: &'a Path) -> Self {
+        Self {
+            root,
+            saved_index: None,
+            reader: None,
+        }
+    }
+
+    /// The files `saved_index` holds at stage 0.
+    pub(crate) fn index(root: &'a Path, saved_index: &'a Path) -> Self {
+        Self {
+            root,
+            saved_index: Some(saved_index),
+            reader: None,
+        }
+    }
+
+    /// The bytes of `path`, or `None` when it has none.
+    pub(crate) fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
+        if self.reader.is_none() {
+            self.reader = Some(StoredReader::start(self.command()?)?);
+        }
+        let name = self.name(path);
+        // Names are sent one a line, and Git drops a CR before the line end.
+        if !name.contains(['\n', '\r'])
+            && let Some(reader) = &mut self.reader
+        {
+            if let Ok(answer) = reader.read(&name) {
+                return Ok(answer);
+            }
+            // Git stops at an object it cannot read. This file is asked for
+            // alone, and the next one starts another reader.
+            self.reader = None;
+        }
+        let output = self.command()?.args(["cat-file", "blob", &name]).output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// Refuses a repository that became unsafe or busy while it was read.
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.reader.is_some() {
+            Repository::open(self.root)?;
+        }
+        Ok(())
+    }
+
+    fn name(&self, path: &str) -> String {
+        match self.saved_index {
+            Some(_) => format!(":0:{path}"),
+            None => format!("HEAD:{path}"),
+        }
+    }
+
+    fn command(&self) -> Result<Command> {
+        let mut command = Repository::open(self.root)?.command();
+        if let Some(index) = self.saved_index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        Ok(command)
+    }
+}
+
+impl StoredReader {
+    fn start(mut command: Command) -> Result<Self> {
+        let mut child = command
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        match (child.stdin.take(), child.stdout.take()) {
+            (Some(names), Some(objects)) => Ok(Self {
+                child,
+                names,
+                objects: std::io::BufReader::new(objects),
+            }),
+            _ => Err(Error::new("GIT_ERROR", "Git did not accept the file list")),
+        }
+    }
+
+    /// An error is anything but a whole answer to this name.
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.names.write_all(format!("{name}\n").as_bytes())?;
+        let mut header = Vec::new();
+        self.objects.read_until(b'\n', &mut header)?;
+        // "<name> missing", or "<object> <type> <size>" and then the bytes.
+        if header == format!("{name} missing\n").as_bytes() {
+            return Ok(None);
+        }
+        let header = String::from_utf8_lossy(&header);
+        let fields = header.trim_end().split(' ').collect::<Vec<_>>();
+        let (kind, size) = match fields[..] {
+            [_, kind, size] => (kind, size.parse::<u64>().ok()),
+            _ => ("", None),
+        };
+        let size = size.ok_or(std::io::ErrorKind::InvalidData)?;
+        let mut bytes = Vec::new();
+        (&mut self.objects).take(size).read_to_end(&mut bytes)?;
+        let mut end = [0];
+        self.objects.read_exact(&mut end)?;
+        if bytes.len() as u64 != size || end != *b"\n" {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok((kind == "blob").then_some(bytes))
+    }
+}
+
+impl Drop for StoredReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// One commit as a history list shows it.
@@ -1447,6 +1672,191 @@ pub(crate) fn changed_since(root: &Path, from: &str, paths: &[String]) -> Result
     Ok(changed)
 }
 
+/// What the vault's own history proves about its GitHub skills.
+#[derive(Default)]
+pub(crate) struct Imported {
+    /// Whether each file under `skills/` is executable. A file that any
+    /// commit gave another permission is left out: the last change may be the
+    /// user's own, not the source's.
+    pub executable: BTreeMap<String, bool>,
+    /// The metadata each skill had when Kinana itself imported or updated it.
+    pub written: BTreeMap<String, Vec<SkillMetadata>>,
+}
+
+/// Read `Imported`, stopping when `check` fails. Refuses a history cut short,
+/// which cannot tell, and fails when an object is not in the vault.
+pub(crate) fn imported(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<Imported> {
+    let repository = Repository::open(root)?;
+    if repository.root.join(".git/shallow").exists() {
+        return Err(unsafe_repository("The vault's Git history is incomplete"));
+    }
+    let git = |args: &[&str], input: String| {
+        checked(output_unless(
+            // A partial clone would ask its own remote for what it lacks and
+            // write it into the vault. Older Git knows only the second one.
+            repository
+                .command()
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .args(args),
+            input,
+            check,
+        )?)
+    };
+    let tree = git(
+        &["ls-tree", "-r", "-z", "--full-tree", "HEAD", "--", "skills"],
+        String::new(),
+    )?;
+    let mut executable = BTreeMap::new();
+    for entry in nul_paths(&tree.stdout)? {
+        if let Some((fields, path)) = entry.split_once('\t') {
+            executable.insert(path.to_owned(), fields.starts_with("100755 "));
+        }
+    }
+    let log = [
+        "log",
+        "--raw",
+        "-z",
+        "--format=",
+        "--no-abbrev",
+        "--no-renames",
+        "--root",
+        // The vault's attributes make every file binary, which `-G` skips.
+        "--text",
+    ];
+    let mut every = log.to_vec();
+    every.extend(["-m", "HEAD", "--", ":(top,literal)skills"]);
+    for (change, path) in raw_changes(&git(&every, String::new())?.stdout)? {
+        // The old and the new mode; an absent file has none.
+        for mode in change.split(' ').take(2) {
+            if mode != "000000"
+                && executable
+                    .get(path)
+                    .is_some_and(|is_executable| *is_executable != (mode == "100755"))
+            {
+                executable.remove(path);
+            }
+        }
+    }
+
+    // The commits `add` and `update` make, where they recorded the source.
+    // They also touch metadata they only add a location to.
+    let mut recorded = log.to_vec();
+    recorded.extend([
+        "--extended-regexp",
+        "--grep=^Import [0-9]+ skill\\(s\\); record discovered locations$",
+        "--grep=^Update source ",
+        "-G^[[:space:]]*(content_hash|commit) = ",
+        "HEAD",
+        "--",
+        ":(top,literal)meta",
+    ]);
+    let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (change, path) in raw_changes(&git(&recorded, String::new())?.stdout)? {
+        let id = path
+            .strip_prefix("meta/")
+            .and_then(|name| name.strip_suffix(".toml"));
+        if let (Some(id), Some(blob)) = (id, change.split(' ').nth(3))
+            && blob.bytes().any(|byte| byte != b'0')
+        {
+            ids.entry(blob.into()).or_default().insert(id.into());
+        }
+    }
+    let mut written: BTreeMap<String, Vec<SkillMetadata>> = BTreeMap::new();
+    let blobs = ids.keys().map(|blob| format!("{blob}\n")).collect();
+    let objects = git(&["cat-file", "--batch"], blobs)?;
+    let mut rest = objects.stdout.as_slice();
+    // `<blob> blob <size>`, the bytes and a line end.
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..end]).to_string();
+        rest = &rest[end + 1..];
+        let [blob, "blob", size] = header.split(' ').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let bytes = size
+            .parse::<usize>()
+            .ok()
+            .and_then(|size| rest.split_at_checked(size))
+            .ok_or_else(|| Error::new("GIT_ERROR", "Truncated Git object"))?;
+        rest = bytes.1.get(1..).unwrap_or_default();
+        if let Ok(meta) = toml::from_str::<SkillMetadata>(&String::from_utf8_lossy(bytes.0)) {
+            for id in ids.get(blob).into_iter().flatten() {
+                written.entry(id.clone()).or_default().push(meta.clone());
+            }
+        }
+    }
+    Ok(Imported {
+        executable,
+        written,
+    })
+}
+
+/// `log --raw -z --format=`: `<old mode> <new mode> <old id> <new id> <kind>`
+/// and the path of each change.
+fn raw_changes(bytes: &[u8]) -> Result<Vec<(&str, &str)>> {
+    let mut fields = nul_paths(bytes)?.into_iter();
+    let mut changes = Vec::new();
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        changes.push((change.trim_start_matches(['\n', ':']), path));
+    }
+    Ok(changes)
+}
+
+/// `Command::output`, starting in turn with the processes of running fetches.
+fn started(command: &mut Command) -> Result<Output> {
+    let child = crate::sources::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    Ok(child.wait_with_output()?)
+}
+
+/// `started` with `input`, for work beside running fetches: it is
+/// stopped when `check` fails.
+fn output_unless(
+    command: &mut Command,
+    input: String,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Output> {
+    check()?;
+    let mut child = crate::sources::spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let missing = || Error::new("GIT_ERROR", "Git started without its pipes");
+    let mut stdin = child.stdin.take().ok_or_else(missing)?;
+    let mut stdout = child.stdout.take().ok_or_else(missing)?;
+    let mut stderr = child.stderr.take().ok_or_else(missing)?;
+    std::thread::scope(|scope| {
+        // Git answers while it still reads its input. A write or read that
+        // fails belongs to a Git that ended, and its status says so.
+        scope.spawn(move || stdin.write_all(input.as_bytes()));
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let output = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let mut pause = std::time::Duration::from_millis(1);
+        while !(output.is_finished() && errors.is_finished()) {
+            if let Err(stopped) = check() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(stopped);
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(25));
+        }
+        let failed = || Error::new("GIT_ERROR", "Git output worker failed");
+        Ok(Output {
+            status: child.wait()?,
+            stdout: output.join().map_err(|_| failed())??,
+            stderr: errors.join().map_err(|_| failed())??,
+        })
+    })
+}
+
 /// Paths Git tracks under `prefix`, relative to the vault root. Read from the
 /// index; callers have already required it to match `HEAD` and the files.
 pub(crate) fn tracked_under(root: &Path, prefix: &str) -> Result<BTreeSet<String>> {
@@ -1523,38 +1933,35 @@ pub(crate) fn skills_added_by_head(root: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn safe_git_metadata(path: &Path) -> Option<PathBuf> {
+/// The folder holding the nearest `.git` above (or at) `path`, when that
+/// `.git` is a real directory.
+fn containing_repository(path: &Path) -> Option<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
     for parent in absolute.ancestors() {
-        let git = parent.join(".git");
-        let Ok(metadata) = fs::symlink_metadata(&git) else {
+        let Ok(metadata) = fs::symlink_metadata(parent.join(".git")) else {
             continue;
         };
         // A worktree indirection or symlink is not followed merely to obtain a hint.
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return None;
         }
-        for name in ["config", "HEAD", "packed-refs", "refs"] {
-            let target = git.join(name);
-            if !target.exists() {
-                continue;
-            }
-            for entry in walkdir::WalkDir::new(&target).follow_links(false) {
-                let Ok(entry) = entry else {
-                    return None;
-                };
-                if entry.file_type().is_symlink() {
-                    return None;
-                }
-            }
-        }
         return Some(parent.to_path_buf());
     }
     None
+}
+
+fn git_metadata_has_links(repository: &Path) -> bool {
+    let git = repository.join(".git");
+    ["config", "HEAD", "packed-refs", "refs"]
+        .iter()
+        .map(|name| git.join(name))
+        .filter(|target| target.exists())
+        .flat_map(|target| walkdir::WalkDir::new(target).follow_links(false))
+        .any(|entry| entry.map_or(true, |entry| entry.file_type().is_symlink()))
 }
 
 /// Persist only hierarchical network origins. Local paths and ambiguous Git
@@ -1572,70 +1979,264 @@ pub(crate) fn public_remote(raw: &str) -> Option<String> {
 }
 
 pub fn remote_hint(path: &Path) -> SourceInfo {
-    remote_hint_excluding(path, &[])
+    containing_repository(path)
+        .and_then(|repository| Provenance::read(path, &repository, &[], 1, &Running::default()))
+        .map_or_else(SourceInfo::default, |provenance| provenance.hint(path))
 }
 
-pub(crate) fn remote_hint_excluding(path: &Path, excluded_roots: &[PathBuf]) -> SourceInfo {
-    let mut source = SourceInfo::default();
-    let Some(repository) = safe_git_metadata(path) else {
-        return source;
-    };
-    let excluded_roots: Vec<_> = std::iter::once(repository)
-        .chain(excluded_roots.iter().cloned())
-        .collect();
-    // The command runs inside the selected skill, but no executable from its
-    // containing repository or another selected scan root may be launched.
-    let Ok(git) = crate::executables::git(&excluded_roots) else {
-        return source;
-    };
-    let provenance_command = || command_with(&git, path);
-    let Ok(output) = provenance_command()
-        .args([
+/// The Git process one thread waits for, so that another thread can end it.
+#[derive(Default)]
+struct Running(Mutex<RunningState>);
+#[derive(Default)]
+struct RunningState {
+    stopped: bool,
+    child: Option<Child>,
+}
+
+impl Running {
+    fn state(&self) -> MutexGuard<'_, RunningState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The status and standard output, or nothing once stopped.
+    fn output(&self, command: &mut Command) -> Option<(ExitStatus, Vec<u8>)> {
+        use std::io::Read;
+        let mut stdout = {
+            let mut state = self.state();
+            if state.stopped {
+                return None;
+            }
+            let mut child = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take();
+            state.child = Some(child);
+            stdout?
+        };
+        let mut bytes = Vec::new();
+        let read = stdout.read_to_end(&mut bytes);
+        // The child stays in place until it has been waited for, so `stop`
+        // never signals a process ID that was given to another process.
+        let mut state = self.state();
+        let status = state.child.as_mut()?.wait().ok()?;
+        state.child = None;
+        read.ok()?;
+        Some((status, bytes))
+    }
+
+    fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        if let Some(child) = &mut state.child {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// What Git says about the repository it finds from a folder.
+struct Provenance {
+    url: Option<String>,
+    commit: Option<String>,
+    root: Option<String>,
+}
+
+impl Provenance {
+    /// Runs Git in `directory`, whose nearest `.git` is in `repository`. A
+    /// failed command is run up to `attempts` times.
+    fn read(
+        directory: &Path,
+        repository: &Path,
+        excluded_roots: &[PathBuf],
+        attempts: usize,
+        running: &Running,
+    ) -> Option<Self> {
+        if git_metadata_has_links(repository) {
+            return None;
+        }
+        let excluded_roots: Vec<_> = std::iter::once(repository.to_path_buf())
+            .chain(excluded_roots.iter().cloned())
+            .collect();
+        // The command runs inside the selected repository, but no executable
+        // from it or from another selected scan root may be launched.
+        let git = crate::executables::git(&excluded_roots).ok()?;
+        let answer = |arguments: &[&str]| {
+            for _ in 0..attempts {
+                match running.output(command_with(&git, directory).args(arguments)) {
+                    Some((status, stdout)) if status.success() => {
+                        return Some(String::from_utf8_lossy(&stdout).into_owned());
+                    }
+                    // `git config` found no remote: an answer, not a failure.
+                    Some((status, _)) if status.code() == Some(1) => return None,
+                    _ => {}
+                }
+            }
+            None
+        };
+        let text = answer(&[
             "config",
             "--local",
             "--no-includes",
             "--null",
             "--get-regexp",
             r"^remote\..*\.url$",
-        ])
-        .output()
-    else {
-        return source;
-    };
-    if !output.status.success() {
-        return source;
+        ])?;
+        let mut remotes = text
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .filter(|(_, url)| !url.trim().is_empty())
+            .collect::<Vec<_>>();
+        remotes.sort_by_key(|(name, _)| (*name != "remote.origin.url", *name));
+        let (_, url) = remotes.first()?;
+        Some(Self {
+            url: public_remote(url),
+            commit: answer(&["rev-parse", "HEAD"])
+                .map(|commit| commit.trim().to_owned())
+                .filter(|commit| !commit.is_empty()),
+            root: answer(&["rev-parse", "--show-toplevel"]).map(|root| root.trim().to_owned()),
+        })
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut remotes = text
-        .split('\0')
-        .filter_map(|entry| entry.split_once('\n'))
-        .filter(|(_, url)| !url.trim().is_empty())
-        .collect::<Vec<_>>();
-    remotes.sort_by_key(|(name, _)| (*name != "remote.origin.url", *name));
-    let Some((_, url)) = remotes.first() else {
-        return source;
-    };
-    source.kind = "scan".into();
-    source.url = public_remote(url);
-    if let Ok(output) = provenance_command().args(["rev-parse", "HEAD"]).output()
-        && output.status.success()
-    {
-        let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !commit.is_empty() {
-            source.commit = Some(commit);
+
+    fn hint(&self, path: &Path) -> SourceInfo {
+        SourceInfo {
+            kind: "scan".into(),
+            url: self.url.clone(),
+            commit: self.commit.clone(),
+            subpath: self
+                .root
+                .as_ref()
+                .and_then(|root| path.strip_prefix(root).ok())
+                .map(|subpath| subpath.to_string_lossy().replace('\\', "/")),
+            ..SourceInfo::default()
         }
     }
-    if let Ok(output) = provenance_command()
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        && output.status.success()
-    {
-        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if let Ok(subpath) = path.strip_prefix(root) {
-            source.subpath = Some(subpath.to_string_lossy().replace('\\', "/"));
-        }
+}
+
+#[cfg(unix)]
+fn device(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(fs::symlink_metadata(path).ok()?.dev())
+}
+#[cfg(not(unix))]
+fn device(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether Git started in `path` must give the answers it gives in
+/// `repository`. Git does not simply take the nearest `.git`: on its way up it
+/// also accepts a bare repository (a folder with its own `HEAD`) and stops at
+/// a mount point, and `rev-parse HEAD` reads a file named `HEAD` where it
+/// runs. Anything not provably absent means the folder is asked on its own.
+fn answers_like_repository(path: &Path, repository: &Path) -> bool {
+    let absent = |path: PathBuf| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let Some(repository_device) = device(repository) else {
+        return false;
+    };
+    path.starts_with(repository)
+        && absent(repository.join("HEAD"))
+        && path
+            .ancestors()
+            .take_while(|folder| *folder != repository)
+            .all(|folder| {
+                absent(folder.join(".git"))
+                    && absent(folder.join("HEAD"))
+                    && device(folder) == Some(repository_device)
+            })
+}
+
+/// Repositories asked at once. Each worker mostly waits for a Git process.
+const HINT_WORKERS: usize = 8;
+
+/// The hint of each absolute folder in `paths`, in that order. Git is asked
+/// once per repository, never outside one, and nothing is kept between calls.
+/// `check` runs on the calling thread only; when it fails, no further
+/// repository is started and the Git processes still running are ended.
+pub(crate) fn remote_hints_excluding(
+    paths: &[PathBuf],
+    excluded_roots: &[PathBuf],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<SourceInfo>> {
+    struct Question {
+        directory: PathBuf,
+        repository: PathBuf,
+        folders: Vec<usize>,
     }
-    source
+    let mut questions = Vec::<Question>::new();
+    let mut shared = BTreeMap::<PathBuf, usize>::new();
+    for (index, path) in paths.iter().enumerate() {
+        check()?;
+        let Some(repository) = containing_repository(path) else {
+            continue;
+        };
+        let directory = if answers_like_repository(path, &repository) {
+            if let Some(&question) = shared.get(&repository) {
+                questions[question].folders.push(index);
+                continue;
+            }
+            shared.insert(repository.clone(), questions.len());
+            repository.clone()
+        } else {
+            path.clone()
+        };
+        questions.push(Question {
+            directory,
+            repository,
+            folders: vec![index],
+        });
+    }
+
+    let mut hints = vec![SourceInfo::default(); paths.len()];
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(HINT_WORKERS)
+        .min(questions.len());
+    let next = AtomicUsize::new(0);
+    let running = (0..workers).map(|_| Running::default()).collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        let (sender, answers) = mpsc::channel();
+        for running in &running {
+            let sender = sender.clone();
+            let (questions, next) = (&questions, &next);
+            scope.spawn(move || {
+                while !running.state().stopped
+                    && let Some(question) = questions.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    // One passing failure must not cost every folder its hint.
+                    let attempts = if question.folders.len() > 1 { 2 } else { 1 };
+                    let answer = Provenance::read(
+                        &question.directory,
+                        &question.repository,
+                        excluded_roots,
+                        attempts,
+                        running,
+                    );
+                    if sender.send((question, answer)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        loop {
+            match answers.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok((question, Some(provenance))) => {
+                    for &index in &question.folders {
+                        hints[index] = provenance.hint(&paths[index]);
+                    }
+                }
+                Ok((_, None)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            if let Err(error) = check() {
+                running.iter().for_each(Running::stop);
+                return Err(error);
+            }
+        }
+    })?;
+    Ok(hints)
 }
 
 /// Local configuration only: never fetch, push or start a remote helper.
@@ -1686,4 +2287,509 @@ pub(crate) fn configure_remote(root: &Path, url: &str) -> Result<()> {
             .output()?,
     )?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "kinana-hints-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn folder(&self, relative: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+        /// A repository with one commit and, unless empty, this `origin`.
+        fn repository(&self, relative: &str, origin: &str) -> PathBuf {
+            let root = self.folder(relative);
+            git(&root, &["init", "--quiet", "--template="]);
+            commit(&root);
+            if !origin.is_empty() {
+                git(&root, &["remote", "add", "origin", origin]);
+            }
+            root
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(root: &Path, arguments: &[&str]) {
+        let output = command_with(&crate::executables::git(&[]).unwrap(), root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "protocol.file.allow=always"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fn commit(root: &Path) {
+        git(root, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+    }
+
+    /// The per-folder reader used before hints were asked per repository.
+    fn one_by_one(path: &Path, excluded_roots: &[PathBuf]) -> SourceInfo {
+        let mut source = SourceInfo::default();
+        let Some(repository) =
+            containing_repository(path).filter(|repository| !git_metadata_has_links(repository))
+        else {
+            return source;
+        };
+        let excluded_roots: Vec<_> = std::iter::once(repository)
+            .chain(excluded_roots.iter().cloned())
+            .collect();
+        let Ok(git) = crate::executables::git(&excluded_roots) else {
+            return source;
+        };
+        let run = |arguments: &[&str]| command_with(&git, path).args(arguments).output().unwrap();
+        let output = run(&[
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.url$",
+        ]);
+        if !output.status.success() {
+            return source;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut remotes = text
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .filter(|(_, url)| !url.trim().is_empty())
+            .collect::<Vec<_>>();
+        remotes.sort_by_key(|(name, _)| (*name != "remote.origin.url", *name));
+        let Some((_, url)) = remotes.first() else {
+            return source;
+        };
+        source.kind = "scan".into();
+        source.url = public_remote(url);
+        let output = run(&["rev-parse", "HEAD"]);
+        if output.status.success() {
+            let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !commit.is_empty() {
+                source.commit = Some(commit);
+            }
+        }
+        let output = run(&["rev-parse", "--show-toplevel"]);
+        if output.status.success() {
+            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if let Ok(subpath) = path.strip_prefix(root) {
+                source.subpath = Some(subpath.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        source
+    }
+
+    /// Every way the owner of a folder can differ from the nearest `.git`, or
+    /// an answer can differ between folders of one repository.
+    fn layouts(temp: &Scratch) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut add = |relative: &str| {
+            for name in ["a", "b"] {
+                paths.push(temp.folder(&format!("{relative}/.claude/skills/{name}")));
+            }
+        };
+
+        // An ordinary repository that also contains all the cases below it.
+        let outer = temp.repository("outer", "https://user:secret@example.com/outer.git?x=1");
+        add("outer");
+        add("outer/deep/er");
+        // Its own repository; one Git rejects, so the outer one owns it; and
+        // a bare one, which Git accepts without any `.git`.
+        temp.repository("outer/nested", "https://example.com/nested.git");
+        add("outer/nested");
+        temp.folder("outer/broken/.git");
+        add("outer/broken");
+        let bare = temp.folder("outer/bare.git");
+        git(&bare, &["init", "--quiet", "--bare", "--template="]);
+        git(
+            &bare,
+            &["remote", "add", "origin", "https://example.com/bare.git"],
+        );
+        add("outer/bare.git/tools");
+        // `.git` as a file: a linked worktree and a submodule.
+        git(&outer, &["worktree", "add", "--quiet", "--detach", "tree"]);
+        add("outer/tree");
+        let library = temp.repository("library", "https://example.com/library.git");
+        git(
+            &outer,
+            &[
+                "submodule",
+                "--quiet",
+                "add",
+                library.to_str().unwrap(),
+                "module",
+            ],
+        );
+        add("outer/module");
+
+        // Before the first commit, `rev-parse HEAD` reads a file of that name.
+        let unborn = temp.folder("unborn");
+        git(&unborn, &["init", "--quiet", "--template="]);
+        git(
+            &unborn,
+            &["remote", "add", "origin", "https://example.com/unborn.git"],
+        );
+        for name in ["a-file", "plain", "z-file"] {
+            add(&format!("unborn/{name}"));
+        }
+        for name in ["a-file", "z-file"] {
+            let skill = temp.0.join(format!("unborn/{name}/.claude/skills/a"));
+            fs::write(skill.join("HEAD"), "text\n").unwrap();
+        }
+
+        temp.repository("no-remote", "");
+        add("no-remote");
+        temp.repository("local-remote", "/some/private/folder");
+        add("local-remote");
+        let upstream = temp.repository("upstream", "");
+        for (name, url) in [
+            ("z", "https://example.com/z"),
+            ("m", "https://example.com/m"),
+        ] {
+            git(&upstream, &["remote", "add", name, url]);
+        }
+        add("upstream");
+        temp.repository("spaced ", "https://example.com/spaced.git");
+        add("spaced ");
+        temp.repository("مهارات e\u{301}", "https://example.com/unicode.git");
+        add("مهارات e\u{301}");
+        for (name, key, value) in [
+            ("elsewhere", "core.worktree", "../../library"),
+            ("inside", "core.worktree", "../.claude"),
+            ("no-tree", "core.bare", "true"),
+        ] {
+            let root = temp.repository(name, "https://example.com/configured.git");
+            git(&root, &["config", key, value]);
+            add(name);
+        }
+        let corrupt = temp.repository("corrupt", "https://example.com/corrupt.git");
+        fs::write(corrupt.join(".git/config"), "[remote \"origin\"\nurl =").unwrap();
+        add("corrupt");
+
+        let linked = temp.repository("linked-ref", "https://example.com/linked.git");
+        std::os::unix::fs::symlink("main", linked.join(".git/refs/heads/link")).unwrap();
+        add("linked-ref");
+        temp.folder("linked-git");
+        std::os::unix::fs::symlink("../library/.git", temp.0.join("linked-git/.git")).unwrap();
+        add("linked-git");
+        add("outside");
+
+        // A folder that is itself the root of a repository, with one below it.
+        paths.push(temp.repository("own", "https://example.com/own.git"));
+        paths.push(temp.folder("own/child"));
+        // Inside Git's own metadata.
+        paths.push(temp.folder("library/.git/.claude/skills/a"));
+        paths
+    }
+
+    fn json(hints: &[SourceInfo]) -> Vec<String> {
+        hints
+            .iter()
+            .map(|hint| serde_json::to_string(hint).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn hints_asked_per_repository_equal_hints_asked_per_folder() {
+        let temp = Scratch::new();
+        let mut paths = layouts(&temp);
+        let excluded = [temp.0.clone()];
+        for _ in 0..2 {
+            let expected = paths
+                .iter()
+                .map(|path| one_by_one(path, &excluded))
+                .collect::<Vec<_>>();
+            let hints = remote_hints_excluding(&paths, &excluded, &|| Ok(())).unwrap();
+            for ((path, hint), expected) in paths.iter().zip(json(&hints)).zip(json(&expected)) {
+                assert_eq!(hint, expected, "{}", path.display());
+            }
+            // Whichever folder of a repository comes first, nothing changes.
+            paths.reverse();
+        }
+        let hint = |relative: &str| remote_hint(&temp.0.join(relative));
+        assert_eq!(
+            hint("outer/bare.git/tools/.claude/skills/a").url.as_deref(),
+            Some("https://example.com/bare.git")
+        );
+        assert_eq!(
+            hint("outer/broken/.claude/skills/a").url.as_deref(),
+            Some("https://example.com/outer.git")
+        );
+        assert_eq!(
+            hint("unborn/a-file/.claude/skills/a").commit.as_deref(),
+            Some("HEAD")
+        );
+        assert_eq!(hint("unborn/plain/.claude/skills/a").commit, None);
+        assert_eq!(hint("own").subpath.as_deref(), Some(""));
+        for none in ["outer/tree", "outer/module", "linked-git", "linked-ref"] {
+            assert_eq!(hint(&format!("{none}/.claude/skills/a")).kind, "unknown");
+        }
+    }
+
+    /// Opening a FIFO nobody writes to blocks, so Git hangs on this `config`.
+    #[test]
+    fn cancelling_ends_a_git_process_that_hangs() {
+        let temp = Scratch::new();
+        let paths = ["hangs/a", "hangs/b", "fine/a"].map(|path| temp.folder(path));
+        for name in ["hangs", "fine"] {
+            temp.repository(name, "https://example.com/r.git");
+        }
+        let config = temp.0.join("hangs/.git/config");
+        fs::remove_file(&config).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(&config)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Cancelled well after Git has started and the other answer is in.
+        let checks = Cell::new(0);
+        let error = remote_hints_excluding(&paths, &[], &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() > paths.len() + 10 {
+                return Err(Error::new("CANCELLED", "stop"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "CANCELLED");
+    }
+
+    #[test]
+    fn hints_stop_when_the_scan_is_cancelled() {
+        let temp = Scratch::new();
+        let paths = (0..4)
+            .map(|index| {
+                temp.repository(&format!("r{index}"), "https://example.com/r.git");
+                temp.folder(&format!("r{index}/skill"))
+            })
+            .collect::<Vec<_>>();
+        // The first checks precede each folder; the next one follows an answer.
+        for allowed in [0, paths.len()] {
+            let checks = Cell::new(0);
+            let error = remote_hints_excluding(&paths, &[], &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() > allowed {
+                    return Err(Error::new("CANCELLED", "stop"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "CANCELLED");
+            assert_eq!(checks.get(), allowed + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod approval_memory_tests {
+    use super::{ApprovalTimes, KEPT_BYTES, small_enough};
+
+    #[test]
+    fn an_approval_history_over_the_bound_is_not_kept() {
+        let of = |text: usize| {
+            ApprovalTimes::from([("skill".into(), [" ".repeat(text)].into_iter().collect())])
+        };
+        assert!(small_enough(&of(20)));
+        assert!(!small_enough(&of(KEPT_BYTES)));
+        let many = (0..100_000)
+            .map(|n| (format!("skill-{n}"), ["2026-12-01T10:00:00Z".into()].into()))
+            .collect();
+        assert!(!small_enough(&many));
+    }
+}
+
+#[cfg(test)]
+mod stored_files_tests {
+    use super::*;
+
+    // How each file was read before one reader served the list.
+
+    /// The bytes Git's index holds for `path` (stage 0), or `None` when it has no
+    /// entry. Raw object bytes: no filter or conversion runs.
+    fn index_file(root: &Path, path: &str, saved_index: &Path) -> Result<Option<Vec<u8>>> {
+        let repository = Repository::open(root)?;
+        let output = repository
+            .command()
+            .env("GIT_INDEX_FILE", saved_index)
+            .args(["cat-file", "blob", &format!(":0:{path}")])
+            .output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// The bytes of `path` in the last commit, or `None` when it has none.
+    /// Reads the object only: no filter, conversion or checkout runs.
+    fn head_file(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+        let repository = Repository::open(root)?;
+        let output = repository
+            .command()
+            .args(["cat-file", "blob", &format!("HEAD:{path}")])
+            .output()?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+
+    /// A vault with awkward names, and the names to ask for.
+    fn vault(name: &str) -> (PathBuf, Vec<String>) {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kinana-stored-files-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        crate::vault::Vault::new(root.join("vault"), root.join("index.db"))
+            .init(false)
+            .unwrap();
+        let root = root.join("vault");
+        let mut names = Vec::new();
+        for (name, bytes) in [
+            ("skills/a/SKILL.md", &b"# A\n"[..]),
+            ("skills/a/empty", b""),
+            ("skills/a/no line end", b"x"),
+            ("skills/a/binary", b"\0\n\xff missing\n"),
+            ("skills/a/line\nbreak", b"line"),
+            ("skills/a/return\r", b"return"),
+            ("skills/a/ends missing", b"missing"),
+            ("skills/a/\u{645}\u{647}\u{627}\u{631}\u{629}", b"name"),
+            ("skills/a/z", b"last"),
+        ] {
+            fs::create_dir_all(root.join("skills/a")).unwrap();
+            fs::write(root.join(name), bytes).unwrap();
+            names.push(name.to_owned());
+        }
+        fs::write(root.join("skills/a/large"), vec![b'l'; 3_000_000]).unwrap();
+        names.push("skills/a/large".into());
+        commit(&root, "Files").unwrap();
+        // A folder, no such file, and a line break in a name that is not there.
+        for name in ["skills/a", "skills/none", "skills/no\nne"] {
+            names.insert(3, name.to_owned());
+        }
+        (root, names)
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Repository::open(root)
+            .unwrap()
+            .identity_command()
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn remove(root: &Path) {
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    /// Every file from one reader and as before, from the commit and an index.
+    fn same(root: &Path, names: &[String]) -> usize {
+        let saved = root.parent().unwrap().join("saved-index");
+        fs::copy(root.join(".git/index"), &saved).unwrap();
+        let mut head = StoredFiles::head(root);
+        let mut index = StoredFiles::index(root, &saved);
+        let mut found = 0;
+        for name in names {
+            let now = head.read(name).unwrap();
+            assert!(now == head_file(root, name).unwrap(), "{name:?}");
+            let staged = index.read(name).unwrap();
+            assert!(
+                staged == index_file(root, name, &saved).unwrap(),
+                "{name:?}"
+            );
+            found += usize::from(now.is_some());
+        }
+        head.finish().unwrap();
+        index.finish().unwrap();
+        found
+    }
+
+    #[test]
+    fn one_reader_gives_the_bytes_each_file_had_alone() {
+        let (root, names) = vault("same");
+        assert_eq!(same(&root, &names), 10);
+        // The index holds other bytes, and a file the commit does not have.
+        fs::write(root.join("skills/a/z"), "staged").unwrap();
+        fs::write(root.join("skills/a/new"), "new").unwrap();
+        git(&root, &["add", "--", "skills/a/z", "skills/a/new"]);
+        assert_eq!(
+            same(&root, &[names, vec!["skills/a/new".into()]].concat()),
+            10
+        );
+        remove(&root);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_object_costs_only_its_own_file() {
+        let (root, _) = vault("damaged");
+        let names = ["SKILL.md", "z", "large", "empty"].map(|name| format!("skills/a/{name}"));
+        for name in &names[..3] {
+            let id = git(&root, &["rev-parse", &format!("HEAD:{name}")]);
+            let object = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+            let kept = fs::read(&object).unwrap();
+            fs::remove_file(&object).unwrap();
+            assert_eq!(same(&root, &names), 3, "{name} missing");
+            let mut cut = kept.clone();
+            cut.truncate(kept.len() / 2);
+            for bytes in [cut, Vec::new()] {
+                fs::write(&object, bytes).unwrap();
+                assert_eq!(same(&root, &names), 3, "{name} damaged");
+            }
+            fs::write(&object, kept).unwrap();
+            assert_eq!(same(&root, &names), 4);
+        }
+        remove(&root);
+    }
+
+    #[test]
+    fn a_repository_changed_while_the_list_is_read() {
+        let (root, _) = vault("changed");
+        let mut files = StoredFiles::head(&root);
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"last");
+        // A new last commit is seen at once, as when each file was read alone.
+        fs::write(root.join("skills/a/z"), "newer").unwrap();
+        commit(&root, "Newer").unwrap();
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"newer");
+        git(&root, &["repack", "-adq"]);
+        assert_eq!(files.read("skills/a/SKILL.md").unwrap().unwrap(), b"# A\n");
+        // A reader that stopped is replaced.
+        files.reader.as_mut().unwrap().child.kill().unwrap();
+        files.reader.as_mut().unwrap().child.wait().unwrap();
+        assert_eq!(files.read("skills/a/z").unwrap().unwrap(), b"newer");
+        assert_eq!(files.read("skills/a/empty").unwrap().unwrap(), b"");
+        // An operation or a redirection that began meanwhile is refused.
+        for (name, code) in [
+            ("MERGE_HEAD", "GIT_BUSY"),
+            ("commondir", "GIT_UNSAFE_REPOSITORY"),
+        ] {
+            let mut files = StoredFiles::head(&root);
+            files.read("skills/a/z").unwrap();
+            fs::write(root.join(".git").join(name), "/elsewhere\n").unwrap();
+            assert_eq!(files.finish().unwrap_err().code, code);
+            let mut late = StoredFiles::head(&root);
+            assert_eq!(late.read("skills/a/z").unwrap_err().code, code);
+            fs::remove_file(root.join(".git").join(name)).unwrap();
+        }
+        remove(&root);
+    }
 }

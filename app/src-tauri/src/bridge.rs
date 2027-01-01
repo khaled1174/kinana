@@ -998,14 +998,20 @@ pub fn import_status(state: tauri::State<'_, Desktop>) -> Result<ImportStatus, E
         .map_err(|_| busy())?
         .clone()
         .ok_or_else(|| Error::new("NO_IMPORT", "No prepared import"))?;
+    import_job_status(&job)
+}
+fn import_job_status(job: &ImportJob) -> Result<ImportStatus, Error> {
     let s = job.state.lock().map_err(|_| busy())?;
     Ok(ImportStatus {
         prepared: s.source.is_some(),
         stage: job.control.progress(),
         done: s.done,
+        // While the import saves, the job still holds the preview for the
+        // checks of its confirmation. The window has it already.
         report: s
             .report
             .as_ref()
+            .filter(|_| s.done)
             .map(core::diagnostics::import)
             .transpose()
             .map_err(|e| Error::new("SERIALIZE_ERROR", e.to_string()))?,
@@ -1839,6 +1845,9 @@ pub fn scan_status(state: tauri::State<'_, Desktop>) -> Result<ScanStatus, Error
         .map_err(|_| busy())?
         .clone()
         .ok_or_else(|| Error::new("NO_SCAN", "No scan operation"))?;
+    scan_job_status(&job)
+}
+fn scan_job_status(job: &ScanJob) -> Result<ScanStatus, Error> {
     let result = job.result.lock().map_err(|_| busy())?;
     let (completed, total) = job.control.counts();
     Ok(ScanStatus {
@@ -1847,9 +1856,11 @@ pub fn scan_status(state: tauri::State<'_, Desktop>) -> Result<ScanStatus, Error
         stage: job.control.progress(),
         completed,
         total,
+        // As in import_job_status: the held preview is not sent on every poll.
         report: result
             .report
             .as_ref()
+            .filter(|_| result.done)
             .map(core::diagnostics::import)
             .transpose()?,
         error: result
@@ -2653,5 +2664,135 @@ mod improvement_tests {
         );
         let view = revert_view(same);
         assert!(view.built_diff.is_none() && view.meta_diff.is_none());
+    }
+}
+
+#[cfg(test)]
+mod job_report_tests {
+    use super::*;
+
+    fn preview(name: &str) -> (PathBuf, Vault, Vec<PathBuf>, core::ImportReport) {
+        let home = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kinana-desktop-{name}-{}", std::process::id()));
+        let found = home.join("found");
+        for id in ["one", "two"] {
+            let skill = found.join(".claude/skills").join(id);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: Use for {id}.\n---\nBody\n"),
+            )
+            .unwrap();
+        }
+        let vault = Vault::new(home.join("KinanaVault"), home.join("index.sqlite"));
+        vault.init(false).unwrap();
+        let roots = vec![found];
+        let report = core::import::import_scan_controlled(
+            &vault,
+            &roots,
+            &core::ImportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.items.len(), 2);
+        (home, vault, roots, report)
+    }
+    fn cancelled() -> Error {
+        Error::new("CANCELLED", "Cancelled")
+    }
+
+    /// A poll during an import carried the whole preview again. The report
+    /// goes out when the job ends, to every poll after that, and also beside
+    /// the error of a cancelled or failed import, which returns to its list.
+    #[test]
+    fn a_scan_sends_its_report_only_when_done() {
+        let (home, vault, roots, report) = preview("scan-report");
+        let expected = core::diagnostics::import(&report).unwrap();
+        let job = ScanJob {
+            control: Default::default(),
+            result: Mutex::new(Default::default()),
+            vault,
+            roots,
+        };
+        let status = || serde_json::to_value(scan_job_status(&job).unwrap()).unwrap();
+        assert!(status()["report"].is_null(), "no report before the scan");
+
+        {
+            let mut result = job.result.lock().unwrap();
+            result.report = Some(report);
+            result.done = true;
+        }
+        assert_eq!(status()["report"], expected);
+        assert_eq!(status()["report"], expected, "a second poll lost it");
+
+        job.result.lock().unwrap().done = false;
+        let running = status();
+        assert!(running["report"].is_null(), "the preview was sent again");
+        assert_eq!(
+            running.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "completed",
+                "done",
+                "error",
+                "imported",
+                "report",
+                "stage",
+                "total"
+            ]
+        );
+        assert!(job.result.lock().unwrap().report.is_some());
+
+        {
+            let mut result = job.result.lock().unwrap();
+            result.error = Some(cancelled());
+            result.done = true;
+        }
+        let ended = status();
+        assert_eq!(ended["error"]["code"], "CANCELLED");
+        assert_eq!(ended["report"], expected);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_import_sends_its_report_only_when_done() {
+        let (home, vault, _, report) = preview("import-report");
+        let expected = core::diagnostics::import(&report).unwrap();
+        let mut slot = None;
+        let Ok((job, _)) = claim_import(&mut slot, vault, "x".into(), &home) else {
+            panic!("the import slot was free");
+        };
+        let status = || serde_json::to_value(import_job_status(&job).unwrap()).unwrap();
+        assert!(status()["report"].is_null(), "no report before the preview");
+
+        {
+            let mut state = job.state.lock().unwrap();
+            state.report = Some(report);
+            state.done = true;
+        }
+        assert_eq!(status()["report"], expected);
+        assert_eq!(status()["report"], expected, "a second poll lost it");
+
+        job.state.lock().unwrap().done = false;
+        let running = status();
+        assert!(running["report"].is_null(), "the preview was sent again");
+        assert_eq!(
+            running.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["done", "error", "prepared", "report", "stage"]
+        );
+
+        {
+            let mut state = job.state.lock().unwrap();
+            state.error = Some(cancelled());
+            state.done = true;
+        }
+        let ended = status();
+        assert_eq!(ended["error"]["code"], "CANCELLED");
+        assert_eq!(ended["report"], expected);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

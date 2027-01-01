@@ -189,20 +189,21 @@ impl Scratch {
                 .root
                 .file_name()
                 .ok_or_else(|| Error::new("IO_ERROR", "Source scratch has no name"))?;
-            let mut child = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(GUARD_SCRIPT)
-                .arg("kinana-source-guard")
-                .arg(parent)
-                .arg(name)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .current_dir("/")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()?;
+            let mut child = spawn(
+                Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(GUARD_SCRIPT)
+                    .arg("kinana-source-guard")
+                    .arg(parent)
+                    .arg(name)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .current_dir("/")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0),
+            )?;
             let input = child
                 .stdin
                 .take()
@@ -412,6 +413,11 @@ pub fn prepare_controlled(
     Ok(source)
 }
 
+/// How long a remote may stay silent when asked for a reference's commit. The
+/// longest wait is about three round trips, 1 second at 300 ms and 9 at 3000;
+/// the rest is margin. The download keeps `FetchLimits::time`.
+const QUESTION_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Limits for one GitHub fetch (owner, 0.11 item 1: the ZIP numbers). Only
 /// tests lower them; the application always uses `FetchLimits::default()`.
 #[doc(hidden)]
@@ -460,11 +466,13 @@ pub fn prepare_github_with_limits(
 struct Fetch<'a> {
     control: &'a crate::import::ImportControl,
     limits: FetchLimits,
-    deadline: std::time::Instant,
+    deadline: std::cell::Cell<std::time::Instant>,
     /// The watcher of the scratch the Git commands write to (sec1-1).
     guard: std::cell::RefCell<Option<GuardLink>>,
     /// Git's private, empty HOME inside that scratch (sec1-5).
     home: std::cell::RefCell<Option<PathBuf>>,
+    /// The size the scratch was last seen at, and when it reached it.
+    grew: std::cell::Cell<Option<(u64, std::time::Instant)>>,
     /// Download only these folders' files.
     folders: Option<folders::Folders>,
 }
@@ -474,11 +482,26 @@ impl<'a> Fetch<'a> {
         Self {
             control,
             limits,
-            deadline: std::time::Instant::now() + limits.time,
+            deadline: std::cell::Cell::new(std::time::Instant::now() + limits.time),
             guard: std::cell::RefCell::new(None),
             home: std::cell::RefCell::new(None),
+            grew: std::cell::Cell::new(None),
             folders: None,
         }
+    }
+
+    /// Give the following Git commands the whole time again.
+    fn restart_clock(&self) {
+        self.deadline
+            .set(std::time::Instant::now() + self.limits.time);
+    }
+
+    /// Whether data was still arriving, or being written, shortly before now:
+    /// a slow link, not a silent host.
+    fn receiving(&self) -> bool {
+        self.grew
+            .get()
+            .is_some_and(|(_, since)| since.elapsed() < self.limits.time / 12)
     }
 
     /// Run the following Git commands under the watcher of `scratch`, with
@@ -500,7 +523,7 @@ impl<'a> Fetch<'a> {
 
     fn check(&self) -> Result<()> {
         self.control.check()?;
-        if std::time::Instant::now() >= self.deadline {
+        if std::time::Instant::now() >= self.deadline.get() {
             return Err(Error::new(
                 "SOURCE_FETCH_TIMEOUT",
                 format!(
@@ -570,6 +593,24 @@ impl<'a> Fetch<'a> {
                 if bytes > self.limits.download_bytes {
                     return Err(self.download_too_large());
                 }
+                self.saw(bytes);
+                Ok(())
+            }
+            Watch::Question(root, silence) => {
+                self.watch(Watch::Download(root), strict)?;
+                if self
+                    .grew
+                    .get()
+                    .is_some_and(|(_, since)| since.elapsed() >= silence)
+                {
+                    return Err(Error::new(
+                        "SOURCE_FETCH_TIMEOUT",
+                        format!(
+                            "The GitHub source sent nothing for {} seconds; Git was stopped and its temporary folder removed",
+                            silence.as_secs()
+                        ),
+                    ));
+                }
                 Ok(())
             }
             Watch::Checkout(root) => {
@@ -586,8 +627,15 @@ impl<'a> Fetch<'a> {
                 if bytes > self.limits.checkout_bytes {
                     return Err(self.checkout_too_large());
                 }
+                self.saw(bytes);
                 Ok(())
             }
+        }
+    }
+
+    fn saw(&self, bytes: u64) {
+        if self.grew.get().is_none_or(|(seen, _)| seen != bytes) {
+            self.grew.set(Some((bytes, std::time::Instant::now())));
         }
     }
 }
@@ -597,6 +645,9 @@ enum Watch<'a> {
     Nothing,
     /// Everything under the scratch: the clone or fetch writes only `.git`.
     Download(&'a Path),
+    /// As `Download`, and something must arrive at least this often. Git logs
+    /// what it receives to a file there.
+    Question(&'a Path, std::time::Duration),
     /// The working tree, without the top-level `.git`.
     Checkout(&'a Path),
 }
@@ -707,6 +758,20 @@ fn gated(command: &Command) -> Command {
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Held while a child process starts, so fetches running at the same time
+/// start theirs one by one. macOS cannot create a pipe that is closed on exec
+/// in one step: a Git started at the same moment could inherit another one's
+/// pipe and hold it open, and a finished fetch would wait for a silent one.
+fn starting() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    STARTING.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub(crate) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    let _starting = starting();
+    command.spawn()
+}
+
 /// Run one Git command of a fetch in its own process group. Cancellation, the
 /// deadline and the watched limit stop the whole group; the caller's scratch
 /// is then dropped, which removes it.
@@ -741,10 +806,7 @@ fn controlled_output_bounded(
         command.process_group(0);
     }
     let mut owned = ControlledChild {
-        child: command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
+        child: spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?,
         finished: false,
         guard: None,
     };
@@ -1070,6 +1132,69 @@ mod controlled_tests {
         );
         assert_eq!(result.unwrap_err().code, "SOURCE_FETCH_TIMEOUT");
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `outdated` repeats a timed-out download alone only when the link was
+    /// slow, never when the host was silent.
+    #[test]
+    fn a_timeout_tells_a_slow_download_from_a_silent_one() {
+        let control = crate::import::ImportControl::default();
+        let limits = FetchLimits {
+            time: std::time::Duration::from_secs(6),
+            ..FetchLimits::default()
+        };
+        for (script, slow) in [
+            ("while :; do echo data >> pack; /bin/sleep 0.05; done", true),
+            ("echo data >> pack; exec /bin/sleep 30", false),
+        ] {
+            let root = parent(if slow { "slow" } else { "silent" });
+            let fetch = Fetch::new(&control, limits);
+            let result = controlled_output(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .current_dir(&root),
+                &fetch,
+                Watch::Download(&root),
+            );
+            assert_eq!(result.unwrap_err().code, "SOURCE_FETCH_TIMEOUT");
+            assert_eq!(fetch.receiving(), slow, "{script}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// A question ends early when nothing arrives, however long an answer
+    /// that keeps arriving takes.
+    #[test]
+    fn a_question_ends_when_the_remote_is_silent_not_when_it_is_slow() {
+        let silence = std::time::Duration::from_secs(1);
+        let control = crate::import::ImportControl::default();
+        for (script, answered) in [
+            (
+                "for i in 1 2 3 4 5 6; do echo data >> question; /bin/sleep 0.4; done",
+                true,
+            ),
+            ("echo data >> question; exec /bin/sleep 30", false),
+        ] {
+            let root = parent(if answered { "answers" } else { "quiet" });
+            let fetch = Fetch::new(&control, FetchLimits::default());
+            let started = std::time::Instant::now();
+            let result = controlled_output(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .current_dir(&root),
+                &fetch,
+                Watch::Question(&root, silence),
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            match result {
+                Ok(_) => assert!(answered),
+                Err(error) => {
+                    assert!(!answered, "{error:?}");
+                    assert_eq!(error.code, "SOURCE_FETCH_TIMEOUT");
+                }
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     /// A fresh folder under the system temporary folder, for one test.
@@ -2058,6 +2183,53 @@ pub(crate) fn checkout_github_ref(
     fetch_github_ref(&fetch, state_dir, url, reference, kind, pinned)
 }
 
+/// What `check_github_ref` found.
+pub(crate) enum CheckedRef {
+    /// The reference names this commit and the caller already holds it.
+    Current(String),
+    Fetched(Box<PreparedSource>),
+    /// The deadline passed while data was still arriving. Alone on the link
+    /// the same fetch may finish in time.
+    Slow(Error),
+}
+
+/// `checkout_github_ref`, asking the remote first which commit the reference
+/// names. Nothing is downloaded when `current`, given that commit and the
+/// empty checkout, says the caller holds it. The question and the download
+/// share one scratch, one watcher and the same limits; each has the whole
+/// time, and the question also ends when the remote stays silent. A pinned
+/// commit is always fetched: a remote lists references, not commits.
+pub(crate) fn check_github_ref(
+    url: &str,
+    reference: &str,
+    kind: &str,
+    current: &dyn Fn(&str, &Path) -> bool,
+    control: Option<&crate::import::ImportControl>,
+    state_dir: &Path,
+) -> Result<CheckedRef> {
+    let uncontrolled = crate::import::ImportControl::default();
+    let fetch = Fetch::new(control.unwrap_or(&uncontrolled), FetchLimits::default());
+    let opened = open_github_ref(&fetch, state_dir, url, reference, kind, None)?;
+    let checked = (|| {
+        if kind != "commit" {
+            if let Some(commit) = listed_commit(&fetch, &opened, kind, QUESTION_SILENCE)?
+                && current(&commit, &opened.checkout)
+            {
+                return Ok(CheckedRef::Current(commit));
+            }
+            fetch.restart_clock();
+        }
+        download_github_ref(&fetch, opened, reference, kind, None)
+            .map(|prepared| CheckedRef::Fetched(Box::new(prepared)))
+    })();
+    match checked {
+        Err(error) if error.code == "SOURCE_FETCH_TIMEOUT" && fetch.receiving() => {
+            Ok(CheckedRef::Slow(error))
+        }
+        checked => checked,
+    }
+}
+
 /// `checkout_github_ref` for one skill, whose folder may be all that is
 /// downloaded.
 pub(crate) fn checkout_github_skill(
@@ -2090,6 +2262,28 @@ fn fetch_github_ref(
     kind: &str,
     pinned: Option<&str>,
 ) -> Result<PreparedSource> {
+    let opened = open_github_ref(fetch, state_dir, url, reference, kind, pinned)?;
+    download_github_ref(fetch, opened, reference, kind, pinned)
+}
+
+/// A checked repository and reference, with an empty Git repository to fetch
+/// it into.
+struct OpenedRef {
+    source: GithubSource,
+    executable: PathBuf,
+    scratch: Scratch,
+    checkout: PathBuf,
+    requested: String,
+}
+
+fn open_github_ref(
+    fetch: &Fetch<'_>,
+    state_dir: &Path,
+    url: &str,
+    reference: &str,
+    kind: &str,
+    pinned: Option<&str>,
+) -> Result<OpenedRef> {
     let source = GithubSource::parse(url)?;
     if source.branch.is_some() || source.subpath.is_some() {
         return Err(Error::new(
@@ -2136,6 +2330,81 @@ fn fetch_github_ref(
         "tag" => format!("refs/tags/{reference}"),
         _ => reference.into(),
     });
+    Ok(OpenedRef {
+        source,
+        executable,
+        scratch,
+        checkout,
+        requested,
+    })
+}
+
+/// The commit the remote lists for the reference (what an annotated tag
+/// points at), or `None` when it lists none: the fetch then says why. It runs
+/// in the empty repository as the fetch does, so Git never looks for one, and
+/// its configuration, in the folders above.
+///
+/// Git filters by name only after the remote has listed everything. `--heads`
+/// and `--tags` make the remote itself leave out the rest, such as one
+/// reference or two for every pull request. Git has no such option for the
+/// default branch.
+fn listed_commit(
+    fetch: &Fetch<'_>,
+    opened: &OpenedRef,
+    kind: &str,
+    silence: std::time::Duration,
+) -> Result<Option<String>> {
+    let peeled = format!("{}^{{}}", opened.requested);
+    // The connection's progress and each line of the listing.
+    let heard = opened.scratch.root.join("question");
+    let output = successful(
+        controlled_output(
+            git_command(&opened.executable, &opened.checkout)
+                .env("GIT_TRACE_CURL", &heard)
+                .env("GIT_TRACE_CURL_NO_DATA", "1")
+                .env("GIT_TRACE_PACKET", &heard)
+                .args(["ls-remote", "--quiet"])
+                .args(match kind {
+                    "branch" => Some("--heads"),
+                    "tag" => Some("--tags"),
+                    _ => None,
+                })
+                .arg("--")
+                .arg(format!("{}.git", opened.source.url))
+                .args([&opened.requested, &peeled]),
+            fetch,
+            Watch::Question(&opened.scratch.root, silence),
+        )?,
+        "Could not fetch source reference",
+    )?;
+    let listing = String::from_utf8_lossy(&output.stdout);
+    // The patterns also match longer names that end the same way.
+    let named = |name: &str| {
+        listing
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find_map(|(commit, listed)| (listed == name).then_some(commit))
+    };
+    Ok(named(&peeled)
+        .or_else(|| named(&opened.requested))
+        .filter(|commit| valid_commit(commit))
+        .map(str::to_string))
+}
+
+fn download_github_ref(
+    fetch: &Fetch<'_>,
+    opened: OpenedRef,
+    reference: &str,
+    kind: &str,
+    pinned: Option<&str>,
+) -> Result<PreparedSource> {
+    let OpenedRef {
+        source,
+        executable,
+        scratch,
+        checkout,
+        requested,
+    } = opened;
     successful(
         controlled_output(
             git_command(&executable, &checkout)

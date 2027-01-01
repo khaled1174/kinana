@@ -47,6 +47,8 @@ pub(crate) fn validate_path(path: &Path) -> Result<PathBuf> {
             Component::CurDir => continue,
             _ => checked.push(component.as_os_str()),
         }
+        #[cfg(test)]
+        crate::vault::probe::call();
         match fs::symlink_metadata(&checked) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::new(
@@ -211,24 +213,31 @@ fn check_schema(connection: &Connection) -> Result<i64> {
     Ok(version)
 }
 
-fn check_connection(connection: &Connection) -> Result<i64> {
-    let version = check_schema(connection)?;
+/// Whether some `skills` row does not have exactly one equal `skills_fts` row.
+/// The full-text table has no index on vault and id, so it is read once and
+/// each of its rows looks its skill up by primary key; the other way round is
+/// one scan of every vault's rows per skill. As many pairs as skills, over as
+/// many different skills, is one pair each. `CROSS JOIN` fixes that order.
+fn mismatch_query(version: i64) -> String {
     let new_column = if version == SCHEMA_VERSION {
         " AND f.when_to_use=s.when_to_use"
     } else {
         ""
     };
-    let inconsistent: bool = connection.query_row(
-        &format!(
-            "SELECT (SELECT count(*) FROM skills) != (SELECT count(*) FROM skills_fts)
-         OR EXISTS (SELECT 1 FROM skills AS s WHERE
-             (SELECT count(*) FROM skills_fts AS f
-              WHERE f.vault=s.vault AND f.id=s.id AND f.name=s.name
-              AND f.description=s.description AND f.role=s.role AND f.tags=s.tags{new_column}) != 1)"
-        ),
-        [],
-        |row| row.get(0),
-    )?;
+    format!(
+        "SELECT (SELECT count(*) FROM skills) != (SELECT count(*) FROM skills_fts)
+         OR (SELECT count(*) != (SELECT count(*) FROM skills)
+                 OR count(*) != count(DISTINCT s.rowid)
+             FROM skills_fts AS f CROSS JOIN skills AS s
+             ON f.vault=s.vault AND f.id=s.id AND f.name=s.name
+             AND f.description=s.description AND f.role=s.role AND f.tags=s.tags{new_column})"
+    )
+}
+
+fn check_connection(connection: &Connection) -> Result<i64> {
+    let version = check_schema(connection)?;
+    let inconsistent: bool =
+        connection.query_row(&mismatch_query(version), [], |row| row.get(0))?;
     if inconsistent {
         return Err(Error::new(
             "INDEX_CORRUPT",
@@ -835,16 +844,21 @@ pub(crate) fn current_for_vault(vault: &crate::vault::Vault) -> bool {
 
 /// Search one vault's scope. Reads only: neither the cache nor the vault is
 /// written, and Git is not involved.
-pub(crate) fn search(vault: &crate::vault::Vault, terms: &str) -> Result<Vec<SkillRecord>> {
-    let records = vault.records()?;
-    let cache = match unbuilt_search(vault, &records) {
+/// `records` are the vault's files as this command read them: what the cache
+/// is checked against and what is returned.
+pub(crate) fn search(
+    vault: &crate::vault::Vault,
+    terms: &str,
+    records: &[SkillRecord],
+) -> Result<Vec<SkillRecord>> {
+    let cache = match unbuilt_search(vault, records) {
         Ok(Some(cache)) => cache,
         // As before, a build that could not run leaves the file on disk to
         // answer, with its own codes (`INDEX_MISSING`, `INDEX_STALE`).
         Ok(None) | Err(_) => SearchCache::open(vault)?,
     };
-    cache.require_current(&records)?;
-    cache.matching(terms, &records)
+    cache.require_current(records)?;
+    cache.matching(terms, records)
 }
 
 fn unbuilt_search(
@@ -1078,3 +1092,6 @@ pub(crate) fn registered_projects_match(
     )?;
     Ok(count == expected_activations as i64)
 }
+
+#[cfg(test)]
+mod tests;

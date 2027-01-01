@@ -1,3 +1,4 @@
+import { memo } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -20,7 +21,9 @@ function literalAutolinks() {
     walk(tree);
   };
 }
-export function SafeMarkdown({text}:{text:string}) {
+// The screen around the preview draws again on every letter typed in search;
+// memo keeps that from parsing the whole SKILL.md again.
+export const SafeMarkdown=memo(function SafeMarkdown({text}:{text:string}) {
   return <div className="markdown" data-testid="safe-preview" dir="auto"><Markdown
     remarkPlugins={[remarkGfm,literalAutolinks]}
     skipHtml={false}
@@ -31,4 +34,4 @@ export function SafeMarkdown({text}:{text:string}) {
       input:()=>null,
     }}
   >{text}</Markdown></div>;
-}
+});

@@ -10,7 +10,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
+/// The skill IDs bundles are checked against: read from the source files when
+/// the first bundle needs them, then shared by one listing.
+#[derive(Default)]
+struct KnownIds(Option<BTreeSet<String>>);
+
+impl KnownIds {
+    fn get(&mut self, vault: &Vault) -> Result<&BTreeSet<String>> {
+        let ids = match self.0.take() {
+            Some(ids) => ids,
+            None => vault
+                .records()?
+                .into_iter()
+                .map(|record| record.id)
+                .collect(),
+        };
+        Ok(self.0.insert(ids))
+    }
+}
+
 pub fn read(vault: &Vault, name: &str) -> Result<Bundle> {
+    read_with(vault, name, &mut KnownIds::default())
+}
+
+fn read_with(vault: &Vault, name: &str, known: &mut KnownIds) -> Result<Bundle> {
     let directory = bundle_directory(vault)?;
     validate_name(name)?;
     let path = index::validate_path(&directory.join(format!("{name}.toml")))?;
@@ -19,11 +42,20 @@ pub fn read(vault: &Vault, name: &str) -> Result<Bundle> {
     if bundle.name != name {
         return Err(invalid("Bundle name must match its filename"));
     }
-    validate(vault, &bundle)?;
+    validate_with(vault, &bundle, known)?;
     Ok(bundle)
 }
 
 pub fn list(vault: &Vault) -> Result<Vec<Bundle>> {
+    list_with(vault, KnownIds::default())
+}
+
+/// [`list`] against the skill IDs this command has already read.
+pub(crate) fn list_known(vault: &Vault, ids: BTreeSet<String>) -> Result<Vec<Bundle>> {
+    list_with(vault, KnownIds(Some(ids)))
+}
+
+fn list_with(vault: &Vault, mut known: KnownIds) -> Result<Vec<Bundle>> {
     let directory = bundle_directory(vault)?;
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(directory)? {
@@ -45,11 +77,18 @@ pub fn list(vault: &Vault) -> Result<Vec<Bundle>> {
         validate_name(name)?;
         names.insert(name.to_owned());
     }
-    names.into_iter().map(|name| read(vault, &name)).collect()
+    names
+        .into_iter()
+        .map(|name| read_with(vault, &name, &mut known))
+        .collect()
 }
 
 /// Validate the whole definition using source files, without consulting SQLite.
 pub fn validate(vault: &Vault, bundle: &Bundle) -> Result<()> {
+    validate_with(vault, bundle, &mut KnownIds::default())
+}
+
+fn validate_with(vault: &Vault, bundle: &Bundle, known: &mut KnownIds) -> Result<()> {
     validate_name(&bundle.name)?;
     if bundle.title.trim().is_empty() {
         return Err(invalid("Bundle title must not be blank"));
@@ -64,11 +103,7 @@ pub fn validate(vault: &Vault, bundle: &Bundle) -> Result<()> {
             "Choose distinct bundle agents from claude, codex and cursor",
         ));
     }
-    let known: BTreeSet<_> = vault
-        .records()?
-        .into_iter()
-        .map(|record| record.id)
-        .collect();
+    let known = known.get(vault)?;
     let mut members = BTreeSet::new();
     let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
     for member in &bundle.skills {
