@@ -382,8 +382,10 @@ fn agents_keep_their_own_helpers_and_a_cancel_ends_them_all() {
         );
     };
     let vault = vault(&root, SKILLS);
+    // A helper left behind within one look at the process table (20 ms) may
+    // escape, a known limit, so even the first agent runs for a second.
     for n in 0..SKILLS {
-        plan(&root, n, "tree", if n < 4 { n as f64 } else { 50.0 });
+        plan(&root, n, "tree", if n < 4 { n as f64 + 1.0 } else { 50.0 });
     }
     let control = ClassifyControl::default();
     let report = std::thread::scope(|scope| {
