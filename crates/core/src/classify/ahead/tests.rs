@@ -16,7 +16,8 @@ thread_local! {
 const ROOT: &str = "KINANA_AHEAD_TEST_ROOT";
 const SKILLS: usize = 8;
 
-/// `plan/<skill>` sets `delay` and `mode`; `calls` gets a line per model call
+/// `plan/<skill>` sets `delay` and `mode`, and may set `wait`, the number of
+/// calls that must run first, and `seq`, the modes of its first calls; `calls` gets a line per model call
 /// and `requests` what each one was given, without the random delimiter.
 const FAKE: &str = r#"#!/bin/sh
 root='@ROOT@'
@@ -29,6 +30,10 @@ id=$(printf '%s\n' "$text" | /usr/bin/sed -n 's/^name: //p' | /usr/bin/head -1)
 echo "$id" >> "$root/calls"
 printf '%s\n%s\n' "$*" "$text" | /usr/bin/sed -E 's/skill-[0-9a-f]{32}/skill-X/g' > "$root/requests/$id"
 . "$root/plan/$id"
+while [ "$(/usr/bin/wc -l < "$root/calls")" -lt "${wait:-0}" ]; do /bin/sleep 0.02; done
+if [ -n "${seq:-}" ]; then
+  mode=$(echo $seq ok | /usr/bin/cut -d ' ' -f "$(/usr/bin/grep -c "^$id\$" "$root/calls")")
+fi
 say() { printf '%s\n' "$1"; }
 init='{"type":"system","subtype":"init","tools":["StructuredOutput"]}'
 bad() { say '{"type":"result","subtype":"success","is_error":false,"structured_output":{"category":"nowhere"}}'; }
@@ -48,10 +53,9 @@ case "$mode" in
 fail) exit 1 ;;
 limit) stop "You've hit your limit" ;;
 together)
-  # Limited until four calls run; then answers only a call that runs alone.
+  # Limited at first; then answers only a call that runs alone.
   if [ ! -e "$root/once-$id" ]; then
     : > "$root/once-$id"
-    while [ "$(/usr/bin/wc -l < "$root/calls")" -lt 4 ]; do /bin/sleep 0.02; done
     /bin/sleep 0.2
     stop 'API Error: 429 Too many requests'
   fi
@@ -203,13 +207,16 @@ fn run(root: &Path, vault: &Vault, agent: &str, at_once: usize) -> Ran {
         let _ = fs::remove_file(root.join("requests").join(id(n)));
         let _ = fs::remove_file(root.join(format!("once-{}", id(n))));
     }
+    let skills = fs::read_dir(vault.root.join("skills")).unwrap().count();
     let head = git(vault, &["rev-parse", "HEAD"]);
     AT_ONCE.set(Some(at_once));
     let control = ClassifyControl::default();
     let report = classify_with_control(vault, &all(agent), &control).unwrap();
     AT_ONCE.set(None);
     let progress = control.progress();
-    assert_eq!(progress.total, SKILLS);
+    assert_eq!(progress.total, skills);
+    // The retry ceiling the user confirms.
+    assert!(report.agent_calls <= 2 * skills, "{}", report.agent_calls);
     assert_eq!(progress.completed, report.items.len());
     assert_eq!(progress.skipped, report.skipped.len());
     let mut report = serde_json::to_value(report).unwrap();
@@ -328,7 +335,7 @@ fn compare_with_one_at_a_time(root: &Path, agent: &str) {
         );
         if one.report.get("stopped").is_some() {
             stops += 1;
-            assert!(extra <= 2 * at_once as u64, "{context}: {extra}");
+            assert!(extra < 2 * at_once as u64, "{context}: {extra}");
             let events = one.report["claude_events"].as_array().unwrap().len();
             many.report["claude_events"]
                 .as_array_mut()
@@ -445,7 +452,7 @@ fn a_limit_caused_by_asking_together_loses_no_skill() {
     }
     let one = run(&root, &vault, "claude", 1);
     for n in 0..SKILLS {
-        plan(&root, n, "together", 0.0);
+        plan(&root, n, "together\nwait=4", 0.0);
     }
     // Of the four asked together three meet the limit at once; the other one
     // still runs for a while, and its answer is used at its turn.
@@ -459,6 +466,11 @@ fn a_limit_caused_by_asking_together_loses_no_skill() {
     let alone: Vec<_> = (0..SKILLS).filter(|n| *n != 3).map(id).collect();
     assert_eq!(many.calls[4..], alone);
     assert_eq!(many.commit, one.commit);
+    for n in 0..3 {
+        // The limited call counts as the skill's own.
+        assert_eq!(many.report["items"][n]["attempts"], 2);
+        many.report["items"][n]["attempts"] = 1.into();
+    }
     for key in ["agent_calls", "claude_events"] {
         many.report[key] = one.report[key].clone();
     }
@@ -480,13 +492,40 @@ fn a_real_limit_is_asked_once_more_and_stops_the_run() {
         plan(&root, 0, mode, 0.0);
         let one = run(&root, &vault, "claude", 1);
         assert_eq!(one.report["agent_calls"], 1);
-        plan(&root, 0, mode, 1.5);
+        plan(&root, 0, &format!("{mode}\nwait=4"), 0.0);
         let many = run(&root, &vault, "claude", 4);
         assert_eq!(many.report["agent_calls"], calls, "{mode}");
         assert_eq!(many.report["stopped"], one.report["stopped"], "{mode}");
         assert_eq!(many.report["items"], one.report["items"], "{mode}");
         assert_eq!(many.commit, one.commit, "{mode}");
     }
+}
+
+/// The lone call is the skill's second and last: a malformed answer then
+/// skips the skill, and a skill limited on its second call has none left.
+#[test]
+fn asking_again_stays_within_two_calls_for_a_skill() {
+    let Some(root) = root() else {
+        return in_child("asking_again_stays_within_two_calls_for_a_skill", &[]);
+    };
+    let vault = vault(&root, 2);
+    for n in 0..2 {
+        plan(&root, n, "ok\nwait=2\nseq='limit invalid'", 0.0);
+    }
+    let ran = run(&root, &vault, "claude", 4);
+    assert_eq!(ran.report["agent_calls"], 4);
+    assert!(ran.report.get("stopped").is_none());
+    for n in 0..2 {
+        let skipped = &ran.report["skipped"][n];
+        assert_eq!(skipped["reason_code"], "INVALID_AGENT_PROPOSAL");
+        assert_eq!(skipped["attempts"], 2);
+    }
+    for n in 0..2 {
+        plan(&root, n, "ok\nwait=2\nseq='invalid limit invalid'", 0.0);
+    }
+    let ran = run(&root, &vault, "claude", 4);
+    assert_eq!(ran.report["stopped"]["reason_code"], "AGENT_USAGE_LIMIT");
+    assert_eq!(ran.report["items"].as_array().unwrap().len(), 0);
 }
 
 /// The clock of a skill shows the time it used, not its wait for others, and

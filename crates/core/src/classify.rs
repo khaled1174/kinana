@@ -590,20 +590,23 @@ fn classify_inner(
             // One time limit for the skill, whichever providers try it
             // (item 22, owner 2026-12-02).
             let mut deadline = std::time::Instant::now() + agent_runner::skill_timeout();
-            let request = |requested: &'static str, deadline| agent_runner::ClassificationRequest {
-                id: &target.id,
-                raw: &target.raw,
-                files: &target.files,
-                allowed,
-                existing: &existing,
-                requested,
-                guide: guide.as_deref(),
-                pi: Some(&config.classification_pi),
-                pi_plan: pi_plan.as_ref(),
-                pi_unreviewed: options.pi_unreviewed.as_deref(),
-                claude: Some(&claude),
-                claude_events: options.claude_events,
-                deadline: Some(deadline),
+            let request = |requested: &'static str, deadline, attempts_used| {
+                agent_runner::ClassificationRequest {
+                    id: &target.id,
+                    raw: &target.raw,
+                    files: &target.files,
+                    allowed,
+                    existing: &existing,
+                    requested,
+                    guide: guide.as_deref(),
+                    pi: Some(&config.classification_pi),
+                    pi_plan: pi_plan.as_ref(),
+                    pi_unreviewed: options.pi_unreviewed.as_deref(),
+                    claude: Some(&claude),
+                    claude_events: options.claude_events,
+                    deadline: Some(deadline),
+                    attempts_used,
+                }
             };
             // `auto` may try enabled Pi after explicit confirmation. A resume
             // the user approved for Pi goes to Pi directly: Claude is not
@@ -623,13 +626,15 @@ fn classify_inner(
                     ahead.start(&target, &waiting);
                     let result = match ahead.take(control) {
                         // The limit may come from asking several at once:
-                        // this answer is dropped, and the skill starts over
-                        // alone. Nothing more is asked ahead, so only the
-                        // calls that ran together can come here, each once;
-                        // the first that is limited alone stops the run.
+                        // this answer is dropped, and the skill is asked
+                        // alone with the call it has left. Nothing more is
+                        // asked ahead, so only the calls that ran together
+                        // can come here, each once; the first that is
+                        // limited alone stops the run.
                         Some(answer) if answer.limited_together() => {
                             if let Ok(mut dropped) = answer.outcome {
                                 report.agent_calls += dropped.attempts;
+                                skill_attempts += dropped.attempts;
                                 report.claude_events.append(&mut dropped.claude_events);
                             }
                             ahead.settle(control);
@@ -639,7 +644,7 @@ fn classify_inner(
                             }
                             agent_runner::classify_controlled(
                                 vault,
-                                request("claude", deadline),
+                                request("claude", deadline, skill_attempts),
                                 control,
                             )
                         }
@@ -653,7 +658,7 @@ fn classify_inner(
                         }
                         None => agent_runner::classify_controlled(
                             vault,
-                            request("claude", deadline),
+                            request("claude", deadline, 0),
                             control,
                         ),
                     };
@@ -781,7 +786,7 @@ fn classify_inner(
                 }
                 let outcome = match agent_runner::classify_controlled(
                     vault,
-                    request("pi", deadline),
+                    request("pi", deadline, 0),
                     control,
                 ) {
                     Err(error) if error.code == "CANCELLED" => {

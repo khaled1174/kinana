@@ -16,10 +16,11 @@ use std::{
 };
 
 /// Skills asked at the same time: the one in turn and those right after it.
-/// Never one further ahead, so a stop or a limit wastes the calls of these
-/// skills at most. Each agent is a process of about 250 MB, and starting more
-/// at once comes closer to the provider's rate limits, which are not
-/// published.
+/// Never one further ahead, so a stop wastes at most the calls of the three
+/// skills after it and, for a limit, the one call that was repeated: seven,
+/// and never more than the retry ceiling the user confirmed. Each agent is a
+/// process of about 250 MB, and starting more at once comes closer to the
+/// provider's rate limits, which are not published.
 pub const CLAUDE_SKILLS_AT_ONCE: usize = 4;
 
 fn at_once() -> usize {
@@ -49,12 +50,13 @@ pub(super) struct Answer {
 }
 
 impl Answer {
-    /// A usage limit that running several calls at once may have caused. It
-    /// proves nothing about the skill asked alone.
+    /// A usage limit that running several calls at once may have caused, for
+    /// a skill with a call left. It proves nothing about the skill asked
+    /// alone.
     pub fn limited_together(&self) -> bool {
         self.overlapped
-            && matches!(&self.outcome, Ok(AgentOutcome { stop: Some(stop), .. })
-                if stop.code == "AGENT_USAGE_LIMIT")
+            && matches!(&self.outcome, Ok(AgentOutcome { stop: Some(stop), attempts, .. })
+                if stop.code == "AGENT_USAGE_LIMIT" && *attempts < agent_runner::CALLS_PER_SKILL)
     }
 }
 
@@ -150,6 +152,7 @@ impl Ahead {
                     claude: Some(&shared.claude),
                     claude_events: shared.claude_events,
                     deadline: Some(started + agent_runner::skill_timeout()),
+                    attempts_used: 0,
                 };
                 let outcome =
                     agent_runner::classify_controlled(&shared.vault, request, Some(&control));
