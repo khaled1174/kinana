@@ -757,7 +757,7 @@ const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100
 /// start theirs one by one. macOS cannot create a pipe that is closed on exec
 /// in one step: a Git started at the same moment could inherit another one's
 /// pipe and hold it open, and a finished fetch would wait for a silent one.
-fn starting() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn starting() -> std::sync::MutexGuard<'static, ()> {
     static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     STARTING.lock().unwrap_or_else(|error| error.into_inner())
 }

@@ -560,10 +560,14 @@ else:
     assert_eq!(report["stopped"]["providers"][0]["status"], "failed");
     // One accepted call, then one that hit the limit. `c-third` was asked at
     // the same time: its call counts if it had started, even if it was stopped
-    // before the fake could note it.
+    // before the fake could note it. A limit met by calls that ran together
+    // is asked about once more, alone.
     let noted = fs::read_to_string(&calls).unwrap().lines().count() as u64;
     let counted = report["agent_calls"].as_u64().unwrap();
-    assert!((2..=3).contains(&counted), "{report}");
+    assert!(
+        (2..=if before_init { 3 } else { 4 }).contains(&counted),
+        "{report}"
+    );
     assert!((2..=counted).contains(&noted), "{noted} of {counted}");
     let stopped = &report["stopped"];
     let expected = if before_init {

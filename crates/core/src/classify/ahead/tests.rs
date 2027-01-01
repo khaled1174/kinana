@@ -47,6 +47,26 @@ fi
 case "$mode" in
 fail) exit 1 ;;
 limit) stop "You've hit your limit" ;;
+together)
+  # Limited until four calls run; then answers only a call that runs alone.
+  if [ ! -e "$root/once-$id" ]; then
+    : > "$root/once-$id"
+    while [ "$(/usr/bin/wc -l < "$root/calls")" -lt 4 ]; do /bin/sleep 0.02; done
+    /bin/sleep 0.2
+    stop 'API Error: 429 Too many requests'
+  fi
+  : > "$root/live-$id"
+  /bin/sleep 0.2
+  if [ "$(/bin/ls "$root" | /usr/bin/grep -c '^live-')" != 1 ]; then stop 'API Error: 429 Too many requests'; fi
+  /bin/rm "$root/live-$id" ;;
+beside)
+  : > "$root/live-$id"
+  /bin/sleep 2
+  /bin/rm "$root/live-$id" ;;
+hang-again)
+  if [ -e "$root/once-$id" ]; then /bin/sleep 60; fi
+  : > "$root/once-$id"
+  stop 'API Error: 429 Too many requests' ;;
 login) stop 'Not logged in · Please run /login' ;;
 invalid) bad; exit ;;
 once) if [ ! -e "$root/once-$id" ]; then : > "$root/once-$id"; bad; exit; fi ;;
@@ -221,6 +241,18 @@ fn run(root: &Path, vault: &Vault, agent: &str, at_once: usize) -> Ran {
     }
 }
 
+/// Cancels a run whose agents would go on for about a minute.
+fn cancel(
+    control: &ClassifyControl,
+    run: std::thread::ScopedJoinHandle<'_, Result<ClassifyReport>>,
+) -> ClassifyReport {
+    let cancelled = Instant::now();
+    assert!(control.cancel());
+    let report = run.join().unwrap().unwrap();
+    assert!(cancelled.elapsed() < Duration::from_secs(25));
+    report
+}
+
 /// The same answers, in whatever order they arrive, leave the same report,
 /// commit and tree as one skill at a time. Only the calls spent on skills
 /// after a stop differ: they are counted, and there is a most.
@@ -296,7 +328,7 @@ fn compare_with_one_at_a_time(root: &Path, agent: &str) {
         );
         if one.report.get("stopped").is_some() {
             stops += 1;
-            assert!(extra <= 2 * (at_once as u64 - 1), "{context}: {extra}");
+            assert!(extra <= 2 * at_once as u64, "{context}: {extra}");
             let events = one.report["claude_events"].as_array().unwrap().len();
             many.report["claude_events"]
                 .as_array_mut()
@@ -357,8 +389,7 @@ fn agents_keep_their_own_helpers_and_a_cancel_ends_them_all() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(control.progress().current_id, Some(id(4)));
-        assert!(control.cancel());
-        run.join().unwrap().unwrap()
+        cancel(&control, run)
     });
     assert_eq!(report.stopped.unwrap().reason_code, "CANCELLED");
     assert_eq!(report.items.len(), 4);
@@ -399,4 +430,113 @@ fn a_skill_that_times_out_is_skipped_and_the_others_are_kept() {
     assert_eq!(ran.report["items"].as_array().unwrap().len(), SKILLS - 1);
     assert_eq!(ran.report["agent_calls"], SKILLS);
     assert!(ran.report.get("stopped").is_none());
+}
+
+/// A provider that refuses calls because several run at once loses nothing:
+/// each skill it limited is asked once more, alone.
+#[test]
+fn a_limit_caused_by_asking_together_loses_no_skill() {
+    let Some(root) = root() else {
+        return in_child("a_limit_caused_by_asking_together_loses_no_skill", &[]);
+    };
+    let vault = vault(&root, SKILLS);
+    for n in 0..SKILLS {
+        plan(&root, n, "ok", 0.0);
+    }
+    let one = run(&root, &vault, "claude", 1);
+    for n in 0..SKILLS {
+        plan(&root, n, "together", 0.0);
+    }
+    // Of the four asked together three meet the limit at once; the other one
+    // still runs for a while, and its answer is used at its turn.
+    plan(&root, 3, "beside", 0.0);
+    for n in 4..SKILLS {
+        plan(&root, n, "ok", 0.0);
+    }
+    let mut many = run(&root, &vault, "claude", 4);
+    assert_eq!(many.report["agent_calls"], SKILLS + 3);
+    assert_eq!(many.calls.len(), SKILLS + 3);
+    let alone: Vec<_> = (0..SKILLS).filter(|n| *n != 3).map(id).collect();
+    assert_eq!(many.calls[4..], alone);
+    assert_eq!(many.commit, one.commit);
+    for key in ["agent_calls", "claude_events"] {
+        many.report[key] = one.report[key].clone();
+    }
+    assert_eq!(many.report, one.report);
+}
+
+/// A real limit costs one call more than the four asked together, and stops
+/// with the report of one at a time. Sign-in is never asked again.
+#[test]
+fn a_real_limit_is_asked_once_more_and_stops_the_run() {
+    let Some(root) = root() else {
+        return in_child("a_real_limit_is_asked_once_more_and_stops_the_run", &[]);
+    };
+    let vault = vault(&root, SKILLS);
+    for (mode, calls) in [("limit", 5), ("login", 4)] {
+        for n in 0..SKILLS {
+            plan(&root, n, "ok", 0.0);
+        }
+        plan(&root, 0, mode, 0.0);
+        let one = run(&root, &vault, "claude", 1);
+        assert_eq!(one.report["agent_calls"], 1);
+        plan(&root, 0, mode, 1.5);
+        let many = run(&root, &vault, "claude", 4);
+        assert_eq!(many.report["agent_calls"], calls, "{mode}");
+        assert_eq!(many.report["stopped"], one.report["stopped"], "{mode}");
+        assert_eq!(many.report["items"], one.report["items"], "{mode}");
+        assert_eq!(many.commit, one.commit, "{mode}");
+    }
+}
+
+/// The clock of a skill shows the time it used, not its wait for others, and
+/// a cancel ends the call that asks it again.
+#[test]
+fn a_cancel_ends_the_second_call_and_the_clock_is_the_skill_s_own() {
+    let Some(root) = root() else {
+        return in_child(
+            "a_cancel_ends_the_second_call_and_the_clock_is_the_skill_s_own",
+            &[],
+        );
+    };
+    let vault = vault(&root, SKILLS);
+    for n in 0..SKILLS {
+        plan(&root, n, "ok", 0.0);
+    }
+    plan(&root, 0, "ok", 2.0);
+    plan(&root, 1, "ok", 5.0);
+    plan(&root, 2, "hang-again", 0.5);
+    let control = ClassifyControl::default();
+    let report = std::thread::scope(|scope| {
+        let run = scope.spawn(|| classify_with_control(&vault, &all("claude"), &control));
+        let limit = Instant::now() + Duration::from_secs(60);
+        let wait = |ready: &dyn Fn(&ClassifyProgress) -> bool| {
+            loop {
+                let progress = control.progress();
+                if ready(&progress) {
+                    return progress.current_head_start_ms;
+                }
+                assert!(Instant::now() < limit && !run.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Asked with the first one, so it has run for two seconds by now.
+        let used = wait(&|now| now.current_id == Some(id(1)));
+        assert!(used >= 1500, "{used}");
+        // Waited five seconds for its turn, then started over.
+        let again = || {
+            lines(&root.join("calls"))
+                .iter()
+                .filter(|c| **c == id(2))
+                .count()
+                == 2
+        };
+        let used = wait(&|now| now.current_id == Some(id(2)) && again());
+        assert!(used < 1500, "{used}");
+        cancel(&control, run)
+    });
+    assert_eq!(report.stopped.unwrap().reason_code, "CANCELLED");
+    assert_eq!(report.items.len(), 2);
+    assert!(report.committed);
+    assert_eq!(report.agent_calls, 5);
 }

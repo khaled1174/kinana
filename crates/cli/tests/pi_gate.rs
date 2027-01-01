@@ -101,9 +101,9 @@ record['stdin'] = sys.stdin.read()
 if mode == 'switch_settings_at_probe':
     os.replace(@FIXTURE@ + '/box.original', @FIXTURE@ + '/vault/box.toml')
 with open(@TRACE@, 'a') as f: f.write(json.dumps(record) + '\n')
-if mode == 'slow':
-    # Answers like 'ok', three seconds after the request.
-    time.sleep(3)
+if mode.startswith('slow'):
+    # Answers like 'ok', three seconds (or as many as named) after the request.
+    time.sleep(float(mode[4:] or 3))
 def out(event):
     print(json.dumps(event), flush=True)
 out({'type': 'session', 'version': 3, 'id': 'x', 'timestamp': 't', 'cwd': os.getcwd()})
@@ -2100,12 +2100,10 @@ fn the_pi_confirmation_binds_full_and_each_skills_content() {
     assert_eq!(report["items"][0]["classified_by"], "pi");
 }
 
-/// Owner, 2026-11-18: a Claude stop (usage limit) under `auto` moves on to
-/// Pi, and Claude is not called again in the same run.
-#[test]
-fn a_claude_usage_limit_moves_auto_to_pi_without_calling_claude_again() {
-    let f = Fixture::new(true);
-    f.pi("ok");
+/// Skills `ui` and `zz`, and a Claude that runs one Python body for each. It
+/// passes its probes; `answer()` and `stop(text)` end a call, and `ui` starts
+/// its body once `zz` runs, so the two calls always overlap.
+fn two_skills_and_claude(f: &Fixture, ui: &str, zz: &str) {
     let source = f.s.root.join("source-zz");
     fs::create_dir(&source).unwrap();
     fs::write(
@@ -2118,43 +2116,80 @@ fn a_claude_usage_limit_moves_auto_to_pi_without_calling_claude_again() {
             .status
             .success()
     );
-    // A Claude that passes its probes and then reports a usage limit.
-    let trace = f.s.root.join("claude-prompts.txt");
     let script = r#"#!/usr/bin/python3
-import json, sys
+import json, os, sys, time
+root = @ROOT@
+def note(name): open(root + '/' + name, 'w').close()
+def noted(name): return os.path.exists(root + '/' + name)
+def answer():
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':@PROPOSAL@}))
+    sys.exit(0)
+def stop(text):
+    print(json.dumps({'type':'result','subtype':'success','is_error':True,'result':text}))
+    sys.exit(1)
 if sys.argv[1:] == ['--help']:
     print(@HELP@)
-elif sys.argv[1:] == ['--version']:
+    sys.exit(0)
+if sys.argv[1:] == ['--version']:
     print('2.1.319 (Claude Code)')
+    sys.exit(0)
+text = sys.stdin.read()
+with open(root + '/claude-prompts.txt', 'a') as f: f.write('prompt\n')
+print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}), flush=True)
+if 'name: ui\n' in text:
+    while not noted('zz-runs'): time.sleep(0.01)
+    @UI@
 else:
-    sys.stdin.read()
-    with open(@TRACE@, 'a') as f: f.write('prompt\n')
-    print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}))
-    print(json.dumps({'type':'result','subtype':'success','is_error':True,'result':"You've hit your limit · resets 5pm (UTC)"}))
-    sys.exit(1)
+    note('zz-runs')
+    @ZZ@
 "#
+    .replace(
+        "@ROOT@",
+        &serde_json::to_string(&f.s.root.to_string_lossy()).unwrap(),
+    )
     .replace(
         "@HELP@",
         &serde_json::to_string(include_str!("../../../tests/fixtures/classification/claude-help.txt"))
             .unwrap(),
     )
-    .replace("@TRACE@", &serde_json::to_string(&trace.to_string_lossy()).unwrap());
+    .replace(
+        "@PROPOSAL@",
+        &PROPOSAL.replace("}", ",\"description_support\":[]}"),
+    )
+    .replace("@UI@", ui)
+    .replace("@ZZ@", zz);
     write_script(&f.bin.join("claude"), &script);
-    let token = f.run(&["classify", "--all", "--dry-run"]).1["pi_confirmation"]["token"]
-        .as_str()
+}
+
+/// `auto` for both skills, with Pi confirmed.
+fn run_two(f: &Fixture, env: &[(&str, &Path)]) -> (Option<i32>, Value) {
+    let preview = f.run_with(&["classify", "--all", "--dry-run"], env).1;
+    let token = preview["pi_confirmation"]["token"].as_str().unwrap();
+    f.run_with(&["classify", "--all", "--yes", "--confirm", token], env)
+}
+
+fn claude_prompts(f: &Fixture) -> usize {
+    fs::read_to_string(f.s.root.join("claude-prompts.txt"))
         .unwrap()
-        .to_owned();
-    let (code, report) = f.run(&["classify", "--all", "--yes", "--confirm", &token]);
+        .lines()
+        .count()
+}
+
+/// Owner, 2026-11-18: a Claude stop (usage limit) under `auto` moves on to
+/// Pi, and Claude is not called again in the same run. The limit counts once
+/// Claude met it alone: both calls of the start ran together.
+#[test]
+fn a_claude_usage_limit_moves_auto_to_pi_without_calling_claude_again() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    let limit = "stop(\"You've hit your limit · resets 5pm (UTC)\")";
+    two_skills_and_claude(&f, limit, limit);
+    let (code, report) = run_two(&f, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["items"][0]["classified_by"], "pi");
     assert_eq!(report["items"][1]["classified_by"], "pi");
-    let prompts = fs::read_to_string(&trace).unwrap();
-    // The second skill was asked at the same time, never after the limit:
-    // its call is stopped, counted if it had started, and its answer unused.
-    let calls = prompts.lines().count();
-    assert!((1..=2).contains(&calls), "{calls}");
-    let counted = report["agent_calls"].as_u64().unwrap() as usize;
-    assert!((calls + 2..=4).contains(&counted), "{report}");
+    assert_eq!(claude_prompts(&f), 3);
+    assert_eq!(report["agent_calls"], 5, "{report}");
     assert!(
         report["items"][1]["warnings"]
             .as_array()
@@ -2164,72 +2199,98 @@ else:
     );
 }
 
+/// A limit that only came from two calls at once is no reason to start Pi.
+#[test]
+fn a_limit_that_claude_does_not_repeat_alone_never_starts_pi() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    two_skills_and_claude(
+        &f,
+        "if noted('again'): answer()\n    note('again'); stop('API Error: 429 Too many requests')",
+        "time.sleep(1); answer()",
+    );
+    let (code, report) = run_two(&f, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "claude", "{report}");
+    assert_eq!(report["items"][1]["classified_by"], "claude", "{report}");
+    assert_eq!(report["agent_calls"], 3);
+    assert_eq!(claude_prompts(&f), 3);
+    assert_eq!(f.prompts(), 0);
+}
+
 /// Several Claude calls may run at once, but Pi starts only when none does;
 /// the answer Claude gave meanwhile is used at its turn, not asked again.
 #[test]
 fn pi_never_runs_beside_a_claude_call() {
     let f = Fixture::new(true);
     f.pi("ok");
-    let source = f.s.root.join("source-zz");
-    fs::create_dir(&source).unwrap();
-    fs::write(
-        source.join("SKILL.md"),
-        "---\nname: zz\ndescription: Write release notes\n---\n# Body\n",
-    )
-    .unwrap();
-    assert!(
-        f.s.run(&["add", source.to_str().unwrap(), "--json"])
-            .status
-            .success()
+    // `zz` notes whether Pi had been given a prompt before it answered.
+    two_skills_and_claude(
+        &f,
+        "sys.exit(1)",
+        "time.sleep(1)\n    if noted('pi-trace.jsonl') and '\"stdin\"' in open(root + '/pi-trace.jsonl').read(): note('PI-BESIDE-CLAUDE')\n    answer()",
     );
-    let root = serde_json::to_string(&f.s.root.to_string_lossy()).unwrap();
-    // Fails for `ui` once `zz` runs; `zz` answers a second later and notes
-    // whether Pi had been given a prompt by then.
-    let script = r#"#!/usr/bin/python3
-import json, os, sys, time
-root = @ROOT@
-if sys.argv[1:] == ['--help']:
-    print(@HELP@)
-elif sys.argv[1:] == ['--version']:
-    print('2.1.319 (Claude Code)')
-else:
-    text = sys.stdin.read()
-    with open(root + '/claude-prompts.txt', 'a') as f: f.write('prompt\n')
-    if 'name: ui\n' in text:
-        while not os.path.exists(root + '/zz-runs'): time.sleep(0.01)
-        sys.exit(1)
-    open(root + '/zz-runs', 'w').close()
-    time.sleep(1)
-    trace = root + '/pi-trace.jsonl'
-    if os.path.exists(trace) and '"stdin"' in open(trace).read():
-        open(root + '/PI-BESIDE-CLAUDE', 'w').close()
-    print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}))
-    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':@PROPOSAL@}))
-"#
-    .replace("@ROOT@", &root)
-    .replace(
-        "@HELP@",
-        &serde_json::to_string(include_str!("../../../tests/fixtures/classification/claude-help.txt"))
-            .unwrap(),
-    )
-    .replace(
-        "@PROPOSAL@",
-        &PROPOSAL.replace("}", ",\"description_support\":[]}"),
-    );
-    write_script(&f.bin.join("claude"), &script);
-    let token = f.run(&["classify", "--all", "--dry-run"]).1["pi_confirmation"]["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (code, report) = f.run(&["classify", "--all", "--yes", "--confirm", &token]);
+    let (code, report) = run_two(&f, &[]);
     assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["items"][0]["classified_by"], "pi", "{report}");
     assert_eq!(report["items"][1]["classified_by"], "claude", "{report}");
     assert_eq!(report["agent_calls"], 3);
     assert_eq!(f.prompts(), 1);
     assert!(!f.s.root.join("PI-BESIDE-CLAUDE").exists());
-    let prompts = fs::read_to_string(f.s.root.join("claude-prompts.txt")).unwrap();
-    assert_eq!(prompts.lines().count(), 2);
+    assert_eq!(claude_prompts(&f), 2);
+}
+
+/// Without a sign-in no Claude call can help any more: the one still running
+/// is ended, not waited for.
+#[test]
+fn a_claude_without_sign_in_ends_its_other_calls_before_pi() {
+    let f = Fixture::new(true);
+    f.pi("ok");
+    two_skills_and_claude(
+        &f,
+        "stop('Not logged in · Please run /login')",
+        "time.sleep(25); note('zz-ended'); answer()",
+    );
+    let (code, report) = run_two(&f, &[]);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "pi");
+    assert_eq!(report["items"][1]["classified_by"], "pi");
+    assert_eq!(report["agent_calls"], 4);
+    assert_eq!(claude_prompts(&f), 2);
+    assert!(!f.s.root.join("zz-ended").exists());
+}
+
+/// The wait for the other Claude calls is not taken from the skill's time.
+#[test]
+fn the_wait_before_pi_does_not_shorten_its_time() {
+    let f = Fixture::new(true);
+    f.pi("slow10");
+    two_skills_and_claude(&f, "sys.exit(1)", "time.sleep(14); answer()");
+    let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("20000"))];
+    let (code, report) = run_two(&f, &limit);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["items"][0]["classified_by"], "pi", "{report}");
+    assert_eq!(report["items"][1]["classified_by"], "claude", "{report}");
+}
+
+/// The time Claude used is: one limit for the skill, whoever tries it.
+#[test]
+fn pi_gets_only_the_time_claude_left() {
+    let f = Fixture::new(true);
+    f.pi("slow10");
+    two_skills_and_claude(&f, "time.sleep(10); sys.exit(1)", "answer()");
+    let limit = [("KINANA_TEST_SKILL_TIMEOUT_MS", Path::new("16000"))];
+    let (code, report) = run_two(&f, &limit);
+    assert_eq!(code, Some(2), "{report}");
+    let stopped = &report["stopped"];
+    assert_eq!(stopped["reason_code"], "AGENT_AUTO_UNAVAILABLE", "{report}");
+    assert_eq!(
+        stopped["providers"][0]["reason_code"], "AGENT_EXIT_FAILED",
+        "{report}"
+    );
+    let pi = stopped["providers"].as_array().unwrap();
+    let pi = pi.iter().find(|p| p["agent"] == "pi").unwrap();
+    assert_eq!(pi["reason_code"], "AGENT_TIMEOUT", "{report}");
 }
 
 /// Owner, 2026-11-18 (pending item 9): the files of the reviewed package are

@@ -10,15 +10,16 @@ use crate::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 /// Skills asked at the same time: the one in turn and those right after it.
-/// Never one further ahead, so a stop wastes the calls of three skills at
-/// most. Each agent is a process of about 250 MB, and starting more at once
-/// comes closer to the provider's rate limits, which are not published.
+/// Never one further ahead, so a stop or a limit wastes the calls of these
+/// skills at most. Each agent is a process of about 250 MB, and starting more
+/// at once comes closer to the provider's rate limits, which are not
+/// published.
 pub const CLAUDE_SKILLS_AT_ONCE: usize = 4;
 
 fn at_once() -> usize {
@@ -39,10 +40,29 @@ pub(super) struct Shared {
     pub claude_events: bool,
 }
 
-struct Answer {
-    outcome: Result<AgentOutcome>,
+pub(super) struct Answer {
+    pub outcome: Result<AgentOutcome>,
     /// How much of the skill's time limit the call used.
-    spent: Duration,
+    pub spent: Duration,
+    /// Another call ran during this one.
+    overlapped: bool,
+}
+
+impl Answer {
+    /// A usage limit that running several calls at once may have caused. It
+    /// proves nothing about the skill asked alone.
+    pub fn limited_together(&self) -> bool {
+        self.overlapped
+            && matches!(&self.outcome, Ok(AgentOutcome { stop: Some(stop), .. })
+                if stop.code == "AGENT_USAGE_LIMIT")
+    }
+}
+
+/// Tells a call whether it ran alone.
+#[derive(Default)]
+struct Running {
+    now: usize,
+    begun: usize,
 }
 
 struct Call {
@@ -74,6 +94,7 @@ pub(super) struct Ahead {
     /// Stops the calls started here. The run's own control may be absent
     /// (CLI), and a stop the run decides is not the user's cancellation.
     control: Arc<ClassifyControl>,
+    running: Arc<Mutex<Running>>,
     /// Started and not used yet, in batch order; the first is in turn.
     calls: VecDeque<Call>,
 }
@@ -85,6 +106,7 @@ impl Ahead {
         Self {
             shared: Arc::new(shared),
             control: Arc::default(),
+            running: Arc::default(),
             calls: VecDeque::new(),
         }
     }
@@ -103,9 +125,17 @@ impl Ahead {
             }
             let (id, raw, files) = (target.id.clone(), target.raw.clone(), target.files.clone());
             let (shared, control) = (self.shared.clone(), self.control.clone());
+            let running = self.running.clone();
             let (send, answer) = mpsc::channel();
             let started = Instant::now();
             let call = move || {
+                let running = || running.lock().unwrap_or_else(PoisonError::into_inner);
+                let (others, begun) = {
+                    let mut running = running();
+                    running.now += 1;
+                    running.begun += 1;
+                    (running.now > 1, running.begun)
+                };
                 let request = agent_runner::ClassificationRequest {
                     id: &id,
                     raw: &raw,
@@ -126,8 +156,16 @@ impl Ahead {
                 if !matches!(&outcome, Ok(outcome) if outcome.proposal.is_some()) {
                     control.note_failed_call();
                 }
-                let spent = started.elapsed();
-                let _sent = send.send(Answer { outcome, spent });
+                let overlapped = {
+                    let mut running = running();
+                    running.now -= 1;
+                    others || running.begun != begun
+                };
+                let _sent = send.send(Answer {
+                    outcome,
+                    spent: started.elapsed(),
+                    overlapped,
+                });
             };
             // Without a thread this skill, and so those after it, wait for
             // their turn.
@@ -152,12 +190,9 @@ impl Ahead {
             .map_or(Duration::ZERO, |call| call.started.elapsed())
     }
 
-    /// Waits for the skill in turn: its outcome and the time it used. `None`
-    /// when it was not started here.
-    pub fn take(
-        &mut self,
-        control: Option<&ClassifyControl>,
-    ) -> Option<(Result<AgentOutcome>, Duration)> {
+    /// Waits for the answer of the skill in turn. `None` when it was not
+    /// started here.
+    pub fn take(&mut self, control: Option<&ClassifyControl>) -> Option<Answer> {
         let first = self.calls.front()?;
         let answer = loop {
             if let Some(answer) = first.wait(POLL) {
@@ -165,13 +200,17 @@ impl Ahead {
             }
             if control.is_some_and(ClassifyControl::is_cancelled) {
                 // Left with the others, for `stop` to end and count.
-                return Some((Err(cancelled()), Duration::ZERO));
+                return Some(Answer {
+                    outcome: Err(cancelled()),
+                    spent: Duration::ZERO,
+                    overlapped: false,
+                });
             }
         };
         if let Some(call) = self.calls.pop_front() {
             let _joined = call.thread.join();
         }
-        Some((answer.outcome, answer.spent))
+        Some(answer)
     }
 
     /// Nothing more is asked ahead: a call failed.
@@ -179,7 +218,7 @@ impl Ahead {
         self.control.note_failed_call();
     }
 
-    /// Waits until no call runs, so that Pi never runs beside one. The
+    /// Waits until no call runs, so that the next one runs alone. The
     /// answers stay for their turn. Returns the time it took; a cancellation
     /// ends the wait.
     pub fn settle(&self, control: Option<&ClassifyControl>) -> Duration {

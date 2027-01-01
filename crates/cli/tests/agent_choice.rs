@@ -740,9 +740,11 @@ fn a_named_claude_at_a_limit_stops_with_exit_2_and_keeps_completed_skills() {
         assert_eq!(stopped["remaining"], json!(["b", "c"]));
         assert!(report.get("skipped").is_none());
         // `c` was asked at the same time as `b`: its call counts if it had
-        // started, and nothing is saved for it.
+        // started, and nothing is saved for it. A limit met by calls that
+        // ran together is asked about once more, alone.
         let calls = report["agent_calls"].as_u64().unwrap();
-        assert!((2..=3).contains(&calls), "{mode}: {calls}");
+        let most = if mode == "limit-b" { 4 } else { 3 };
+        assert!((2..=most).contains(&calls), "{mode}: {calls}");
         assert_eq!(stopped["providers"][0]["agent"], "claude");
         assert_eq!(stopped["providers"][0]["status"], "failed", "{mode}");
         assert_eq!(stopped["providers"][0]["reason_code"], code, "{mode}");

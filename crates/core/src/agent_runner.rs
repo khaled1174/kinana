@@ -2604,6 +2604,30 @@ mod tests {
         if (!fork) { POSIX::setsid(); if (!fork) { away("orphan"); } select undef, undef, undef, 0.2; exit 0; }
     "#;
 
+    /// Agents start under the lock every other process with pipes starts
+    /// under: none may inherit the pipes of another.
+    #[test]
+    fn no_agent_starts_while_another_process_is_starting() {
+        let marker =
+            std::env::temp_dir().join(format!("kinana-agent-started-{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let script = format!(
+            r#"open my $f, ">", "{}"; close $f; print "done";"#,
+            marker.display()
+        );
+        std::thread::scope(|scope| {
+            let starting = crate::sources::starting();
+            let agent = scope.spawn(|| perl_agent(&script, Duration::from_secs(60), None));
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(!marker.exists());
+            drop(starting);
+            let (directory, result) = agent.join().unwrap();
+            assert_eq!(result.unwrap().stdout, b"done");
+            fs::remove_dir_all(directory).unwrap();
+        });
+        fs::remove_file(&marker).unwrap();
+    }
+
     #[test]
     fn detached_processes_and_orphans_are_stopped_after_a_normal_end() {
         let script = format!(r#"{DETACH} select undef, undef, undef, 0.8; print "done";"#);

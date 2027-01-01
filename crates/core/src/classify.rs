@@ -47,14 +47,25 @@ pub struct ClassifyProgress {
     pub completed: usize,
     pub skipped: usize,
     pub current_id: Option<String>,
-    /// How long the current skill had been running when its turn came: its
-    /// time limit counts from its own start.
+    /// How much of its time limit the current skill had used when this was
+    /// last set. It may start before its turn, and waiting for other skills
+    /// is not counted.
     pub current_head_start_ms: u64,
 }
 impl ClassifyControl {
     pub(crate) fn note_failed_call(&self) {
         self.failed_call
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The clock of the current skill, from the deadline it has.
+    fn show_used(&self, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_head_start_ms = agent_runner::skill_timeout()
+            .saturating_sub(left)
+            .as_millis() as u64;
     }
     fn has_failed_call(&self) -> bool {
         self.failed_call.load(std::sync::atomic::Ordering::SeqCst)
@@ -611,10 +622,34 @@ fn classify_inner(
                     // run like any other: completed skills are still saved.
                     ahead.start(&target, &waiting);
                     let result = match ahead.take(control) {
-                        Some((result, spent)) => {
-                            deadline =
-                                std::time::Instant::now() + agent_runner::skill_timeout() - spent;
-                            result
+                        // The limit may come from asking several at once:
+                        // this answer is dropped, and the skill starts over
+                        // alone. Nothing more is asked ahead, so only the
+                        // calls that ran together can come here, each once;
+                        // the first that is limited alone stops the run.
+                        Some(answer) if answer.limited_together() => {
+                            if let Ok(mut dropped) = answer.outcome {
+                                report.agent_calls += dropped.attempts;
+                                report.claude_events.append(&mut dropped.claude_events);
+                            }
+                            ahead.settle(control);
+                            deadline = std::time::Instant::now() + agent_runner::skill_timeout();
+                            if let Some(c) = control {
+                                c.show_used(deadline);
+                            }
+                            agent_runner::classify_controlled(
+                                vault,
+                                request("claude", deadline),
+                                control,
+                            )
+                        }
+                        Some(answer) => {
+                            deadline = std::time::Instant::now() + agent_runner::skill_timeout()
+                                - answer.spent;
+                            if let Some(c) = control {
+                                c.show_used(deadline);
+                            }
+                            answer.outcome
                         }
                         None => agent_runner::classify_controlled(
                             vault,
@@ -741,6 +776,9 @@ fn classify_inner(
             }
             if try_pi {
                 deadline += ahead.settle(control);
+                if let Some(c) = control {
+                    c.show_used(deadline);
+                }
                 let outcome = match agent_runner::classify_controlled(
                     vault,
                     request("pi", deadline),
