@@ -473,6 +473,8 @@ struct Fetch<'a> {
     home: std::cell::RefCell<Option<PathBuf>>,
     /// The size the scratch was last seen at, and when it reached it.
     grew: std::cell::Cell<Option<(u64, std::time::Instant)>>,
+    /// Set for a whole download that may be left for the folders alone.
+    first: Option<folders::First>,
     /// Download only these folders' files.
     folders: Option<folders::Folders>,
 }
@@ -486,6 +488,7 @@ impl<'a> Fetch<'a> {
             guard: std::cell::RefCell::new(None),
             home: std::cell::RefCell::new(None),
             grew: std::cell::Cell::new(None),
+            first: None,
             folders: None,
         }
     }
@@ -856,6 +859,7 @@ fn controlled_output_bounded(
         fetch.check()?;
         if watched.elapsed() >= WATCH_INTERVAL {
             fetch.watch(watch, false)?;
+            fetch.leave_whole(watch)?;
             watched = std::time::Instant::now();
         }
         if status.is_none() {
@@ -2037,15 +2041,13 @@ fn download_github(
     if let Some(branch) = &source.branch {
         clone.args(["--branch", branch]);
     }
-    clone.args(fetch.filter());
-    let cloned = controlled_output(
-        clone
-            .arg("--")
-            .arg(format!("{}.git", source.url))
-            .arg(&checkout),
-        &fetch,
-        Watch::Download(&scratch.root),
-    )?;
+    clone
+        .args(fetch.filter())
+        .arg("--")
+        .arg(format!("{}.git", source.url))
+        .arg(&checkout);
+    let watch = fetch.download_watch(&mut clone, &scratch.root);
+    let cloned = controlled_output(&mut clone, &fetch, watch)?;
     // «قراءة المنفّذ، تنتظر المالك» (0.11 item 3): the first segment after
     // tree/ or blob/ is the ref. A ref named `feature/x` reads as the ref
     // `feature`; when no such branch or tag exists, suggest the commit SHA.
@@ -2405,23 +2407,22 @@ fn download_github_ref(
         checkout,
         requested,
     } = opened;
+    let mut download = git_command(&executable, &checkout);
+    download
+        .args([
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "--no-recurse-submodules",
+        ])
+        .args(fetch.filter())
+        .arg("--")
+        .arg(format!("{}.git", source.url))
+        .arg(&requested);
+    let watch = fetch.download_watch(&mut download, &scratch.root);
     successful(
-        controlled_output(
-            git_command(&executable, &checkout)
-                .args([
-                    "fetch",
-                    "--quiet",
-                    "--depth=1",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                ])
-                .args(fetch.filter())
-                .arg("--")
-                .arg(format!("{}.git", source.url))
-                .arg(&requested),
-            fetch,
-            Watch::Download(&scratch.root),
-        )?,
+        controlled_output(&mut download, fetch, watch)?,
         "Could not fetch source reference",
     )?;
     let output = successful(

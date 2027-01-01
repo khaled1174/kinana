@@ -2,16 +2,23 @@
 //! those skills instead of every file of the commit.
 //!
 //! The usual download always starts first, so a small repository makes the
-//! same requests as before. Only when it passes `WHOLE_FIRST` is it stopped
-//! and the commit fetched without its files (`--filter=blob:none`), then the
-//! files of the needed folders. Whatever is not exactly as expected gives up
-//! on that and downloads everything, with the usual checks and errors.
+//! same requests as before. Only when it is large, or slow after its first
+//! part, is it stopped and the commit fetched without its files
+//! (`--filter=blob:none`), then the files of the needed folders. Whatever is
+//! not exactly as expected gives up on that and downloads everything, with the
+//! usual checks and errors.
 use super::*;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// How much of the usual download runs before the folders are tried.
-const WHOLE_FIRST: u64 = 1024 * 1024;
+/// The usual download is never left for the folders below this size.
+const WHOLE_LEAST: u64 = 1024 * 1024;
+/// From there on it may still finish, if it needs neither more than this in
+/// all nor more time than `WHOLE_LONGER`. Asking again costs about ten round
+/// trips, in which a fast link brings the rest of a medium repository.
+const WHOLE_MOST: u64 = 4 * 1024 * 1024;
+const WHOLE_LONGER: Duration = Duration::from_secs(2);
 /// Files asked for by name, so the command line stays far from its limit.
 const MOST_FILES: usize = 5_000;
 
@@ -25,8 +32,11 @@ pub(super) enum Needed {
 pub(super) struct Folders {
     needed: Needed,
     url: String,
-    started: Instant,
 }
+
+/// When the usual download passed `WHOLE_LEAST`.
+#[derive(Default)]
+pub(super) struct First(Cell<Option<Instant>>);
 
 /// Run `run`, the whole download of `url`, or its variant for `needed`. All
 /// attempts together have `limits.time`.
@@ -39,14 +49,12 @@ pub(super) fn download(
 ) -> Result<PreparedSource> {
     let started = Instant::now();
     let whole = Fetch::new(control, limits);
-    if limits.download_bytes <= WHOLE_FIRST {
+    if limits.download_bytes <= WHOLE_LEAST {
         return run(whole);
     }
-    let first = FetchLimits {
-        download_bytes: WHOLE_FIRST,
-        ..limits
-    };
-    match run(Fetch::new(control, first)) {
+    let mut first = Fetch::new(control, limits);
+    first.first = Some(First::default());
+    match run(first) {
         Err(error) if error.code == "SOURCE_DOWNLOAD_TOO_LARGE" => {}
         finished => return finished,
     }
@@ -60,7 +68,6 @@ pub(super) fn download(
     partial.folders = Some(Folders {
         needed,
         url: url.into(),
-        started: Instant::now(),
     });
     match run(partial) {
         Err(error)
@@ -276,29 +283,18 @@ pub(super) fn checkout(
         return Err(unsuitable());
     }
     if !missing.is_empty() {
-        // Half of what is left, so a server that stalls on this request, the
-        // one an ordinary download never makes, leaves time for the latter.
-        let left = fetch.limits.time.saturating_sub(folders.started.elapsed());
-        let files = Fetch::new(
-            fetch.control,
-            FetchLimits {
-                time: left / 2,
-                ..fetch.limits
-            },
-        );
-        files.guard.replace(fetch.guard.borrow().clone());
-        files.home.replace(fetch.home.borrow().clone());
+        let mut download = git_command(executable, checkout);
+        download
+            .args(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet"])
+            .args(["--no-tags", "--no-recurse-submodules"])
+            .args(["--no-write-fetch-head", FILTER, "--"])
+            .arg(format!("{}.git", folders.url))
+            .args(&missing);
+        // The scratch, as for the commit: its limit covers both downloads.
+        let scratch = checkout.parent().ok_or_else(unsuitable)?;
+        let watch = fetch.download_watch(&mut download, scratch);
         successful(
-            controlled_output(
-                git_command(executable, checkout)
-                    .args(["-c", "fetch.negotiationAlgorithm=noop", "fetch", "--quiet"])
-                    .args(["--no-tags", "--no-recurse-submodules"])
-                    .args(["--no-write-fetch-head", FILTER, "--"])
-                    .arg(format!("{}.git", folders.url))
-                    .args(&missing),
-                &files,
-                Watch::Download(checkout),
-            )?,
+            controlled_output(&mut download, fetch, watch)?,
             "Could not fetch source files",
         )?;
         known = downloaded(executable, checkout, fetch)?;
@@ -332,6 +328,44 @@ const FILTER: &str = "--filter=blob:none";
 impl Fetch<'_> {
     pub(super) fn filter(&self) -> Option<&'static str> {
         self.folders.as_ref().map(|_| FILTER)
+    }
+
+    /// How to watch `command`, a download into `scratch`. One that leaves
+    /// files out must also keep something arriving: a server that stalls on a
+    /// request an ordinary download never makes has to leave time for the
+    /// latter. Time alone would also stop a slow link that is still receiving.
+    pub(super) fn download_watch<'w>(&self, command: &mut Command, scratch: &'w Path) -> Watch<'w> {
+        if self.folders.is_none() {
+            return Watch::Download(scratch);
+        }
+        // Git writes a large file only once all of it is here; the log shows
+        // that it is arriving.
+        let heard = scratch.join("heard");
+        command
+            .env("GIT_TRACE_CURL", &heard)
+            .env("GIT_TRACE_CURL_NO_DATA", "1")
+            .env("GIT_TRACE_PACKET", &heard);
+        self.grew.set(None);
+        Watch::Question(scratch, QUESTION_SILENCE.min(self.limits.time / 4))
+    }
+
+    /// Stop the usual download once the folders alone are likely faster. Only
+    /// while it runs: one that has finished is used, whatever its size.
+    pub(super) fn leave_whole(&self, watch: Watch<'_>) -> Result<()> {
+        let (Some(First(passed)), Watch::Download(_), Some((bytes, _))) =
+            (&self.first, watch, self.grew.get())
+        else {
+            return Ok(());
+        };
+        if bytes <= WHOLE_LEAST {
+            return Ok(());
+        }
+        let since = passed.get().unwrap_or_else(Instant::now);
+        passed.set(Some(since));
+        if bytes > WHOLE_MOST || since.elapsed() >= WHOLE_LONGER {
+            return Err(self.download_too_large());
+        }
+        Ok(())
     }
 }
 

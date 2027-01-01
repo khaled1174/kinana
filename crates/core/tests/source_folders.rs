@@ -54,6 +54,15 @@ for argument do
   set -- "$@" "$argument"
 done
 case "$operation-$mode" in
+  whole-trickles)
+    # The first download brings 2 MiB, then nothing more.
+    if [ "$(wc -l < "$root/operations")" -eq 1 ]; then
+      head -c 2097152 /dev/zero > arrived; exec /bin/sleep 60
+    fi ;;
+  partial-stalls-early) exec /bin/sleep 60 ;;
+  partial-moves|files-moves)
+    # The branch moves before each of the two requests.
+    "$KINANA_FAKE_REAL_GIT" -C "$root/repo" update-ref refs/heads/main "refs/heads/$operation" ;;
   partial-refuses-filter) echo "fatal: filter refused" >&2; exit 128 ;;
   files-sends-nothing) exit 0 ;;
   files-drops)
@@ -68,6 +77,11 @@ case "$operation-$mode" in
     done ;;
   files-stalls) echo $$ > "$root/pid.tmp"; mv "$root/pid.tmp" "$root/pid"; exec /bin/sleep 60 ;;
 esac
+if [ "$operation" = whole ]; then
+  # Slower than one look at its size, so a large download is seen running.
+  "$KINANA_FAKE_REAL_GIT" "$@" || exit $?
+  exec /bin/sleep 0.5
+fi
 exec "$KINANA_FAKE_REAL_GIT" "$@"
 "#;
 
@@ -202,7 +216,8 @@ fn odd_repository(root: &Path) -> Result<()> {
     commit(&repo).map(drop)
 }
 
-const LARGE: usize = 3 * 1024 * 1024;
+const MEDIUM: usize = 2 * 1024 * 1024;
+const LARGE: usize = 5 * 1024 * 1024;
 
 struct Fixture {
     root: PathBuf,
@@ -329,9 +344,22 @@ fn code(result: Result<PreparedSource>) -> String {
 
 #[test]
 fn a_small_repository_is_downloaded_once_and_whole() -> Result<()> {
+    once_and_whole("a_small_repository_is_downloaded_once_and_whole", 1024)
+}
+
+/// Asking again would take longer than the rest of it.
+#[test]
+fn a_medium_repository_on_a_fast_link_is_downloaded_once_and_whole() -> Result<()> {
+    once_and_whole(
+        "a_medium_repository_on_a_fast_link_is_downloaded_once_and_whole",
+        MEDIUM,
+    )
+}
+
+fn once_and_whole(name: &str, extra: usize) -> Result<()> {
     with_fake_git(
-        "a_small_repository_is_downloaded_once_and_whole",
-        |root| repository(root, 1024),
+        name,
+        |root| repository(root, extra),
         |f| {
             let commit = git(&f.root.join("repo"), &["rev-parse", "HEAD"])?;
             for input in [
@@ -416,7 +444,103 @@ fn an_unexpected_answer_ends_in_the_whole_download() -> Result<()> {
             let prepared = f.prepare(&input, limits)?;
             assert_eq!(f.operations()?, again);
             assert_eq!(tree(&prepared.root)?, expected);
+            f.mode("stalls-early")?;
+            let prepared = f.prepare(&input, limits)?;
+            assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
+            assert_eq!(tree(&prepared.root)?, expected);
             Ok(())
+        },
+    )
+}
+
+/// A medium repository on a slow link: the folder is there long before.
+#[test]
+fn a_slow_download_is_left_for_the_folder() -> Result<()> {
+    with_fake_git(
+        "a_slow_download_is_left_for_the_folder",
+        |root| repository(root, MEDIUM),
+        |f| {
+            for input in [
+                format!("{URL}/tree/main/skills/demo"),
+                format!(
+                    "{URL}/tree/{}/skills/demo",
+                    git(&f.root.join("repo"), &["rev-parse", "HEAD"])?
+                ),
+            ] {
+                let expected = tree(&f.whole(&input)?.root)?;
+                f.mode("trickles")?;
+                let prepared = f.prepare(&input, FetchLimits::default())?;
+                assert_eq!(f.operations()?, ["whole", "partial", "files"], "{input}");
+                assert_eq!(tree(&prepared.root)?, expected, "{input}");
+            }
+            f.assert_no_scratch()
+        },
+    )
+}
+
+/// The commit named in the result is the one its files come from.
+#[test]
+fn a_branch_that_moves_between_the_requests_gives_one_commit() -> Result<()> {
+    with_fake_git(
+        "a_branch_that_moves_between_the_requests_gives_one_commit",
+        |root| {
+            repository(root, LARGE)?;
+            let repo = root.join("repo");
+            for branch in ["partial", "files"] {
+                git(&repo, &["checkout", "--quiet", "-f", "-b", branch, "main"])?;
+                write(&repo, "skills/demo/version.txt", branch)?;
+                git(&repo, &["add", "skills/demo/version.txt"])?;
+                commit(&repo)?;
+            }
+            git(&repo, &["checkout", "--quiet", "-f", "main"])?;
+            Ok(())
+        },
+        |f| {
+            f.mode("moves")?;
+            let prepared = f.prepare(
+                &format!("{URL}/tree/main/skills/demo"),
+                FetchLimits::default(),
+            )?;
+            assert_eq!(f.operations()?, ["whole", "partial", "files"]);
+            let moved = git(&f.root.join("repo"), &["rev-parse", "refs/heads/partial"])?;
+            assert_eq!(prepared.provenance.commit, Some(moved));
+            let version = fs::read_to_string(prepared.root.join("version.txt"))?;
+            assert_eq!(version, "partial");
+            Ok(())
+        },
+    )
+}
+
+/// The download limit counts what arrives: a repository above it is accepted
+/// when its needed folder fits, and refused when the server sends the rest
+/// anyway or the folder itself is too large.
+#[test]
+fn the_download_limit_counts_what_is_downloaded() -> Result<()> {
+    with_fake_git(
+        "the_download_limit_counts_what_is_downloaded",
+        |root| {
+            repository(root, LARGE)?;
+            let repo = root.join("repo");
+            write(&repo, "skills/big/SKILL.md", manifest("big"))?;
+            write(&repo, "skills/big/data.txt", noise(LARGE - 1))?;
+            git(&repo, &["add", "skills/big"])?;
+            commit(&repo).map(drop)
+        },
+        |f| {
+            let limits = FetchLimits {
+                download_bytes: 3 * 1024 * 1024,
+                ..FetchLimits::default()
+            };
+            let demo = format!("{URL}/tree/main/skills/demo");
+            f.prepare(&demo, limits)?;
+            assert_eq!(f.operations()?, ["whole", "partial", "files"]);
+            let big = format!("{URL}/tree/main/skills/big");
+            assert_eq!(code(f.prepare(&big, limits)), "SOURCE_DOWNLOAD_TOO_LARGE");
+            assert_eq!(f.operations()?, ["whole", "partial", "files"]);
+            f.mode("ignores-filter")?;
+            assert_eq!(code(f.prepare(&demo, limits)), "SOURCE_DOWNLOAD_TOO_LARGE");
+            assert_eq!(f.operations()?, ["whole", "partial"]);
+            f.assert_no_scratch()
         },
     )
 }
@@ -603,6 +727,18 @@ fn an_import_and_an_update_leave_no_partial_repository_in_the_vault() -> Result<
             // `outdated` downloads everything or nothing, never folders.
             assert!(source_updates::outdated(&vault_of(f), None)?.complete);
             assert!(f.operations()?.iter().all(|download| download == "whole"));
+
+            // A folder the source no longer has: the error of a whole download.
+            git(&repo, &["rm", "-r", "--quiet", "skills/demo"])?;
+            commit(&repo)?;
+            f.mode("ignores-filter")?;
+            let whole = update(None).map_or_else(|error| error.code, |_| "updated".into());
+            f.mode("")?;
+            f.operations()?;
+            let folder = update(None).map_or_else(|error| error.code, |_| "updated".into());
+            assert_eq!(f.operations()?, ["whole", "partial", "whole"]);
+            assert_ne!(whole, "updated");
+            assert_eq!(folder, whole);
             Ok(())
         },
     )
