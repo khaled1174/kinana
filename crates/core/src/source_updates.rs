@@ -788,8 +788,15 @@ pub fn update(
     }
     // Declared before the checkout, so it is dropped after it.
     let updates = UpdatesFolder::of(vault)?;
-    let checkout =
-        sources::checkout_github_ref(&url, &reference, &kind, pinned, control, &updates.0)?;
+    let checkout = sources::checkout_github_skill(
+        &url,
+        &reference,
+        &kind,
+        pinned,
+        old_meta.source.subpath.as_deref(),
+        control,
+        &updates.0,
+    )?;
     let candidate = skill_path(&checkout, old_meta.source.subpath.as_deref())?;
     let original = vault.root.join("skills").join(&options.id);
     let payload = build::source_payload(&candidate)?;
