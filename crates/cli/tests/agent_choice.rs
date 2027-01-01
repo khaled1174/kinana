@@ -62,7 +62,11 @@ else:
     if @MODE@ == 'fail-b' and 'name: b\n' in text:
         sys.exit(1)
     if @MODE@ == 'vanish-after-a' and 'name: a\n' in text:
-        import os
+        import os, time
+        # Once every skill asked together with `a` runs.
+        def running():
+            with open(@TRACE@) as file: return file.read().count('--print')
+        while running() < @AT_ONCE@: time.sleep(0.01)
         os.remove(__file__)
     stops = {'limit-b': "You've hit your limit · resets 5pm (UTC)", 'credit-b': 'Credit balance is too low', 'login-b': 'Not logged in · Please run /login'}
     if @MODE@ in stops and 'name: b\n' in text:
@@ -86,6 +90,10 @@ else:
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'terminal_reason':'completed','structured_output':@PROPOSAL@}))
 "#
     .replace("@MODE@", &serde_json::to_string(mode).unwrap())
+    .replace(
+        "@AT_ONCE@",
+        &kinana_core::classify::CLAUDE_SKILLS_AT_ONCE.to_string(),
+    )
     .replace(
         "@HELP@",
         &serde_json::to_string(include_str!("../../../tests/fixtures/classification/claude-help.txt"))
@@ -731,7 +739,12 @@ fn a_named_claude_at_a_limit_stops_with_exit_2_and_keeps_completed_skills() {
         assert_eq!(stopped["classified"], 1);
         assert_eq!(stopped["remaining"], json!(["b", "c"]));
         assert!(report.get("skipped").is_none());
-        assert_eq!(report["agent_calls"], 2);
+        // `c` was asked at the same time as `b`: its call counts if it had
+        // started, and nothing is saved for it. A limit met by calls that
+        // ran together is asked about once more, alone.
+        let calls = report["agent_calls"].as_u64().unwrap();
+        let most = if mode == "limit-b" { 4 } else { 3 };
+        assert!((2..=most).contains(&calls), "{mode}: {calls}");
         assert_eq!(stopped["providers"][0]["agent"], "claude");
         assert_eq!(stopped["providers"][0]["status"], "failed", "{mode}");
         assert_eq!(stopped["providers"][0]["reason_code"], code, "{mode}");
@@ -762,18 +775,23 @@ fn a_named_claude_at_a_limit_stops_with_exit_2_and_keeps_completed_skills() {
 fn auto_stops_when_claude_disappears_mid_run() {
     let s = Sandbox::new();
     s.initialize();
-    import(&s, "a");
-    import(&s, "b");
+    // `z` is the first skill that is not asked together with `a`.
+    let together = kinana_core::classify::CLAUDE_SKILLS_AT_ONCE;
+    for id in ('a'..='y').take(together) {
+        import(&s, &id.to_string());
+    }
+    import(&s, "z");
     let path = fake_claude(&s, "vanish-after-a");
-    let b_before = fs::read(s.vault.join("meta/b.toml")).unwrap();
+    let before = fs::read(s.vault.join("meta/z.toml")).unwrap();
     let (code, report) = run_with(&s, &path, &["classify", "--all", "--yes"]);
     assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["items"].as_array().unwrap().len(), together);
     assert_eq!(report["items"][0]["id"], "a");
     assert_eq!(report["items"][0]["classified_by"], "claude");
     assert!(report.get("fallback_reason").is_none(), "{report}");
     let stopped = &report["stopped"];
     assert_eq!(stopped["reason_code"], "AGENT_AUTO_UNAVAILABLE");
-    assert_eq!(stopped["remaining"], json!(["b"]));
+    assert_eq!(stopped["remaining"], json!(["z"]));
     assert_eq!(
         stopped["providers"][0]["reason_code"],
         "AGENT_EXECUTABLE_NOT_FOUND"
@@ -785,5 +803,5 @@ fn auto_stops_when_claude_disappears_mid_run() {
             .contains("Claude is no longer found on this computer"),
         "{stopped}"
     );
-    assert_eq!(fs::read(s.vault.join("meta/b.toml")).unwrap(), b_before);
+    assert_eq!(fs::read(s.vault.join("meta/z.toml")).unwrap(), before);
 }

@@ -574,6 +574,7 @@ fn call(
                 claude: Some(claude),
                 claude_events: false,
                 deadline: None,
+                attempts_used: 0,
             },
             task,
             control,

@@ -274,10 +274,15 @@ pub fn classify(
             claude: None,
             claude_events: false,
             deadline: None,
+            attempts_used: 0,
         },
         None,
     )
 }
+
+/// Model calls of one skill through one provider: the first and one retry.
+/// The retry ceiling the user confirms counts on it.
+pub(crate) const CALLS_PER_SKILL: usize = 2;
 
 pub struct ClassificationRequest<'a> {
     pub id: &'a str,
@@ -301,6 +306,8 @@ pub struct ClassificationRequest<'a> {
     /// (item 22, owner 2026-12-02: the time limit is per skill). `None`
     /// starts the skill's [`skill_timeout`] when this provider starts.
     pub deadline: Option<Instant>,
+    /// Calls Claude already spent on this skill, of [`CALLS_PER_SKILL`].
+    pub(crate) attempts_used: usize,
 }
 pub fn classify_controlled(
     vault: &Vault,
@@ -359,6 +366,7 @@ fn classify_claude(
         claude,
         claude_events,
         deadline,
+        attempts_used,
         ..
     } = request;
     let schema = proposal_schema(&allowed).to_string();
@@ -372,6 +380,7 @@ fn classify_claude(
             claude,
             claude_events,
             deadline,
+            attempts_used,
         },
         Structured {
             schema: &schema,
@@ -419,6 +428,8 @@ pub(crate) struct ClaudeRun<'a> {
     pub(crate) claude: Option<&'a crate::ClaudeSettings>,
     pub(crate) claude_events: bool,
     pub(crate) deadline: Option<Instant>,
+    /// Calls already spent on the request, of [`CALLS_PER_SKILL`].
+    pub(crate) attempts_used: usize,
 }
 
 /// One structured request to Claude, isolated as the classification is:
@@ -437,6 +448,7 @@ pub(crate) fn run_claude<T>(
         claude,
         claude_events,
         deadline,
+        attempts_used,
     } = run;
     let default = crate::ClaudeSettings::default();
     let settings = claude.unwrap_or(&default);
@@ -565,7 +577,7 @@ pub(crate) fn run_claude<T>(
     };
     let args = claude_arguments(task.schema, settings);
     let mut outcome = AgentOutcome::fallback(None);
-    for attempt in 1..=2 {
+    for attempt in attempts_used + 1..=CALLS_PER_SKILL {
         // Nothing is placed in cwd by us, and an unexpected probe/CLI artifact is
         // a reason to stop instead of exposing it to another model invocation.
         if !cwd.is_empty() {
@@ -582,7 +594,7 @@ pub(crate) fn run_claude<T>(
             );
             return Ok((outcome, None));
         };
-        outcome.attempts = attempt;
+        outcome.attempts = attempt - attempts_used;
         let output = match run_program(
             &executable,
             &args,
@@ -637,6 +649,10 @@ pub(crate) fn run_claude<T>(
                 "Claude classification failed; subprocess diagnostics were withheld to protect credentials. Using keywords.".into(),
             );
             return Ok((outcome, None));
+        }
+        // Known before the retry, not after it.
+        if let (Err(_), Some(control)) = (&parsed, control) {
+            control.note_failed_call();
         }
         match parsed {
             Ok(answer) => return Ok((outcome, Some(answer))),
@@ -2015,7 +2031,8 @@ fn run_program_env(
         command.process_group(0);
     }
     let mut child = OwnedChild {
-        child: command.spawn().map_err(|_| ProcessFailure::Spawn)?,
+        // One at a time: an agent must not inherit the pipes of another.
+        child: crate::sources::spawn(&mut command).map_err(|_| ProcessFailure::Spawn)?,
         finished: false,
         seen: Vec::new(),
     };
@@ -2610,6 +2627,46 @@ mod tests {
         if (!fork) { away("session"); }
         if (!fork) { POSIX::setsid(); if (!fork) { away("orphan"); } select undef, undef, undef, 0.2; exit 0; }
     "#;
+
+    /// Agents start under the lock every other process with pipes starts
+    /// under: none may inherit the pipes of another. In a process of its own:
+    /// the lock it holds would delay the agents of other tests.
+    #[test]
+    fn no_agent_starts_while_another_process_is_starting() {
+        if std::env::var_os("KINANA_TEST_SPAWN_LOCK").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("agent_runner::tests::no_agent_starts_while_another_process_is_starting")
+                .env("KINANA_TEST_SPAWN_LOCK", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let marker =
+            std::env::temp_dir().join(format!("kinana-agent-started-{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let script = format!(
+            r#"open my $f, ">", "{}"; close $f; print "done";"#,
+            marker.display()
+        );
+        std::thread::scope(|scope| {
+            let starting = crate::sources::starting();
+            let agent = scope.spawn(|| perl_agent(&script, Duration::from_secs(60), None));
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(!marker.exists());
+            drop(starting);
+            let (directory, result) = agent.join().unwrap();
+            assert_eq!(result.unwrap().stdout, b"done");
+            fs::remove_dir_all(directory).unwrap();
+        });
+        fs::remove_file(&marker).unwrap();
+    }
 
     #[test]
     fn detached_processes_and_orphans_are_stopped_after_a_normal_end() {

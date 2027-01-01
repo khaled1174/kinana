@@ -30,7 +30,7 @@ export type SkippedClassification = {id:string;agent:string;reason_code:string;a
 export type ClassificationReport = {agent?:string;providers?:ProviderStatus[];stopped?:ClassificationStop;skipped?:SkippedClassification[];pi_confirmation?:PiConfirmation;auto_approved?:AutoApproval;committed:boolean;dry_run:boolean;selected:number;estimated_agent_calls:number;estimated_tokens:TokenEstimate;agent_calls:number;items:{id:string;classified_by:string;proposal_created:boolean;warnings:string[];reason_code?:string;searched_locations?:string[];diagnostic_codes?:string[];auto_approval_refused?:{reason_code:string;sentences?:SentenceSupport[]}}[];warnings:string[];diagnostic_codes?:string[]};
 export type PendingDescription = {id:string;name:string;current:string;proposed:string;source_changed:boolean;support:SentenceSupport[]};
 export type BatchReview = {decision:string;items:{id:string;original:string;current:string;proposed:string;active:string}[];preview_token:string;requires_confirmation:boolean;dry_run:boolean;committed:boolean};
-export type ClassificationProgress = {total:number;completed:number;skipped:number;current_id:string|null};
+export type ClassificationProgress = {total:number;completed:number;skipped:number;current_id:string|null;current_head_start_ms:number};
 // 0.6 skill health (SPEC §1.1–§1.6; JSON proposal §2 and §4).
 export type HealthAgent = "claude"|"codex"|"cursor";
 export type LoadEffect = "loads"|"loads_with_caveat"|"contradicts_docs"|"does_not_load"|"hint";

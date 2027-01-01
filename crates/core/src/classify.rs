@@ -4,10 +4,13 @@ use crate::{
     ClassifyOptions, ClassifyReport, Error, Result, SkillMetadata, SkippedClassification,
     agent_runner, agent_runner::AllowedValues, dimensions, edit, frontmatter, hash, vault::Vault,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+mod ahead;
 mod input;
+pub use ahead::CLAUDE_SKILLS_AT_ONCE;
 
 struct Target {
     id: String,
@@ -23,11 +26,14 @@ struct Target {
 /// Cancellation is accepted until metadata publication starts. Provider process
 /// groups observe this state too; cancellation never becomes keyword fallback.
 /// A cancelled run stops before its next skill and saves the skills already
-/// completed in one commit (owner, round 8); the skill in flight is dropped.
+/// completed in one commit (owner, round 8); the skills in flight are dropped.
 #[derive(Default)]
 pub struct ClassifyControl {
     state: std::sync::atomic::AtomicU8,
     progress: std::sync::Mutex<ClassifyProgress>,
+    /// A model call under this control failed: no further skill is asked
+    /// ahead of its turn ([`ahead`]).
+    failed_call: std::sync::atomic::AtomicBool,
     /// Tests only: the read of the state (counted from 1) at which a cancel
     /// lands, so a test can put it between any two reads of a run.
     #[cfg(test)]
@@ -41,8 +47,29 @@ pub struct ClassifyProgress {
     pub completed: usize,
     pub skipped: usize,
     pub current_id: Option<String>,
+    /// How much of its time limit the current skill had used when this was
+    /// last set. It may start before its turn, and waiting for other skills
+    /// is not counted.
+    pub current_head_start_ms: u64,
 }
 impl ClassifyControl {
+    pub(crate) fn note_failed_call(&self) {
+        self.failed_call
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The clock of the current skill, from the deadline it has.
+    fn show_used(&self, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_head_start_ms = agent_runner::skill_timeout()
+            .saturating_sub(left)
+            .as_millis() as u64;
+    }
+    fn has_failed_call(&self) -> bool {
+        self.failed_call.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn progress(&self) -> ClassifyProgress {
         self.progress
             .lock()
@@ -253,7 +280,7 @@ fn classify_inner(
         }
         PromptTemplate::NamesOnly => None,
     };
-    let existing = vault.records()?;
+    let existing = Arc::new(vault.records()?);
     let selected: Vec<String> = if options.all || options.pending {
         existing.iter().map(|record| record.id.clone()).collect()
     } else {
@@ -508,20 +535,28 @@ fn classify_inner(
     let mut claude_stopped: Option<(String, String)> = None;
     // Distinguish an unavailable Claude from one that disappeared mid-run.
     let mut claude_seen = false;
-    for target in targets {
+    let mut ahead = ahead::Ahead::new(ahead::Shared {
+        vault: vault.clone(),
+        existing: existing.clone(),
+        config: config.clone(),
+        guide: guide.clone(),
+        claude: claude.clone(),
+        claude_events: options.claude_events,
+    });
+    let mut waiting = VecDeque::from(targets);
+    while let Some(target) = waiting.pop_front() {
         if let Some(c) = control {
             if let Some(cancel) = next_skill_stop(|| c.is_cancelled(), options.dry_run)? {
                 stop = Some(cancel);
                 break;
             }
             if !options.dry_run {
-                c.progress
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .current_id = Some(target.id.clone());
+                let mut progress = c.progress.lock().unwrap_or_else(|e| e.into_inner());
+                progress.current_id = Some(target.id.clone());
+                progress.current_head_start_ms = ahead.head_start().as_millis() as u64;
             }
         }
-        let mut metadata = target.metadata;
+        let mut metadata = target.metadata.clone();
         if options.dry_run && uses_claude {
             report.items.push(ClassifiedItem {
                 id: target.id.clone(),
@@ -554,21 +589,24 @@ fn classify_inner(
         if !options.dry_run && options.agent != "keywords" {
             // One time limit for the skill, whichever providers try it
             // (item 22, owner 2026-12-02).
-            let deadline = std::time::Instant::now() + agent_runner::skill_timeout();
-            let request = |requested: &'static str| agent_runner::ClassificationRequest {
-                id: &target.id,
-                raw: &target.raw,
-                files: &target.files,
-                allowed,
-                existing: &existing,
-                requested,
-                guide: guide.as_deref(),
-                pi: Some(&config.classification_pi),
-                pi_plan: pi_plan.as_ref(),
-                pi_unreviewed: options.pi_unreviewed.as_deref(),
-                claude: Some(&claude),
-                claude_events: options.claude_events,
-                deadline: Some(deadline),
+            let mut deadline = std::time::Instant::now() + agent_runner::skill_timeout();
+            let request = |requested: &'static str, deadline, attempts_used| {
+                agent_runner::ClassificationRequest {
+                    id: &target.id,
+                    raw: &target.raw,
+                    files: &target.files,
+                    allowed,
+                    existing: &existing,
+                    requested,
+                    guide: guide.as_deref(),
+                    pi: Some(&config.classification_pi),
+                    pi_plan: pi_plan.as_ref(),
+                    pi_unreviewed: options.pi_unreviewed.as_deref(),
+                    claude: Some(&claude),
+                    claude_events: options.claude_events,
+                    deadline: Some(deadline),
+                    attempts_used,
+                }
             };
             // `auto` may try enabled Pi after explicit confirmation. A resume
             // the user approved for Pi goes to Pi directly: Claude is not
@@ -585,11 +623,46 @@ fn classify_inner(
                 } else {
                     // A cancellation that lands just before the call stops the
                     // run like any other: completed skills are still saved.
-                    let mut outcome = match agent_runner::classify_controlled(
-                        vault,
-                        request("claude"),
-                        control,
-                    ) {
+                    ahead.start(&target, &waiting);
+                    let result = match ahead.take(control) {
+                        // The limit may come from asking several at once:
+                        // this answer is dropped, and the skill is asked
+                        // alone with the call it has left. Nothing more is
+                        // asked ahead, so only the calls that ran together
+                        // can come here, each once; the first that is
+                        // limited alone stops the run.
+                        Some(answer) if answer.limited_together() => {
+                            if let Ok(mut dropped) = answer.outcome {
+                                report.agent_calls += dropped.attempts;
+                                skill_attempts += dropped.attempts;
+                                report.claude_events.append(&mut dropped.claude_events);
+                            }
+                            ahead.settle(control);
+                            deadline = std::time::Instant::now() + agent_runner::skill_timeout();
+                            if let Some(c) = control {
+                                c.show_used(deadline);
+                            }
+                            agent_runner::classify_controlled(
+                                vault,
+                                request("claude", deadline, skill_attempts),
+                                control,
+                            )
+                        }
+                        Some(answer) => {
+                            deadline = std::time::Instant::now() + agent_runner::skill_timeout()
+                                - answer.spent;
+                            if let Some(c) = control {
+                                c.show_used(deadline);
+                            }
+                            answer.outcome
+                        }
+                        None => agent_runner::classify_controlled(
+                            vault,
+                            request("claude", deadline, 0),
+                            control,
+                        ),
+                    };
+                    let mut outcome = match result {
                         Err(error) if error.code == "CANCELLED" => {
                             stop = Some(cancelled());
                             break;
@@ -610,7 +683,11 @@ fn classify_inner(
                             .as_deref()
                             .is_some_and(|code| CLAUDE_ABSENT.contains(&code));
                     claude_seen |= !not_here;
-                    match provider_result(outcome, &allowed) {
+                    let result = provider_result(outcome, &allowed);
+                    if !matches!(result, ProviderResult::Proposal(_)) {
+                        ahead.fail();
+                    }
+                    match result {
                         ProviderResult::Proposal(outcome) => chosen = Some(outcome),
                         ProviderResult::Stopped(error) if options.agent == "claude" => {
                             // Named Claude at a limit, out of credit or signed
@@ -623,6 +700,8 @@ fn classify_inner(
                         ProviderResult::Stopped(error) => {
                             failures.push(("claude", error.code.clone(), error.message.clone()));
                             claude_stopped = Some((error.code, error.message));
+                            // Claude is not used again in this run.
+                            count_unused(&mut report, ahead.stop());
                         }
                         ProviderResult::Failed(outcome) => {
                             let (code, message) = failure(&outcome);
@@ -701,8 +780,15 @@ fn classify_inner(
                 break;
             }
             if try_pi {
-                let outcome = match agent_runner::classify_controlled(vault, request("pi"), control)
-                {
+                deadline += ahead.settle(control);
+                if let Some(c) = control {
+                    c.show_used(deadline);
+                }
+                let outcome = match agent_runner::classify_controlled(
+                    vault,
+                    request("pi", deadline, 0),
+                    control,
+                ) {
                     Err(error) if error.code == "CANCELLED" => {
                         stop = Some(cancelled());
                         break;
@@ -911,6 +997,7 @@ fn classify_inner(
             progress.current_id = None;
         }
     }
+    count_unused(&mut report, ahead.stop());
     if let Some(error) = stop {
         report.warnings.push(format!(
             "{}: {} Classified {} of {}; {} not classified.",
@@ -984,6 +1071,12 @@ fn classify_inner(
             .push("CLASSIFICATION_HISTORY_NOT_SAVED".into());
     }
     Ok(report)
+}
+
+/// Every model call that started counts, also one whose answer was not used.
+fn count_unused(report: &mut ClassifyReport, unused: ahead::Unused) {
+    report.agent_calls += unused.attempts;
+    report.claude_events.extend(unused.claude_events);
 }
 
 /// Providers in the order `auto` tries them. Claude first; Codex is listed

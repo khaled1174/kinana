@@ -69,7 +69,7 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   // r4: how long the current skill has run, against core's 120-second limit
   // for one skill (both attempts included). Measured here from the moment the
   // window first sees that skill, so it never runs ahead of core.
-  const [current, setCurrent] = useState<{ id: string; since: number }>();
+  const [current, setCurrent] = useState<{ id: string; used: number; since: number }>();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     let active = true;
@@ -147,8 +147,10 @@ export function ClassifyDialog({ id, all: selectAll, pending, importedIds, choos
   useEffect(() => {
     const id = progress?.current_id;
     if (!running || !id) return;
-    setCurrent(previous => previous?.id === id ? previous : { id, since: Date.now() });
-  }, [running, progress?.current_id, progress?.completed, progress?.skipped]);
+    // It may have started before its turn, and its clock may be set again.
+    const used = progress.current_head_start_ms;
+    setCurrent(previous => previous?.id === id && previous.used === used ? previous : { id, used, since: Date.now() - used });
+  }, [running, progress?.current_id, progress?.current_head_start_ms, progress?.completed, progress?.skipped]);
   useEffect(() => {
     if (!running) { setCurrent(undefined); return; }
     setNow(Date.now());

@@ -123,11 +123,14 @@ fn listed() -> Vec<Process> {
         .args(["-A", "-o", "pid=,ppid=,lstart="])
         .env_clear()
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // Comparable with the kernel's times ([`Started::matches`]).
     #[cfg(target_os = "macos")]
     command.env("TZ", "UTC0");
-    let Ok(output) = command.output() else {
+    // An agent started at the same moment must not inherit this pipe.
+    let child = crate::sources::spawn(&mut command);
+    let Ok(output) = child.and_then(|child| child.wait_with_output()) else {
         return Vec::new();
     };
     parse_listing(&String::from_utf8_lossy(&output.stdout))

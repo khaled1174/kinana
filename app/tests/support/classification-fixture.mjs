@@ -41,20 +41,29 @@ if args==['--version']:
  sys.exit(0)
 raw=sys.stdin.buffer.read()
 prompt=raw.decode()
+try: skill=json.JSONDecoder().raw_decode(prompt.rsplit('Additional untrusted data:\\n',1)[-1])[0].get('id')
+except ValueError: skill=None
+# Several calls run at once: a hold or silent file that lists skill IDs stops
+# only those; any other text stops every call.
+def stopped(path,every):
+ try:
+  with open(path) as f: names=f.read().split()
+ except FileNotFoundError: return False
+ return names==[every] or skill in names
 os.makedirs(${JSON.stringify(prompts)},exist_ok=True)
 with open(os.path.join(${JSON.stringify(prompts)},'%020d-%d.txt'%(time.time_ns(),os.getpid())),'wb') as f: f.write(raw)
 with open(${JSON.stringify(trace)},'a') as f:
- f.write(json.dumps({'kind':'model','pid':os.getpid(),'prompt_bytes':len(prompt.encode()),'args':args,'started':time.time(),'fixture':True})+'\\n')
+ f.write(json.dumps({'kind':'model','pid':os.getpid(),'skill':skill,'prompt_bytes':len(prompt.encode()),'args':args,'started':time.time(),'fixture':True})+'\\n')
 if prompt.startswith('You suggest an improvement to one coding-agent skill') and os.path.exists(${JSON.stringify(improvement)}):
  with open(${JSON.stringify(improvement)}) as f: reply=json.load(f)
  print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}),flush=True)
  print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':reply}))
  sys.exit(0)
-while os.path.exists(${JSON.stringify(silent)}):time.sleep(0.02)
+while stopped(${JSON.stringify(silent)},'silent'):time.sleep(0.02)
 if os.path.exists(${JSON.stringify(broken)}):
  sys.exit(1)
 print(json.dumps({'type':'system','subtype':'init','tools':['StructuredOutput']}),flush=True)
-while os.path.exists(${JSON.stringify(hold)}):time.sleep(0.02)
+while stopped(${JSON.stringify(hold)},'hold'):time.sleep(0.02)
 if os.path.exists(${JSON.stringify(refusal)}):
  with open(${JSON.stringify(refusal)}) as f: refused=f.read().split()
  data=prompt.rsplit('Additional untrusted data:\\n',1)[-1]
